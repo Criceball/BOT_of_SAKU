@@ -292,7 +292,9 @@
     if (!window.documentPictureInPicture) return Promise.resolve(false);
     if (pipWin) return Promise.resolve(true);
     // 注意：この関数の最初の await より前に requestWindow を呼ぶ（ボタンの操作の中で開くため）
-    return documentPictureInPicture.requestWindow({ width: 640, height: 360 }).then(win => {
+    // 窓の形は、映像の縦横比に合わせる（高さ640px、幅は比率どおり）。黒い帯が出ないようにする
+    const ar = parseFloat(getComputedStyle($('stage')).getPropertyValue('--ar')) || 0.5625;
+    return documentPictureInPicture.requestWindow({ width: Math.round(640 * ar), height: 640 }).then(win => {
       pipWin = win;
       $('room').classList.remove('mini');
       // 見た目（CSS）を別窓にもコピーする
@@ -304,6 +306,10 @@
         } catch (_) { /* 読めないCSSは飛ばす */ }
       }
       pipWin.document.body.style.cssText = 'margin:0;height:100vh;background:#000;overflow:hidden';
+      // 別窓では、映像の舞台を窓いっぱいに広げる（画面の中の小窓の位置や余白は使わない）
+      const fill = pipWin.document.createElement('style');
+      fill.textContent = '#stage{margin:0!important;width:100%!important;height:100%!important;max-width:none!important;aspect-ratio:auto!important;border-radius:0!important;border:0!important}';
+      pipWin.document.head.append(fill);
       pipWin.document.body.append(stage);
       // 別窓を閉じたら、映像を元の画面に戻す
       pipWin.addEventListener('pagehide', closeVideoWindow);
