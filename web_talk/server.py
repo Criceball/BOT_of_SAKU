@@ -9,6 +9,7 @@ import hmac
 from collections import defaultdict
 import logging
 import os
+import random
 import re
 import resource
 import sys
@@ -206,10 +207,10 @@ BETA_PERSONA = """あなたは、みんなで話しているチャットに参�
 BETA_MAX_TOKENS = 512
 BETA_LOG_LIMIT = 60
 BETA_IDLE_SECONDS = 60       # 誰も話さない時間が、これ以上続いたら話題を出す
-BETA_AUTO_GAP_SECONDS = 300  # 自分から話す間隔
-BETA_AUTO_DAILY = 20         # 自分から話す回数（1日）。モデルの上限を使い切らないため
+BETA_AUTO_MIN_SECONDS = 30   # 自分から話す間隔は、この範囲でランダム
+BETA_AUTO_MAX_SECONDS = 300
 BETA_ACTIVE_SECONDS = 120    # 最後に画面が見られてから、この時間が過ぎたら話さない
-beta = {"log": [], "next_id": 1, "at": 0.0, "auto_at": 0.0, "auto_day": "", "auto_count": 0, "seen": 0.0}
+beta = {"log": [], "next_id": 1, "at": 0.0, "auto_next": 0.0, "seen": 0.0}
 
 
 def _safe(text: str) -> str:
@@ -289,16 +290,13 @@ async def beta_loop(app: web.Application) -> None:
     while True:
         await asyncio.sleep(15)
         now = time.time()
-        if beta["auto_day"] != today():
-            beta["auto_day"], beta["auto_count"] = today(), 0
         if not beta["log"] or now - beta["seen"] > BETA_ACTIVE_SECONDS:
             continue
-        if now - beta["at"] < BETA_IDLE_SECONDS or now - beta["auto_at"] < BETA_AUTO_GAP_SECONDS:
+        if now - beta["at"] < BETA_IDLE_SECONDS or now < beta["auto_next"]:
             continue
-        if beta["auto_count"] >= BETA_AUTO_DAILY or not model_budget.any_available(WEB_CHAIN):
+        if not model_budget.any_available(WEB_CHAIN):
             continue
-        beta["auto_at"] = now
-        beta["auto_count"] += 1
+        beta["auto_next"] = now + random.uniform(BETA_AUTO_MIN_SECONDS, BETA_AUTO_MAX_SECONDS)
         try:
             await beta_reply(None, None)
         except Exception as e:
