@@ -81,7 +81,7 @@
 | `GROQ_API_KEY` | 必須 | 会話に使う Groq のキー |
 | `FISH_API_KEY` | 必須 | 音声（Fish Audio）のキー |
 | `FISH_REFERENCE_ID` | 必須 | Fish Audio の音声モデルID |
-| `FISH_MODEL` | 任意 | 音声モデル（既定は無料枠の `s2.1-pro-free`） |
+| `FISH_MODEL` | 任意 | 音声モデル（既定は無料枠の `s3-pro-free`） |
 | `GROQ_MODEL` | 任意 | 普段の会話のモデル（既定は `openai/gpt-oss-20b`） |
 | `GROQ_DEEP_MODEL` | 任意 | 「詳しく教えて」や `/deep` のモデル（既定は `openai/gpt-oss-120b`） |
 | `GROQ_SEARCH_MODEL` | 任意 | 調べ物（`/search`）のモデル（既定は `openai/gpt-oss-20b`） |
