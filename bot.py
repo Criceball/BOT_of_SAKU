@@ -49,8 +49,8 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 FISH_API_KEY = os.getenv("FISH_API_KEY")
 # Fish Audioで取得した音声モデルのID（.env に設定してください）
 FISH_REFERENCE_ID = os.getenv("FISH_REFERENCE_ID", "")
-# 音声生成のモデル。既定は無料枠の s2.1-pro-free（有料に切り替えるなら s2.1-pro）
-FISH_MODEL = os.getenv("FISH_MODEL", "s2.1-pro-free")
+# 音声生成のモデル。既定は無料枠の s3-pro-free（有料に切り替えるなら s3-pro）
+FISH_MODEL = os.getenv("FISH_MODEL", "s3-pro-free")
 
 # 会話に使うGroqのモデル。llama-3.3-70b-versatile は2026年8月に停止されたため、後継を既定にする
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")            # 普段の会話（軽くて安い）

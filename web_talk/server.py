@@ -45,7 +45,7 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 # 上のモデルが上限（9割）に達したときの予備。ボットと同じ順番で使う
 GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b")
 WEB_CHAIN = [GROQ_MODEL, GROQ_FALLBACK_MODEL]
-FISH_MODEL = os.getenv("FISH_MODEL", "s2.1-pro-free")
+FISH_MODEL = os.getenv("FISH_MODEL", "s3-pro-free")
 FISH_REFERENCE_ID = os.getenv("FISH_REFERENCE_ID", "")
 # Render などでは PORT が渡される。自分のPCで試すときは WEB_PORT（既定 8000）
 PORT = int(os.getenv("PORT") or os.getenv("WEB_PORT", "8000"))
