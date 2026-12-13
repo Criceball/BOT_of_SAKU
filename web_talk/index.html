@@ -137,6 +137,7 @@
   <div id="stage">
     <img id="pic" alt="" src="/avatar.png">
     <img id="talkPic" alt="" hidden>
+    <video id="idleVideo" class="vclip" muted playsinline></video>
     <div id="placeholder">画像を選んでください</div>
   </div>
   <div id="ui">
@@ -165,6 +166,11 @@
       <div class="row">
         <label class="btn secondary">話している時の動画を選ぶ<input id="talkFile" type="file" accept="video/*" hidden></label>
         <span id="talkName" class="hint">未選択</span>
+      </div>
+      <div class="row">
+        <label class="btn secondary">待機時の動画を選ぶ（複数可）<input id="idleFile" type="file" accept="video/*" multiple hidden></label>
+        <button id="idleClear" class="secondary">待機の動画を消す</button>
+        <span id="idleName" class="hint">未選択（画像を出します）</span>
       </div>
       <div class="row">
         <label class="btn secondary">話している時の画像を選ぶ<input id="talkImgFile" type="file" accept="image/*" hidden></label>
@@ -229,6 +235,8 @@
   let talkEntry = null;   // 選んだ話している時の動画 { blob, name }（保存用）
   let talkImgUrl = null;  // 話している時の画像
   let talkImgEntry = null;// 話している時の画像 { blob, name }（保存用）
+  let idleVids = [];      // 待機時の動画（複数）[{ blob, name, url }]。待機中はランダムに流す
+  const idleVideo = $('idleVideo');
   const talkPic = $('talkPic');
 
   // ---- 選んだ画像・動画をブラウザに保存する（IndexedDB。次に開いたときに戻す） ----
@@ -251,6 +259,7 @@
           talk: talkEntry,
           talkImage: talkImgEntry,
           moods: moods.map(({ kw, name, blob }) => ({ kw, name, blob })),
+          idle: idleVids.map(({ name, blob }) => ({ name, blob })),
         }, KEY);
         tx.oncomplete = resolve;
         tx.onerror = () => reject(tx.error);
@@ -283,6 +292,8 @@
       }
       moods = (saved.moods || []).map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
       renderMoods();
+      idleVids = (saved.idle || []).map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
+      updateIdleName();
     } catch (_) { /* 保存がなくても動く */ }
   }
 
@@ -412,13 +423,53 @@
   function showIdle() {
     if (cur) { cur.classList.remove('on'); cur.pause(); cur = null; }
     talkPic.hidden = true;
+    if (idleVids.length) {
+      // 待機の動画があれば、ランダムに流す（終わるたびに次を選ぶ）
+      if (!idleVideo.classList.contains('on')) pickIdleVideo();
+      idleVideo.classList.add('on');
+      idleVideo.play().catch(() => {});
+      pic.hidden = true;
+      placeholder.hidden = true;
+      return;
+    }
+    idleVideo.classList.remove('on');
+    idleVideo.pause();
     const hasPic = pic.getAttribute('src') && !pic.dataset.broken;
     pic.hidden = !hasPic;
     placeholder.hidden = !!hasPic;
   }
+  function pickIdleVideo() {
+    const pool = idleVids.length > 1 ? idleVids.filter(v => v.url !== idleVideo.src) : idleVids;
+    idleVideo.src = pool[Math.floor(Math.random() * pool.length)].url;
+  }
+  idleVideo.addEventListener('ended', () => { if (idleVideo.classList.contains('on')) { pickIdleVideo(); idleVideo.play().catch(() => {}); } });
+  idleVideo.addEventListener('loadedmetadata', () => setStageRatio(idleVideo.videoWidth, idleVideo.videoHeight));
+  function updateIdleName() {
+    $('idleName').textContent = idleVids.length ? `${idleVids.length} 本から選んで流します` : '未選択（画像を出します）';
+  }
+  $('idleFile').addEventListener('change', e => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    if (!files.length) return;
+    for (const f of files) idleVids.push({ blob: f, name: f.name, url: URL.createObjectURL(f) });
+    updateIdleName();
+    saveState();
+    if (!speaking) showIdle();
+  });
+  $('idleClear').onclick = () => {
+    idleVids.forEach(v => URL.revokeObjectURL(v.url));
+    idleVids = [];
+    idleVideo.classList.remove('on');
+    idleVideo.pause();
+    updateIdleName();
+    saveState();
+    showIdle();
+  };
 
   // 話している間の基本の画像：話している時の画像があれば、それを出す（基本の画像の代わり）
   function showTalkBase() {
+    idleVideo.classList.remove('on');
+    idleVideo.pause();
     placeholder.hidden = true;
     const hasTalkPic = !!talkPic.getAttribute('src');
     talkPic.hidden = !hasTalkPic;
