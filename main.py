@@ -47,16 +47,14 @@ async def serve_http() -> web.AppRunner:
 
 
 async def run_bot() -> None:
-    # Discord に一時的に止められた（429）ときは、しばらく待って、つなぎ直す。手で再デプロイしなくても戻る
-    wait = 600
+    # Discord に一時的に止められた（429）ときは、2時間おいてつなぎ直す。手で再デプロイしなくても戻る
     while True:
         try:
             await discord_bot.bot.start(discord_bot.DISCORD_TOKEN)
             return
         except Exception as e:  # ボットが止まっても、画面は動かし続ける
-            print(f"[ボット] 止まりました: {e!r}。{wait}秒後に、もう一度つなぎます", flush=True)
-        await asyncio.sleep(wait)
-        wait = min(wait * 2, 3600)
+            print(f"[ボット] 止まりました: {e!r}。2時間後に、もう一度つなぎます", flush=True)
+        await asyncio.sleep(2 * 3600)
 
 
 async def main() -> None:
