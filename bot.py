@@ -196,6 +196,45 @@ def cut_at_sentence(text: str, limit: int) -> str:
     return head[: cut + 1] if cut > 0 else head
 
 
+# 自分から、たまに一言かける（AUTO_CHANNEL_ID を設定したチャンネルだけ。未設定なら何もしない）
+AUTO_CHANNEL_ID = int(os.getenv("AUTO_CHANNEL_ID", "0") or 0)
+AUTO_MIN_SECONDS = 2 * 3600   # 次に話すまでの間隔は、この範囲でランダム
+AUTO_MAX_SECONDS = 6 * 3600
+AUTO_QUIET_SECONDS = 2 * 3600  # 最後の発言からこの時間が経っていたら、話さない（誰もいない所で話さない）
+
+
+async def auto_talk_loop() -> None:
+    while True:
+        await asyncio.sleep(random.uniform(AUTO_MIN_SECONDS, AUTO_MAX_SECONDS))
+        try:
+            await auto_talk_once()
+        except Exception as e:
+            print(f"[自発] 話せませんでした: {e!r}", flush=True)
+
+
+async def auto_talk_once() -> None:
+    channel = bot.get_channel(AUTO_CHANNEL_ID)
+    if channel is None or not (10 <= datetime.now(timezone(timedelta(hours=9))).hour < 22):
+        return
+    if not budget_available(NORMAL_CHAIN):
+        return
+    recent = [m async for m in channel.history(limit=12)]
+    recent.reverse()
+    if not recent or (datetime.now(timezone.utc) - recent[-1].created_at).total_seconds() > AUTO_QUIET_SECONDS:
+        return
+    lines = "\n".join(f"{m.author.display_name}：{m.content}" for m in recent if m.content)
+    messages = [
+        {"role": "system", "content": build_system_prompt()},
+        {"role": "user", "content": f"<会話>\n{lines}\n</会話>\n"
+            "この会話に、自然に一言だけ加えてください（相づち、感想、ちょっとした話題など）。2文までにしてください。"},
+    ]
+    text, used, model = await generate_reply(messages)
+    await record_tokens(used, None, model)
+    text = (text or "").strip()
+    if text:
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.event
 async def on_ready():
     print(f"ログイン成功ですよ〜: {bot.user.name}")
@@ -835,6 +874,8 @@ async def setup_hook() -> None:
             print(f"[Drive] 読めませんでした: {e!r}", flush=True)
     # スラッシュコマンドを Discord に登録する（反映まで数分〜1時間かかることがある）
     await bot.tree.sync()
+    if AUTO_CHANNEL_ID:
+        bot.loop.create_task(auto_talk_loop())
 
 
 bot.setup_hook = setup_hook
