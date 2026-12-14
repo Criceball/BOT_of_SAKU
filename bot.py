@@ -1009,6 +1009,7 @@ async def run_search(user_id: int, query: str) -> tuple[list[str], discord.File 
         knowledge_text = await knowledge.lookup(query)
         # まず /deta の記録から、質問に関係する行を探す。見つかれば、記録だけで答える（ウェブは使わない）
         records_text = await deta_search.excerpts(query)
+        text, used, used_model = "", 0, None
         if records_text:
             completion, used_model = await groq_complete(
                 SEARCH_CHAIN,
@@ -1016,8 +1017,13 @@ async def run_search(user_id: int, query: str) -> tuple[list[str], discord.File 
                 reasoning_effort="low",
                 max_completion_tokens=MAX_REPLY_TOKENS,
             )
-        else:
-            # 記録に無いときだけ、ウェブで調べる
+            text = web_search.clean_answer(completion.choices[0].message.content)
+            used = completion.usage.total_tokens if completion.usage else 0
+            if "見当たら" in text:
+                # 記録に答えが無ければ、記録の答えは捨ててウェブで調べる（「分からない」で終わらせない）
+                await record_tokens(used, user_id, used_model)
+                text = ""
+        if not text:
             completion, used_model = await groq_complete(
                 SEARCH_CHAIN,
                 messages=web_search.build_messages(query, knowledge_text, None),
@@ -1026,8 +1032,8 @@ async def run_search(user_id: int, query: str) -> tuple[list[str], discord.File 
                 reasoning_effort="low",
                 max_completion_tokens=MAX_REPLY_TOKENS,
             )
-        text = web_search.clean_answer(completion.choices[0].message.content)
-        used = completion.usage.total_tokens if completion.usage else 0
+            text = web_search.clean_answer(completion.choices[0].message.content)
+            used += completion.usage.total_tokens if completion.usage else 0
     except Exception as e:
         print(f"[調べる] 失敗: {e!r}", flush=True)
         refund_quota(quota_key)
