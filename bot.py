@@ -198,14 +198,14 @@ def cut_at_sentence(text: str, limit: int) -> str:
 
 # 自分から、たまに一言かける（AUTO_CHANNEL_ID を設定したチャンネルだけ。未設定なら何もしない）
 AUTO_CHANNEL_ID = int(os.getenv("AUTO_CHANNEL_ID", "0") or 0)
-AUTO_MIN_SECONDS = 2 * 3600   # 次に話すまでの間隔は、この範囲でランダム
-AUTO_MAX_SECONDS = 6 * 3600
+AUTO_MEAN_SECONDS = 3 * 3600  # 次に話すまでの間隔の平均（指数分布＝いつ話すかが本当にランダム）
+AUTO_MIN_SECONDS = 10 * 60    # ただし、連続して話しすぎないように、最短は10分
 AUTO_QUIET_SECONDS = 2 * 3600  # 最後の発言からこの時間が経っていたら、話さない（誰もいない所で話さない）
 
 
 async def auto_talk_loop() -> None:
     while True:
-        await asyncio.sleep(random.uniform(AUTO_MIN_SECONDS, AUTO_MAX_SECONDS))
+        await asyncio.sleep(max(AUTO_MIN_SECONDS, random.expovariate(1 / AUTO_MEAN_SECONDS)))
         try:
             await auto_talk_once()
         except Exception as e:
