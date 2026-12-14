@@ -213,7 +213,9 @@ async def auto_talk_loop() -> None:
 
 
 async def auto_talk_once() -> None:
-    channel = bot.get_channel(AUTO_CHANNEL_ID)
+    # チャンネルは Drive の settings.txt（AUTO_CHANNEL_ID=）を優先し、無ければ環境変数
+    channel_id = int(bot_drive.setting("AUTO_CHANNEL_ID", str(AUTO_CHANNEL_ID)) or 0)
+    channel = bot.get_channel(channel_id) if channel_id else None
     if channel is None or not (10 <= datetime.now(timezone(timedelta(hours=9))).hour < 22):
         return
     if not budget_available(NORMAL_CHAIN):
@@ -874,8 +876,7 @@ async def setup_hook() -> None:
             print(f"[Drive] 読めませんでした: {e!r}", flush=True)
     # スラッシュコマンドを Discord に登録する（反映まで数分〜1時間かかることがある）
     await bot.tree.sync()
-    if AUTO_CHANNEL_ID:
-        bot.loop.create_task(auto_talk_loop())
+    bot.loop.create_task(auto_talk_loop())   # 話すチャンネルが無ければ、何もしない
 
 
 bot.setup_hook = setup_hook
