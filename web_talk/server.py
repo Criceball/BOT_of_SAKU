@@ -308,6 +308,20 @@ async def start_beta(app: web.Application) -> None:
     app["beta_task"] = asyncio.create_task(beta_loop(app))
 
 
+async def idle_list(request: web.Request) -> web.Response:
+    # Google ドライブの bot フォルダの「idle」フォルダにある動画の名前
+    return web.json_response(bot_drive.media_names())
+
+
+async def idle_file(request: web.Request) -> web.Response:
+    name = request.match_info["name"]
+    data = bot_drive.get_media(name)
+    if data is None:
+        return json_error("その動画はありません", 404)
+    ctype = {".webm": "video/webm", ".mov": "video/quicktime"}.get(os.path.splitext(name)[1].lower(), "video/mp4")
+    return web.Response(body=data, content_type=ctype)
+
+
 async def tts(request: web.Request) -> web.StreamResponse:
     # 音声は全部作り終わるのを待たず、できた部分から順に返す（再生を早く始めるため）
     data = await request.json()
@@ -474,6 +488,8 @@ app.router.add_post("/api/check", check)
 app.router.add_get("/api/package", package)
 app.router.add_post("/api/reset", reset)
 app.router.add_post("/api/beta/say", beta_say)
+app.router.add_get("/api/idle", idle_list)
+app.router.add_get("/api/idle/{name}", idle_file)
 app.router.add_get("/api/beta/feed", beta_feed)
 code_store.add_routes(app)  # /code で作ったページの表示（/view/<id>、/raw/<id>）
 
