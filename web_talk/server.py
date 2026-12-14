@@ -196,7 +196,14 @@ async def chat(request: web.Request) -> web.Response:
 
 
 # ===== β版：ネットで調べて、みんなで話す（部活のデータは読まない）=====
-BETA_NAME = os.getenv("BETA_NAME", "AI")   # 自分の名前（環境変数 BETA_NAME で決める）
+BETA_NAME = os.getenv("BETA_NAME", "AI")   # 自分の名前（既定。Drive の settings.txt の BETA_NAME が優先）
+
+
+def beta_persona() -> str:
+    # Drive の beta_persona.txt があれば、それを使う（名前は settings.txt か環境変数）
+    name = bot_drive.setting("BETA_NAME", BETA_NAME)
+    text = bot_drive.get_text("beta_persona.txt") or BETA_PERSONA
+    return text.replace("{name}", name)
 BETA_PERSONA = """あなたの名前は「{name}」です。みんなで話しているチャットに参加している、気さくな話し相手です。
 - 話し方は親しみやすい日本語です。返答の長さは、会話の流れに合わせて自然にします。短い相づちで済むこともあります。
 - 自分から話題を振るときや、熱中して話すときは、数文から少し長めに話してもかまいません。
@@ -235,7 +242,7 @@ async def beta_reply(name: str | None, text: str | None) -> dict:
     lines = "\n".join(f"{_safe(BETA_NAME if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
     ask = "次の発言に、AI として返事をしてください。" if user_entry else "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
     messages = [
-        {"role": "system", "content": BETA_PERSONA.format(name=BETA_NAME)},
+        {"role": "system", "content": beta_persona()},
         {"role": "user", "content": f"<会話>\n{lines}\n</会話>\n{ask}"},
     ]
     model = model_budget.pick(WEB_CHAIN)
@@ -251,7 +258,7 @@ async def beta_reply(name: str | None, text: str | None) -> dict:
     )
     if completion.usage:
         await model_budget.record(completion.usage.total_tokens, model)
-    raw = sanitize_reply(web_search.clean_answer(completion.choices[0].message.content), BETA_PERSONA.format(name=BETA_NAME))
+    raw = sanitize_reply(web_search.clean_answer(completion.choices[0].message.content), beta_persona())
     return beta_add("AI", strip_emotions(raw), parse_emotions(raw))
 
 

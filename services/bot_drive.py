@@ -24,7 +24,7 @@ from google.oauth2 import service_account
 log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]  # 読むだけ。書き込みはしない
-SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "knowledge.txt", "web_package.zip"}
+SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "knowledge.txt", "web_package.zip", "beta_persona.txt", "settings.txt"}
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 
 _files: dict[str, bytes] = {}
@@ -45,6 +45,15 @@ def get_text(name: str) -> str | None:
         return None
     text = data.decode("utf-8-sig").strip()
     return text or None
+
+
+def setting(key: str, default: str | None = None) -> str | None:
+    """settings.txt の「KEY=値」を返す。無ければ default（環境変数より Drive の設定を優先する）。"""
+    for line in (get_text("settings.txt") or "").splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k.strip() == key and v.strip():
+            return v.strip()
+    return default
 
 
 def get_bytes(name: str) -> bytes | None:
