@@ -203,7 +203,8 @@ BETA_NAME = os.getenv("BETA_NAME", "AI")   # 自分の名前（既定。Drive �
 def beta_persona() -> str:
     # Drive の beta_persona.txt があれば、それを使う（名前は settings.txt か環境変数）
     name = bot_drive.setting("BETA_NAME", BETA_NAME)
-    text = bot_drive.get_text("beta_persona.txt") or BETA_PERSONA
+    # キャラクター（web_persona）は前に付け、会話のルール（BETA_PERSONA）は後ろに付ける
+    text = bot_drive.get_text("beta_persona.txt") or f"{web_persona()}\n{BETA_PERSONA}"
     return text.replace("{name}", name)
 BETA_PERSONA = """あなたの名前は「{name}」です。みんなで話しているチャットに参加している、気さくな話し相手です。
 - 話し方は親しみやすい日本語です。返答の長さは、会話の流れに合わせて自然にします。短い相づちで済むこともあります。
