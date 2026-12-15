@@ -483,8 +483,8 @@
     idleFront.play().catch(() => {});
     pic.hidden = true;
     placeholder.hidden = true;
-    // 次の動画を、裏で読み込んでおく
-    loadIdle(idleBack);
+    // 次の動画を、裏で読み込んでおく（前の動画がまだ映っているときは、消えてから読む）
+    if (!idleBack.classList.contains('on')) loadIdle(idleBack);
   }
   function stopIdle() {
     idleOn = false;
@@ -500,7 +500,13 @@
         idleFront = idleBack;
         idleBack = old;
         showFront();
-        setTimeout(() => { if (old !== idleFront) { old.classList.remove('on'); old.pause(); } }, 300);
+        // 前の動画が消えてから、次の動画を入れる（読み込み中の黒い一コマを、重ねた上から透かさないため）
+        setTimeout(() => {
+          if (old === idleFront) return;
+          old.classList.remove('on');
+          old.pause();
+          if (idleOn) loadIdle(old);
+        }, 300);
       });
     });
     v.addEventListener('loadedmetadata', () => setStageRatio(v.videoWidth, v.videoHeight));
