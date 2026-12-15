@@ -14,6 +14,7 @@
 
 import asyncio
 import json
+from collections import OrderedDict
 import logging
 import os
 
@@ -58,10 +59,41 @@ def setting(key: str, default: str | None = None) -> str | None:
 
 
 _media: dict[str, bytes] = {}   # bot フォルダの「package」フォルダの中身（名前 → 中身）
+_media_ids: dict[str, str] = {}  # 待機の動画など、中身を持たず Drive の ID だけ覚えるもの（名前 → ID）
+_cache: "OrderedDict[str, bytes]" = OrderedDict()   # 最近取った待機の動画（少しだけ）
+IDLE_CACHE_SIZE = 4
 
 
 def get_media(name: str) -> bytes | None:
     return _media.get(name)
+
+
+async def get_media_async(name: str) -> bytes | None:
+    """中身を、必要なときに取る。待機の動画は Drive から1本ずつ取って、少しだけ覚えておく。"""
+    if name in _media:
+        return _media[name]
+    if name in _cache:
+        _cache.move_to_end(name)
+        return _cache[name]
+    if name not in _media_ids:
+        try:
+            await reload()   # 新しく入れたファイルかもしれないので、読み直してから探す
+        except BotDriveError:
+            return None
+    fid = _media_ids.get(name)
+    if not fid:
+        return None
+    token = await asyncio.to_thread(access_token)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+        async with session.get(f"{DRIVE_API}/{fid}", params={"alt": "media", "supportsAllDrives": "true"},
+                               headers={"Authorization": f"Bearer {token}"}) as resp:
+            if resp.status >= 400:
+                raise BotDriveError(f"{name} を読めませんでした（{resp.status}）。")
+            data = await resp.read()
+    _cache[name] = data
+    while len(_cache) > IDLE_CACHE_SIZE:
+        _cache.popitem(last=False)
+    return data
 
 
 def get_bytes(name: str) -> bytes | None:
@@ -120,6 +152,7 @@ async def reload() -> dict[str, int]:
 
     # 「package」フォルダの中身（manifest.json と、動画・画像）を読む。ファイルを入れ替えるだけで変えられる
     new_media: dict[str, bytes] = {}
+    new_ids: dict[str, str] = {}
     pkg = next((i for i in listing if i.get("name") == "package" and i.get("mimeType") == FOLDER_MIME), None)
     if pkg:
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -129,13 +162,33 @@ async def reload() -> dict[str, int]:
                 "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
             }, headers=headers) as resp:
                 children = (await resp.json()).get("files", []) if resp.status < 400 else []
-            for item in children:
+
+            async def fetch_one(item: dict) -> bytes | None:
                 async with session.get(f"{DRIVE_API}/{item['id']}", params={"alt": "media", "supportsAllDrives": "true"}, headers=headers) as resp:
-                    if resp.status < 400:
-                        new_media[item["name"]] = await resp.read()
+                    return await resp.read() if resp.status < 400 else None
+
+            # manifest.json を先に読み、idle に書かれた動画は、中身を持たずに ID だけ覚える
+            children.sort(key=lambda i: i.get("name") != "manifest.json")
+            idle_names: set[str] = set()
+            for item in children:
+                if item.get("name") in idle_names:
+                    new_ids[item["name"]] = item["id"]
+                    continue
+                data = await fetch_one(item)
+                if data is None:
+                    continue
+                new_media[item["name"]] = data
+                if item["name"] == "manifest.json":
+                    try:
+                        idle_names = set(json.loads(data.decode("utf-8-sig")).get("idle") or [])
+                    except ValueError:
+                        idle_names = set()
 
     _files.clear()
     _files.update(new_files)
     _media.clear()
     _media.update(new_media)
+    _media_ids.clear()
+    _media_ids.update(new_ids)
+    _cache.clear()
     return {name: len(data) for name, data in sorted(new_files.items())}

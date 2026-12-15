@@ -329,7 +329,10 @@ async def package_manifest(request: web.Request) -> web.Response:
 
 async def package_file(request: web.Request) -> web.Response:
     name = request.match_info["name"]
-    data = bot_drive.get_media(name)
+    try:
+        data = await bot_drive.get_media_async(name)
+    except bot_drive.BotDriveError as e:
+        return json_error(str(e), 502)
     if data is None:
         return json_error("そのファイルはありません", 404)
     return web.Response(body=data, content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
