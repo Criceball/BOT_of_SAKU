@@ -153,11 +153,11 @@ CRAZY_PROMPT = """あなたは、部活のDiscordで部員の話し相手をし�
 """
 
 
-def build_system_prompt(persona: str | None = None, extra: str | None = None, crazy: bool = False) -> str:
+def build_system_prompt(persona: str | None = None, extra: str | None = None, crazy: bool = False, club: bool = True) -> str:
     # persona を渡すと、その性格で作る（Web とボットで、性格を分けるため）
     # extra は、質問に関係する参考情報（Google ドライブから探したもの）
-    club = load_club_info()
-    club_block = f"\n【部活の情報】\n{club}\n" if club else ""
+    club_text = load_club_info() if club else None
+    club_block = f"\n【部活の情報】\n{club_text}\n" if club and club_text else ""
     ref_block = f"\n【参考情報（質問に関係する部分）】\n{extra}\n" if extra else ""
     if crazy:
         # 狂気モードは、通常の指示を置き換える（上乗せしない）
