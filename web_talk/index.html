@@ -1153,7 +1153,7 @@
       for (const e of j.entries) {
         lastSeen = Math.max(lastSeen, e.id);
         if (e.speaker === 'AI') { show(`AI：${e.text}`); betaQueue.push(e.sentences || [{ emotion: null, text: e.text }]); }
-        else show(`${e.speaker}：${e.text}`);
+        else if (e.speaker !== betaName) show(`${e.speaker}：${e.text}`);   // 自分の発言は、送ったときに出している
       }
       drainBeta();
     } catch (_) { /* 次の回に、また取りに行く */ }
