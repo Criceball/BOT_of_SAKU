@@ -48,11 +48,7 @@ def get_text(name: str) -> str | None:
     return text or None
 
 
-_media: dict[str, bytes] = {}   # bot フォルダの「idle」フォルダの動画（名前 → 中身）
-
-
-def media_names() -> list[str]:
-    return sorted(_media)
+_media: dict[str, bytes] = {}   # bot フォルダの「package」フォルダの中身（名前 → 中身）
 
 
 def get_media(name: str) -> bytes | None:
@@ -113,20 +109,18 @@ async def reload() -> dict[str, int]:
                     raise BotDriveError(f"{item['name']} を読めませんでした（{resp.status}）。")
                 new_files[item["name"]] = await resp.read()
 
-    # 「idle」フォルダの中の動画を読む（待機の動画。ファイルを入れるだけで増やせる）
+    # 「package」フォルダの中身（manifest.json と、動画・画像）を読む。ファイルを入れ替えるだけで変えられる
     new_media: dict[str, bytes] = {}
-    idle_dir = next((i for i in listing if i.get("name") == "idle" and i.get("mimeType") == FOLDER_MIME), None)
-    if idle_dir:
+    pkg = next((i for i in listing if i.get("name") == "package" and i.get("mimeType") == FOLDER_MIME), None)
+    if pkg:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(DRIVE_API, params={
-                "q": f"'{idle_dir['id']}' in parents and trashed = false",
+                "q": f"'{pkg['id']}' in parents and trashed = false",
                 "fields": "files(id,name)", "pageSize": "200",
                 "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
             }, headers=headers) as resp:
                 children = (await resp.json()).get("files", []) if resp.status < 400 else []
             for item in children:
-                if not item.get("name", "").lower().endswith((".mp4", ".webm", ".mov")):
-                    continue
                 async with session.get(f"{DRIVE_API}/{item['id']}", params={"alt": "media", "supportsAllDrives": "true"}, headers=headers) as resp:
                     if resp.status < 400:
                         new_media[item["name"]] = await resp.read()
