@@ -428,15 +428,17 @@
   function showIdle() {
     if (cur) { cur.classList.remove('on'); cur.pause(); cur = null; }
     talkPic.hidden = true;
-    if (idleVids.length) {
-      // 待機の動画があれば、ランダムに流す（終わるたびに次を選ぶ）
+    if (idleVids.length && betaOn) {
+      // β版のときだけ、待機の動画をランダムに流す（終わるたびに次を選ぶ）
       if (!idleOn) {
         idleOn = true;
         loadIdle(idleFront);
         whenReady(idleFront, () => { if (idleOn) showFront(); });
       }
-      pic.hidden = true;
-      placeholder.hidden = true;
+      // 待機画像は、動画の後ろにいつも出しておく（切り替えのときに黒くならないように）
+      const hasPic = pic.getAttribute('src') && !pic.dataset.broken;
+      pic.hidden = !hasPic;
+      placeholder.hidden = !!hasPic;
       return;
     }
     stopIdle();
@@ -1112,6 +1114,7 @@
     clearInterval(betaTimer);
     betaTimer = null;
     betaQueue.length = 0;
+    if (!speaking) showIdle();   // 待機の動画は、β版のときだけ
     if (on) { lastSeen = -1; betaTimer = setInterval(betaPoll, 3000); betaPoll(); }
   }
   $('betaBtn').onclick = () => setBeta(!betaOn);
