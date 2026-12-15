@@ -200,6 +200,15 @@ async def chat(request: web.Request) -> web.Response:
 BETA_NAME = os.getenv("BETA_NAME", "AI")   # 自分の名前（既定。Drive の settings.txt の BETA_NAME が優先）
 
 
+BETA_RULES = """【みんなで話すとき】
+- あなたの名前は「{name}」です。同じチャットで、いくつかの人が話しています。発言の先頭の名前で、誰が話しているかを区別してください。
+- 文の区切りは「。」にします。「、」で長くつなげないでください。
+- 自分から話題を振るときや、熱中して話すときは、数文から少し長めに話してもかまいません。
+- 事実や最新の情報は、ウェブで調べてから答えます。調べても分からないことは、分からないと言います。
+- 自分が見た・行った・読んだことは話しません。
+"""
+
+
 def beta_persona() -> str:
     # 普通の版と同じ性格・語尾・感情のルールを使い、みんなで話す用のルールを足す（部活の情報は入れない）
     name = bot_drive.setting("BETA_NAME", BETA_NAME)
