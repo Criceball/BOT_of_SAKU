@@ -46,6 +46,7 @@
     width: min(calc(100vw - 24px), calc(56vh * var(--ar))); aspect-ratio: var(--ar);
   }
   #pic, #talkPic { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  #pic { z-index: 0; }   /* 待機の画像は、いつも動画の後ろ */
   #talkPic[hidden] { display: none !important; }
   /* 動画は、場面ごとに1つずつ用意して、読み込み済みのものを切り替える（読み直さないので映像がちらつかない） */
   .vclip { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; opacity: 0; }
@@ -436,11 +437,9 @@
         loadIdle(idleFront).then(() => whenReady(idleFront, () => { if (idleOn) showFront(); }));
       }
       // 動画が映るまでは待機画像を出し、映ったら隠す（背景の画像が切り替えのときに透けないように）
-      if (!idleFront.classList.contains('on')) {
-        const hasPic = pic.getAttribute('src') && !pic.dataset.broken;
-        pic.hidden = !hasPic;
-        placeholder.hidden = !!hasPic;
-      }
+      const hasPic = pic.getAttribute('src') && !pic.dataset.broken;
+      pic.hidden = !hasPic;
+      placeholder.hidden = !!hasPic;
       return;
     }
     stopIdle();
@@ -481,8 +480,7 @@
     idleBack.style.zIndex = 1;
     idleFront.classList.add('on');
     idleFront.play().catch(() => {});
-    pic.hidden = true;
-    placeholder.hidden = true;
+    // 待機の画像は、動画の後ろにいつも出しておく（切り替えのときに黒くならないように）
     // 次の動画を、裏で読み込んでおく（前の動画がまだ映っているときは、消えてから読む）
     if (!idleBack.classList.contains('on')) loadIdle(idleBack);
   }
