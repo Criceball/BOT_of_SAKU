@@ -331,8 +331,28 @@ async def load_drive(app: web.Application) -> None:
         _diag(f"Drive を読めませんでした（Web）: {e!r}")
 
 
+_drive_lock = asyncio.Lock()
+_drive_at = 0.0
+
+
+async def refresh_drive() -> None:
+    # 画面を読み込むたびに Drive の最新を読む。短時間に続けて来たときは、一度だけ読む
+    global _drive_at
+    if not bot_drive.configured():
+        return
+    async with _drive_lock:
+        if time.monotonic() - _drive_at < 5:
+            return
+        try:
+            await bot_drive.reload()
+            _drive_at = time.monotonic()
+        except Exception as e:
+            _diag(f"Drive を読めませんでした（Web）: {e!r}")
+
+
 async def package_manifest(request: web.Request) -> web.Response:
     # Google ドライブの bot フォルダの「package」フォルダの manifest.json
+    await refresh_drive()
     data = bot_drive.get_media("manifest.json")
     if data is None:
         return json_error("パッケージは設定されていません", 404)
@@ -424,6 +444,7 @@ async def check(request: web.Request) -> web.Response:
 
 async def package(request: web.Request) -> web.StreamResponse:
     # Google ドライブの bot フォルダの web_package.zip があれば、それを渡す（/load で読み直す）
+    await refresh_drive()
     drive_zip = bot_drive.get_bytes("web_package.zip")
     if drive_zip:
         return web.Response(body=drive_zip, content_type="application/zip")
