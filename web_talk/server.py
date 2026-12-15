@@ -8,6 +8,7 @@ import atexit
 import hmac
 from collections import defaultdict
 import logging
+import mimetypes
 import os
 import random
 import re
@@ -318,6 +319,22 @@ async def start_beta(app: web.Application) -> None:
     app["beta_task"] = asyncio.create_task(beta_loop(app))
 
 
+async def package_manifest(request: web.Request) -> web.Response:
+    # Google ドライブの bot フォルダの「package」フォルダの manifest.json
+    data = bot_drive.get_media("manifest.json")
+    if data is None:
+        return json_error("パッケージは設定されていません", 404)
+    return web.Response(body=data, content_type="application/json")
+
+
+async def package_file(request: web.Request) -> web.Response:
+    name = request.match_info["name"]
+    data = bot_drive.get_media(name)
+    if data is None:
+        return json_error("そのファイルはありません", 404)
+    return web.Response(body=data, content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+
+
 async def tts(request: web.Request) -> web.StreamResponse:
     # 音声は全部作り終わるのを待たず、できた部分から順に返す（再生を早く始めるため）
     data = await request.json()
@@ -484,6 +501,8 @@ app.router.add_post("/api/check", check)
 app.router.add_get("/api/package", package)
 app.router.add_post("/api/reset", reset)
 app.router.add_post("/api/beta/say", beta_say)
+app.router.add_get("/api/package/manifest", package_manifest)
+app.router.add_get("/api/package/file/{name}", package_file)
 app.router.add_get("/api/beta/feed", beta_feed)
 code_store.add_routes(app)  # /code で作ったページの表示（/view/<id>、/raw/<id>）
 

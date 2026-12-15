@@ -50,6 +50,7 @@
   /* 動画は、場面ごとに1つずつ用意して、読み込み済みのものを切り替える（読み直さないので映像がちらつかない） */
   .vclip { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; opacity: 0; }
   .vclip.on { opacity: 1; }
+  #idleVideo, #idleVideo2 { transition: opacity .25s; }
   #placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #f5f5f7; opacity: 0.6; font-size: 17px; }
 
   /* 小窓（別窓が使えないスマホなどは、画面の中に小さく出す） */
@@ -138,6 +139,7 @@
     <img id="pic" alt="" src="/avatar.png">
     <img id="talkPic" alt="" hidden>
     <video id="idleVideo" class="vclip" muted playsinline></video>
+    <video id="idleVideo2" class="vclip" muted playsinline></video>
     <div id="placeholder">画像を選んでください</div>
   </div>
   <div id="ui">
@@ -236,7 +238,10 @@
   let talkImgUrl = null;  // 話している時の画像
   let talkImgEntry = null;// 話している時の画像 { blob, name }（保存用）
   let idleVids = [];      // 待機時の動画（複数）[{ blob, name, url }]。待機中はランダムに流す
+  // 待機の動画は2本を重ね、次の動画を裏で読み込んでから表に出す（切り替えの黒いコマを出さない）
   const idleVideo = $('idleVideo');
+  const idleVideo2 = $('idleVideo2');
+  let idleFront = idleVideo, idleBack = idleVideo2, idleOn = false;
   const talkPic = $('talkPic');
 
   // ---- 選んだ画像・動画をブラウザに保存する（IndexedDB。次に開いたときに戻す） ----
@@ -425,25 +430,54 @@
     talkPic.hidden = true;
     if (idleVids.length) {
       // 待機の動画があれば、ランダムに流す（終わるたびに次を選ぶ）
-      if (!idleVideo.classList.contains('on')) pickIdleVideo();
-      idleVideo.classList.add('on');
-      idleVideo.play().catch(() => {});
+      if (!idleOn) {
+        idleOn = true;
+        loadIdle(idleFront);
+        whenReady(idleFront, () => { if (idleOn) showFront(); });
+      }
       pic.hidden = true;
       placeholder.hidden = true;
       return;
     }
-    idleVideo.classList.remove('on');
-    idleVideo.pause();
+    stopIdle();
     const hasPic = pic.getAttribute('src') && !pic.dataset.broken;
     pic.hidden = !hasPic;
     placeholder.hidden = !!hasPic;
   }
-  function pickIdleVideo() {
-    const pool = idleVids.length > 1 ? idleVids.filter(v => v.url !== idleVideo.src) : idleVids;
-    idleVideo.src = pool[Math.floor(Math.random() * pool.length)].url;
+  function whenReady(el, fn) {
+    if (el.readyState >= 3) fn();
+    else el.addEventListener('canplay', fn, { once: true });
   }
-  idleVideo.addEventListener('ended', () => { if (idleVideo.classList.contains('on')) { pickIdleVideo(); idleVideo.play().catch(() => {}); } });
-  idleVideo.addEventListener('loadedmetadata', () => setStageRatio(idleVideo.videoWidth, idleVideo.videoHeight));
+  function loadIdle(el) {
+    const pool = idleVids.length > 1 ? idleVids.filter(v => v.url !== idleFront.src) : idleVids;
+    el.src = pool[Math.floor(Math.random() * pool.length)].url;
+  }
+  function showFront() {
+    idleFront.classList.add('on');
+    idleFront.play().catch(() => {});
+    // 次の動画を、裏で読み込んでおく
+    loadIdle(idleBack);
+  }
+  function stopIdle() {
+    idleOn = false;
+    [idleVideo, idleVideo2].forEach(v => { v.classList.remove('on'); v.pause(); });
+  }
+  [idleVideo, idleVideo2].forEach(v => {
+    v.addEventListener('ended', () => {
+      if (!idleOn || v !== idleFront) return;
+      // 裏の動画の準備ができてから、表と入れ替える
+      whenReady(idleBack, () => {
+        if (!idleOn) return;
+        const old = idleFront;
+        idleFront = idleBack;
+        idleBack = old;
+        showFront();
+        old.classList.remove('on');
+        old.pause();
+      });
+    });
+    v.addEventListener('loadedmetadata', () => setStageRatio(v.videoWidth, v.videoHeight));
+  });
   function updateIdleName() {
     $('idleName').textContent = idleVids.length ? `${idleVids.length} 本から選んで流します` : '未選択（画像を出します）';
   }
@@ -459,8 +493,7 @@
   $('idleClear').onclick = () => {
     idleVids.forEach(v => URL.revokeObjectURL(v.url));
     idleVids = [];
-    idleVideo.classList.remove('on');
-    idleVideo.pause();
+    stopIdle();
     updateIdleName();
     saveState();
     showIdle();
@@ -468,8 +501,7 @@
 
   // 話している間の基本の画像：話している時の画像があれば、それを出す（基本の画像の代わり）
   function showTalkBase() {
-    idleVideo.classList.remove('on');
-    idleVideo.pause();
+    stopIdle();
     placeholder.hidden = true;
     const hasTalkPic = !!talkPic.getAttribute('src');
     talkPic.hidden = !hasTalkPic;
@@ -578,20 +610,27 @@
     statusEl.textContent = `パッケージを保存しました（言葉 ${moods.length} 件）`;
   };
   // パッケージ（zip）を読み込み、画面に反映する。途中で失敗したら、今の内容はそのまま残す
-  async function applyPackage(file) {
+  // zip の中身を取り出して、読み込む（保存した zip を読むとき）
+  async function applyZip(file) {
     if (typeof JSZip === 'undefined') throw new Error('パッケージの機能を読み込めませんでした（通信を確かめてください）');
     const zip = await JSZip.loadAsync(file);
     const manifest = JSON.parse(await zip.file('manifest.json').async('string'));
+    return applyPackage(manifest, async name => { const f = zip.file(name); return f ? f.async('arraybuffer') : null; });
+  }
+  // manifest と、中身を取り出す関数から読み込む（zip でも、Drive のフォルダでも同じ）
+  async function applyPackage(manifest, getFile) {
     const load = async entry => {
-      const f = zip.file(entry.file);
-      if (!f) throw new Error(`中身がありません: ${entry.file}`);
-      return new Blob([await f.async('arraybuffer')], { type: guessType(entry.name) });
+      const b = await getFile(entry.file);
+      if (!b) throw new Error(`中身がありません: ${entry.file}`);
+      return new Blob([b], { type: guessType(entry.name) });
     };
     const talkBlob = manifest.talk ? await load(manifest.talk) : null;
     const imageBlob = manifest.image ? await load(manifest.image) : null;
     const talkImgBlob = manifest.talkImage ? await load(manifest.talkImage) : null;
     const moodBlobs = [];
     for (const m of manifest.moods || []) moodBlobs.push({ kw: m.kw, name: m.name, blob: await load(m) });
+    const idleBlobs = [];   // 待機の動画（manifest の idle に、ファイル名の一覧）
+    for (const f of manifest.idle || []) idleBlobs.push({ blob: await load({ file: f, name: f }), name: f });
 
     moods.forEach(m => URL.revokeObjectURL(m.url));
     moods = moodBlobs.map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
@@ -607,6 +646,11 @@
       pic.dataset.broken = '';
       pic.src = URL.createObjectURL(imageBlob);
     }
+    if (manifest.idle) {
+      idleVids.forEach(v => URL.revokeObjectURL(v.url));
+      idleVids = idleBlobs.map(v => ({ ...v, url: URL.createObjectURL(v.blob) }));
+      updateIdleName();
+    }
     renderMoods();
     saveState();
     showIdle();
@@ -617,7 +661,7 @@
     e.target.value = '';   // 同じファイルを続けて選べるように
     if (!f) return;
     try {
-      const n = await applyPackage(f);
+      const n = await applyZip(f);
       statusEl.textContent = `パッケージを読み込みました（言葉 ${n} 件）`;
     } catch (err) {
       statusEl.textContent = `パッケージを読み込めませんでした（ファイルが違うかもしれません）`;
@@ -627,10 +671,20 @@
   async function loadPackageFromServer() {
     statusEl.textContent = "パッケージを読み込んでいます…";
     try {
+      // Google ドライブの「package」フォルダ（manifest.json と中身）を優先する
+      const m = await fetch('/api/package/manifest', { headers: authHeaders() });
+      if (m.ok) {
+        const n = await applyPackage(await m.json(), async name => {
+          const r = await fetch(`/api/package/file/${encodeURIComponent(name)}`, { headers: authHeaders() });
+          return r.ok ? r.blob() : null;
+        });
+        statusEl.textContent = `準備ができました（パッケージを読み込みました。言葉 ${n} 件）`;
+        return;
+      }
       const r = await fetch('/api/package', { headers: authHeaders() });
       if (r.status === 404) { statusEl.textContent = "準備ができました（パッケージは設定されていません）"; return; }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || '読み込めませんでした');
-      const n = await applyPackage(await r.blob());
+      const n = await applyZip(await r.blob());
       statusEl.textContent = `準備ができました（パッケージを読み込みました。言葉 ${n} 件）`;
     } catch (err) {
       statusEl.textContent = `準備ができました（パッケージを読み込めませんでした：${err.message}）`;

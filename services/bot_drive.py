@@ -24,6 +24,7 @@ from google.oauth2 import service_account
 log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]  # 読むだけ。書き込みはしない
+FOLDER_MIME = "application/vnd.google-apps.folder"
 SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "knowledge.txt", "web_package.zip", "beta_persona.txt", "settings.txt"}
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 
@@ -56,6 +57,13 @@ def setting(key: str, default: str | None = None) -> str | None:
     return default
 
 
+_media: dict[str, bytes] = {}   # bot フォルダの「package」フォルダの中身（名前 → 中身）
+
+
+def get_media(name: str) -> bytes | None:
+    return _media.get(name)
+
+
 def get_bytes(name: str) -> bytes | None:
     return _files.get(name)
 
@@ -84,7 +92,7 @@ async def reload() -> dict[str, int]:
         while True:
             params = {
                 "q": f"'{folder_id}' in parents and trashed = false",
-                "fields": "nextPageToken,files(id,name)",
+                "fields": "nextPageToken,files(id,name,mimeType)",
                 "pageSize": "200",
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
@@ -110,6 +118,24 @@ async def reload() -> dict[str, int]:
                     raise BotDriveError(f"{item['name']} を読めませんでした（{resp.status}）。")
                 new_files[item["name"]] = await resp.read()
 
+    # 「package」フォルダの中身（manifest.json と、動画・画像）を読む。ファイルを入れ替えるだけで変えられる
+    new_media: dict[str, bytes] = {}
+    pkg = next((i for i in listing if i.get("name") == "package" and i.get("mimeType") == FOLDER_MIME), None)
+    if pkg:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(DRIVE_API, params={
+                "q": f"'{pkg['id']}' in parents and trashed = false",
+                "fields": "files(id,name)", "pageSize": "200",
+                "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
+            }, headers=headers) as resp:
+                children = (await resp.json()).get("files", []) if resp.status < 400 else []
+            for item in children:
+                async with session.get(f"{DRIVE_API}/{item['id']}", params={"alt": "media", "supportsAllDrives": "true"}, headers=headers) as resp:
+                    if resp.status < 400:
+                        new_media[item["name"]] = await resp.read()
+
     _files.clear()
     _files.update(new_files)
+    _media.clear()
+    _media.update(new_media)
     return {name: len(data) for name, data in sorted(new_files.items())}
