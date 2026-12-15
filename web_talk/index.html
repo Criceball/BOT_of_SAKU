@@ -435,10 +435,12 @@
         loadIdle(idleFront);
         whenReady(idleFront, () => { if (idleOn) showFront(); });
       }
-      // 待機画像は、動画の後ろにいつも出しておく（切り替えのときに黒くならないように）
-      const hasPic = pic.getAttribute('src') && !pic.dataset.broken;
-      pic.hidden = !hasPic;
-      placeholder.hidden = !!hasPic;
+      // 動画が映るまでは待機画像を出し、映ったら隠す（背景の画像が切り替えのときに透けないように）
+      if (!idleFront.classList.contains('on')) {
+        const hasPic = pic.getAttribute('src') && !pic.dataset.broken;
+        pic.hidden = !hasPic;
+        placeholder.hidden = !!hasPic;
+      }
       return;
     }
     stopIdle();
@@ -474,8 +476,13 @@
     el.src = url;
   }
   function showFront() {
+    // 新しい動画を上に重ねてフェードインする。前の動画は、重ね終わるまで映したままにする
+    idleFront.style.zIndex = 2;
+    idleBack.style.zIndex = 1;
     idleFront.classList.add('on');
     idleFront.play().catch(() => {});
+    pic.hidden = true;
+    placeholder.hidden = true;
     // 次の動画を、裏で読み込んでおく
     loadIdle(idleBack);
   }
@@ -493,8 +500,7 @@
         idleFront = idleBack;
         idleBack = old;
         showFront();
-        old.classList.remove('on');
-        old.pause();
+        setTimeout(() => { if (old !== idleFront) { old.classList.remove('on'); old.pause(); } }, 300);
       });
     });
     v.addEventListener('loadedmetadata', () => setStageRatio(v.videoWidth, v.videoHeight));
