@@ -319,6 +319,17 @@ async def start_beta(app: web.Application) -> None:
     app["beta_task"] = asyncio.create_task(beta_loop(app))
 
 
+async def load_drive(app: web.Application) -> None:
+    # Discord が 429 などでログインできなくても、Web画面は Drive の package を使えるように、ここでも読む
+    if not bot_drive.configured():
+        return
+    try:
+        await bot_drive.reload()
+        _diag("Drive の bot フォルダを読みました（Web）")
+    except Exception as e:
+        _diag(f"Drive を読めませんでした（Web）: {e!r}")
+
+
 async def package_manifest(request: web.Request) -> web.Response:
     # Google ドライブの bot フォルダの「package」フォルダの manifest.json
     data = bot_drive.get_media("manifest.json")
@@ -493,6 +504,7 @@ app = web.Application(middlewares=[require_access_key])
 app.on_startup.append(start_diagnostics)
 app.on_startup.append(load_filler)
 app.on_startup.append(start_beta)
+app.on_startup.append(load_drive)
 app.on_cleanup.append(stop_diagnostics)
 app.router.add_get("/", index)
 app.router.add_get("/healthz", healthz)   # Render のヘルスチェック用（軽くて、鍵もいらない）
