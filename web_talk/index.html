@@ -264,7 +264,7 @@
           talk: talkEntry,
           talkImage: talkImgEntry,
           moods: moods.map(({ kw, name, blob }) => ({ kw, name, blob })),
-          idle: idleVids.map(({ name, blob }) => ({ name, blob })),
+          idle: idleVids.filter(v => v.blob).map(({ name, blob }) => ({ name, blob })),
         }, KEY);
         tx.oncomplete = resolve;
         tx.onerror = () => reject(tx.error);
@@ -448,9 +448,28 @@
     if (el.readyState >= 3) fn();
     else el.addEventListener('canplay', fn, { once: true });
   }
-  function loadIdle(el) {
-    const pool = idleVids.length > 1 ? idleVids.filter(v => v.url !== idleFront.src) : idleVids;
-    el.src = pool[Math.floor(Math.random() * pool.length)].url;
+  // 待機の動画を1本選んで、el に入れる。サーバーから取るものは、使うときに取る
+  async function loadIdle(el) {
+    const skip = el === idleFront ? null : idleFront.dataset.name;
+    const pool = idleVids.length > 1 ? idleVids.filter(v => v.name !== skip) : idleVids;
+    const v = pool[Math.floor(Math.random() * pool.length)];
+    if (!v) { if (el === idleFront) { idleOn = false; showIdle(); } return; }
+    el.dataset.name = v.name;
+    let url = v.url;
+    if (!url) {
+      try {
+        const r = await fetch(`/api/package/file/${encodeURIComponent(v.name)}`, { headers: authHeaders() });
+        if (!r.ok) throw new Error(String(r.status));
+        url = URL.createObjectURL(await r.blob());
+      } catch (_) {
+        idleVids = idleVids.filter(x => x !== v);   // 取れなかった動画は外して、次を選ぶ
+        updateIdleName();
+        return loadIdle(el);
+      }
+      if (el._blobUrl) URL.revokeObjectURL(el._blobUrl);
+      el._blobUrl = url;
+    }
+    el.src = url;
   }
   function showFront() {
     idleFront.classList.add('on');
@@ -618,7 +637,7 @@
     return applyPackage(manifest, async name => { const f = zip.file(name); return f ? f.async('arraybuffer') : null; });
   }
   // manifest と、中身を取り出す関数から読み込む（zip でも、Drive のフォルダでも同じ）
-  async function applyPackage(manifest, getFile) {
+  async function applyPackage(manifest, getFile, lazy = false) {
     const load = async entry => {
       const b = await getFile(entry.file);
       if (!b) throw new Error(`中身がありません: ${entry.file}`);
@@ -629,8 +648,8 @@
     const talkImgBlob = manifest.talkImage ? await load(manifest.talkImage) : null;
     const moodBlobs = [];
     for (const m of manifest.moods || []) moodBlobs.push({ kw: m.kw, name: m.name, blob: await load(m) });
-    const idleBlobs = [];   // 待機の動画（manifest の idle に、ファイル名の一覧）
-    for (const f of manifest.idle || []) idleBlobs.push({ blob: await load({ file: f, name: f }), name: f });
+    const idleBlobs = [];   // 待機の動画（manifest の idle に、ファイル名の一覧）。lazy のときは、取るのを使うときまで待つ
+    if (!lazy) for (const f of manifest.idle || []) idleBlobs.push({ blob: await load({ file: f, name: f }), name: f });
 
     moods.forEach(m => URL.revokeObjectURL(m.url));
     moods = moodBlobs.map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
@@ -647,8 +666,8 @@
       pic.src = URL.createObjectURL(imageBlob);
     }
     if (manifest.idle) {
-      idleVids.forEach(v => URL.revokeObjectURL(v.url));
-      idleVids = idleBlobs.map(v => ({ ...v, url: URL.createObjectURL(v.blob) }));
+      idleVids.forEach(v => v.url && URL.revokeObjectURL(v.url));
+      idleVids = lazy ? manifest.idle.map(f => ({ name: f })) : idleBlobs.map(v => ({ ...v, url: URL.createObjectURL(v.blob) }));
       updateIdleName();
     }
     renderMoods();
@@ -677,7 +696,7 @@
         const n = await applyPackage(await m.json(), async name => {
           const r = await fetch(`/api/package/file/${encodeURIComponent(name)}`, { headers: authHeaders() });
           return r.ok ? r.blob() : null;
-        });
+        }, true);
         statusEl.textContent = `準備ができました（パッケージを読み込みました。言葉 ${n} 件）`;
         return;
       }
