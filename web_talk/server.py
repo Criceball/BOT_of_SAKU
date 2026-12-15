@@ -249,18 +249,21 @@ async def beta_reply(name: str | None, text: str | None) -> dict:
     ]
     model = model_budget.pick(WEB_CHAIN)
 
+    # ウェブ検索（browser_search）は gpt-oss のモデルだけで使える。予備のモデルでは使わない
+    searchable = model.startswith("openai/gpt-oss")
+
     def ask_model(choice: str):
+        extra = {"tools": web_search.GROQ_SEARCH_TOOLS, "tool_choice": choice} if searchable else {}
         return groq_client.chat.completions.create(
             messages=messages,
             model=model,
             max_completion_tokens=BETA_MAX_TOKENS,
-            tools=web_search.GROQ_SEARCH_TOOLS,   # ネットで調べる（必要なときだけ）
-            tool_choice=choice,
             reasoning_effort="low",
+            **extra,
         )
     # 事実を聞かれたら必ず調べる（auto だと調べずに答えてしまうことが多かった）。
     # ただし、調べずに答えられると Groq がエラーにするので、そのときは auto で答え直す
-    want = "required" if user_entry and BETA_QUESTION.search(text) else "auto"
+    want = "required" if searchable and user_entry and BETA_QUESTION.search(text) else "auto"
     try:
         completion = await asyncio.to_thread(ask_model, want)
     except Exception as e:
@@ -269,7 +272,10 @@ async def beta_reply(name: str | None, text: str | None) -> dict:
         completion = await asyncio.to_thread(ask_model, "auto")
     if completion.usage:
         await model_budget.record(completion.usage.total_tokens, model)
-    raw = sanitize_reply(web_search.clean_answer(completion.choices[0].message.content), web_persona())
+    answer = web_search.clean_answer(completion.choices[0].message.content)
+    if not answer.strip():
+        raise RuntimeError("返事が空でした（もう一度、話しかけてください）")
+    raw = sanitize_reply(answer, web_persona())
     return beta_add("AI", strip_emotions(raw), parse_emotions(raw))
 
 
