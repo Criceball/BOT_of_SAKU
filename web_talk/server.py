@@ -241,23 +241,33 @@ def beta_add(speaker: str, text: str, sentences: list | None = None) -> dict:
 async def beta_reply(name: str | None, text: str | None) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     user_entry = beta_add(name, text) if name else None
-    lines = "\n".join(f"{_safe(BETA_NAME if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
+    ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
+    lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
     ask = "次の発言に、AI として返事をしてください。" if user_entry else "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
     messages = [
         {"role": "system", "content": beta_persona()},
         {"role": "user", "content": f"<会話>\n{lines}\n</会話>\n{ask}"},
     ]
     model = model_budget.pick(WEB_CHAIN)
-    completion = await asyncio.to_thread(
-        groq_client.chat.completions.create,
-        messages=messages,
-        model=model,
-        max_completion_tokens=BETA_MAX_TOKENS,
-        tools=web_search.GROQ_SEARCH_TOOLS,   # ネットで調べる（必要なときだけ）
-        # 事実を聞かれたら必ず調べる（auto だと調べずに答えてしまうことが多かった）
-        tool_choice="required" if user_entry and BETA_QUESTION.search(text) else "auto",
-        reasoning_effort="low",
-    )
+
+    def ask_model(choice: str):
+        return groq_client.chat.completions.create(
+            messages=messages,
+            model=model,
+            max_completion_tokens=BETA_MAX_TOKENS,
+            tools=web_search.GROQ_SEARCH_TOOLS,   # ネットで調べる（必要なときだけ）
+            tool_choice=choice,
+            reasoning_effort="low",
+        )
+    # 事実を聞かれたら必ず調べる（auto だと調べずに答えてしまうことが多かった）。
+    # ただし、調べずに答えられると Groq がエラーにするので、そのときは auto で答え直す
+    want = "required" if user_entry and BETA_QUESTION.search(text) else "auto"
+    try:
+        completion = await asyncio.to_thread(ask_model, want)
+    except Exception as e:
+        if want == "auto" or "tool_use_failed" not in str(e):
+            raise
+        completion = await asyncio.to_thread(ask_model, "auto")
     if completion.usage:
         await model_budget.record(completion.usage.total_tokens, model)
     raw = sanitize_reply(web_search.clean_answer(completion.choices[0].message.content), beta_persona())
