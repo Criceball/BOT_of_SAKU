@@ -432,8 +432,8 @@
       // β版のときだけ、待機の動画をランダムに流す（終わるたびに次を選ぶ）
       if (!idleOn) {
         idleOn = true;
-        loadIdle(idleFront);
-        whenReady(idleFront, () => { if (idleOn) showFront(); });
+        // 動画を入れてから準備を待つ（前の動画の準備状態で先に始めないように）
+        loadIdle(idleFront).then(() => whenReady(idleFront, () => { if (idleOn) showFront(); }));
       }
       // 動画が映るまでは待機画像を出し、映ったら隠す（背景の画像が切り替えのときに透けないように）
       if (!idleFront.classList.contains('on')) {
@@ -1055,10 +1055,19 @@
         await fillerDone;
         return;
       }
-      show(`AI：${j.reply}`);
-      if (betaOn) lastSeen = j.id;   // 自分の発言と返事は、フィードで二重に読まない
-      statusEl.textContent = "話しています…";
-      await speakReply(j.sentences || [{ emotion: null, text: j.reply }], myGen, signal);
+      if (betaOn) {
+        // みんなの画面は、フィードの読み上げの列に入れる（自分の返事も、二重に読まない）
+        lastSeen = Math.max(lastSeen, j.id);
+        if (!heard.has(j.id)) {
+          heard.add(j.id);
+          show(`AI：${j.reply}`);
+          betaQueue.push(j.sentences || [{ emotion: null, text: j.reply }]);
+        }
+      } else {
+        show(`AI：${j.reply}`);
+        statusEl.textContent = "話しています…";
+        await speakReply(j.sentences || [{ emotion: null, text: j.reply }], myGen, signal);
+      }
     } catch (e) {
       if (myGen === gen) {
         subtitle.textContent = e.name === 'AbortError'
@@ -1074,6 +1083,7 @@
         showIdle();
         statusEl.textContent = listening ? "聞いています…" : "";
         startRec();
+        if (betaOn) drainBeta();   // みんなの返事の読み上げが残っていれば、続けて読む
       }
     }
   }
@@ -1121,6 +1131,7 @@
   // ---- β版：ネットで調べて、みんなと話す（部活のデータは読まない）。発言はフィードで受け取る ----
   let betaOn = false, betaName = '参加者', lastSeen = -1, betaTimer = null;
   const betaQueue = [];   // 読み上げを待っている AI の返事（文ごとの配列）
+  const heard = new Set(); // 聞いた（読み上げに入れた）AI の返事の番号。二重に読まないため
   const betaLines = [];
   function show(line) {
     if (!betaOn) { subtitle.textContent = line; return; }
@@ -1152,7 +1163,11 @@
       if (lastSeen < 0) { lastSeen = j.last; return; }   // 入ったときは、今までの分は読み上げない
       for (const e of j.entries) {
         lastSeen = Math.max(lastSeen, e.id);
-        if (e.speaker === 'AI') { show(`AI：${e.text}`); betaQueue.push(e.sentences || [{ emotion: null, text: e.text }]); }
+        if (e.speaker === 'AI') {
+          if (heard.has(e.id)) continue;
+          heard.add(e.id);
+          show(`AI：${e.text}`); betaQueue.push(e.sentences || [{ emotion: null, text: e.text }]);
+        }
         else if (e.speaker !== betaName) show(`${e.speaker}：${e.text}`);   // 自分の発言は、送ったときに出している
       }
       drainBeta();
