@@ -108,8 +108,31 @@ def access_token() -> str:
     return creds.token
 
 
+_versions: dict[str, str] = {}   # Drive のファイルID → 中身の版（md5 か更新日時）
+_blobs: dict[str, bytes] = {}    # Drive のファイルID → 中身（版が同じなら、取り直さない）
+_media_sig: dict[str, str] = {}  # 待機の動画の名前 → 版（変わったら、覚えている分を捨てる）
+
+
+def _version(item: dict) -> str:
+    return item.get("md5Checksum") or item.get("modifiedTime") or ""
+
+
+async def _fetch(session: aiohttp.ClientSession, headers: dict, item: dict) -> bytes | None:
+    # 前と同じ版なら、覚えている中身を使う（変わったファイルだけ Drive から取る）
+    ver = _version(item)
+    if item["id"] in _blobs and _versions.get(item["id"]) == ver:
+        return _blobs[item["id"]]
+    async with session.get(f"{DRIVE_API}/{item['id']}", params={"alt": "media", "supportsAllDrives": "true"}, headers=headers) as resp:
+        if resp.status >= 400:
+            return None
+        data = await resp.read()
+    _versions[item["id"]] = ver
+    _blobs[item["id"]] = data
+    return data
+
+
 async def reload() -> dict[str, int]:
-    """フォルダを読み直す。読めたファイル名とバイト数を返す。失敗したときは、前の内容を残す。"""
+    """フォルダを読み直す。変わったファイルだけ取り直す。読めたファイル名とバイト数を返す。失敗したときは、前の内容を残す。"""
     if not configured():
         raise BotDriveError("Google ドライブの設定（BOT_DRIVE_FOLDER_ID と GOOGLE_SERVICE_ACCOUNT_JSON）がありません。")
     folder_id = os.environ["BOT_DRIVE_FOLDER_ID"].strip()
@@ -118,13 +141,14 @@ async def reload() -> dict[str, int]:
 
     timeout = aiohttp.ClientTimeout(total=300)
     new_files: dict[str, bytes] = {}
+    live: set[str] = set()   # いま Drive にあるファイルのID（それ以外は覚えておく必要がない）
     async with aiohttp.ClientSession(timeout=timeout) as session:
         listing: list[dict] = []
         page_token = None
         while True:
             params = {
                 "q": f"'{folder_id}' in parents and trashed = false",
-                "fields": "nextPageToken,files(id,name,mimeType)",
+                "fields": "nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime)",
                 "pageSize": "200",
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
@@ -141,31 +165,29 @@ async def reload() -> dict[str, int]:
             if not page_token:
                 break
 
+        live.update(i["id"] for i in listing)
         for item in listing:
             if item.get("name") not in SUPPORTED_NAMES:
                 continue
-            url = f"{DRIVE_API}/{item['id']}"
-            async with session.get(url, params={"alt": "media", "supportsAllDrives": "true"}, headers=headers) as resp:
-                if resp.status >= 400:
-                    raise BotDriveError(f"{item['name']} を読めませんでした（{resp.status}）。")
-                new_files[item["name"]] = await resp.read()
+            data = await _fetch(session, headers, item)
+            if data is None:
+                raise BotDriveError(f"{item['name']} を読めませんでした。")
+            new_files[item["name"]] = data
 
     # 「package」フォルダの中身（manifest.json と、動画・画像）を読む。ファイルを入れ替えるだけで変えられる
     new_media: dict[str, bytes] = {}
     new_ids: dict[str, str] = {}
+    new_sig: dict[str, str] = {}
     pkg = next((i for i in listing if i.get("name") == "package" and i.get("mimeType") == FOLDER_MIME), None)
     if pkg:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(DRIVE_API, params={
                 "q": f"'{pkg['id']}' in parents and trashed = false",
-                "fields": "files(id,name)", "pageSize": "200",
+                "fields": "files(id,name,md5Checksum,modifiedTime)", "pageSize": "200",
                 "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
             }, headers=headers) as resp:
                 children = (await resp.json()).get("files", []) if resp.status < 400 else []
-
-            async def fetch_one(item: dict) -> bytes | None:
-                async with session.get(f"{DRIVE_API}/{item['id']}", params={"alt": "media", "supportsAllDrives": "true"}, headers=headers) as resp:
-                    return await resp.read() if resp.status < 400 else None
+            live.update(i["id"] for i in children)
 
             # manifest.json を先に読み、idle に書かれた動画は、中身を持たずに ID だけ覚える
             children.sort(key=lambda i: i.get("name") != "manifest.json")
@@ -173,8 +195,9 @@ async def reload() -> dict[str, int]:
             for item in children:
                 if item.get("name") in idle_names:
                     new_ids[item["name"]] = item["id"]
+                    new_sig[item["name"]] = _version(item)
                     continue
-                data = await fetch_one(item)
+                data = await _fetch(session, headers, item)
                 if data is None:
                     continue
                 new_media[item["name"]] = data
@@ -184,11 +207,21 @@ async def reload() -> dict[str, int]:
                     except ValueError:
                         idle_names = set()
 
+    # 待機の動画は、ID か版が変わったものだけ、覚えている分を捨てる
+    for name in list(_cache):
+        if _media_ids.get(name) != new_ids.get(name) or _media_sig.get(name) != new_sig.get(name):
+            _cache.pop(name)
+    for fid in list(_blobs):
+        if fid not in live:
+            _blobs.pop(fid)
+            _versions.pop(fid, None)
+
     _files.clear()
     _files.update(new_files)
     _media.clear()
     _media.update(new_media)
     _media_ids.clear()
     _media_ids.update(new_ids)
-    _cache.clear()
+    _media_sig.clear()
+    _media_sig.update(new_sig)
     return {name: len(data) for name, data in sorted(new_files.items())}
