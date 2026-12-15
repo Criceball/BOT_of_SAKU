@@ -530,16 +530,24 @@
   }
 
   // 話している間の表示：動画を重ねる。読み込み中は、下の基本の画像が見えたままになる
-  function playVideo(url) {
+  // opt.once: 最初から終わりまで一回だけ再生する（言葉の動画）。opt.speed の文の長さに合わせ、3秒以上の動画は速さを変える
+  function playVideo(url, opt = {}) {
     showTalkBase();
     const el = videoFor(url);
-    if (cur === el) { el.play().catch(() => {}); return; }
+    el.loop = !opt.once;
+    el.playbackRate = 1;
+    const fit = () => {
+      if (opt.once && opt.speed && el.duration >= 3) el.playbackRate = Math.min(2, Math.max(0.5, el.duration / opt.speed));
+    };
+    if (opt.once) el.addEventListener('ended', opt.onEnd, { once: true });
+    if (cur === el) { el.currentTime = 0; fit(); el.play().catch(() => {}); return; }
     const prev = cur;
     cur = el;
     // 新しい動画が映せるようになってから、前の動画と入れ替える（その間は前の映像のまま）
     const reveal = () => {
       if (cur !== el) return;
       el.currentTime = 0;
+      fit();
       el.classList.add('on');
       setStageRatio(el.videoWidth, el.videoHeight);
       if (prev) { prev.classList.remove('on'); prev.pause(); }
@@ -975,6 +983,10 @@
           .catch(() => {});
       }
       // 再生の位置を細かく見て（約0.03秒ごと）、言葉の動画に切り替える
+      // 言葉の動画は、言葉に反応した時から終わりまで一回だけ流し、終わったら基本の動画に戻る
+      const fired = new Set();
+      let moodOn = false;
+      const back = () => { moodOn = false; shown = base; show(base); };
       const timer = setInterval(() => {
         const d = replyEl.duration;
         if (!isFinite(d) || d <= 0) return;
@@ -982,8 +994,10 @@
         let hit;
         if (cueTimes) hit = cueTimes.find(c => now >= c.from && now < c.to);
         else { const t = now / d; hit = cuesFrac.find(c => t >= c.start && t < c.end); }
-        const want = hit ? hit.url : base;
-        if (want !== shown) { shown = want; show(want); }
+        if (hit && !fired.has(hit) && !moodOn) {
+          fired.add(hit); moodOn = true; shown = hit.url;
+          playVideo(hit.url, { once: true, speed: d, onEnd: back });
+        } else if (!hit && !moodOn && shown !== base) { shown = base; show(base); }
       }, 30);
       await new Promise(resolve => {
         resolvePlay = resolve;
