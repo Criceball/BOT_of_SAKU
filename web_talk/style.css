@@ -1,0 +1,182 @@
+  /* Apple 風（ライト）。色は1つのアクセント（#0066cc）だけ。影は使わず、境界線と面の色で区切る */
+  :root {
+    color-scheme: light;
+    --ink: #1d1d1f; --ink-2: #333333; --muted: #7a7a7a;
+    --primary: #0066cc; --primary-hover: #0077ed; --focus: #0071e3;
+    --canvas: #ffffff; --parchment: #f5f5f7;
+    --hairline: #e0e0e0; --divider: #f0f0f0; --danger: #ff3b30;
+  }
+  * { box-sizing: border-box; }
+  /* 文字をコピーできないように、選択と青いハイライトを出さない（入力欄だけは使える） */
+  body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  ::selection { background: transparent; }
+  input { -webkit-user-select: text; user-select: text; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--parchment); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Hiragino Sans",
+      "Hiragino Kaku Gothic ProN", "Yu Gothic", system-ui, sans-serif;
+    font-size: 17px; line-height: 1.47; letter-spacing: -0.022em;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 参加画面：中央に白いカードを置く */
+  #join { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  #join .card {
+    width: 100%; max-width: 400px; background: var(--canvas); border-radius: 18px;
+    padding: 36px 28px; display: flex; flex-direction: column; gap: 12px;
+  }
+  #join h1 { font-size: clamp(28px, 7vw, 40px); font-weight: 700; letter-spacing: -0.005em; line-height: 1.1; text-align: center; margin: 0 0 14px; }
+  #join label { font-size: 13px; font-weight: 600; color: var(--muted); letter-spacing: 0; }
+  #joinMsg { min-height: 1.3em; font-size: 14px; color: var(--danger); text-align: center; margin: 0; letter-spacing: 0; }
+
+  .switches { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+  .switch { position: relative; display: inline-flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; user-select: none; }
+  .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .switch .track { width: 40px; height: 22px; border-radius: 999px; background: #8e8e93; position: relative; transition: background .2s; flex: 0 0 auto; }
+  .switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .2s; }
+  .switch input:checked + .track { background: #34c759; }
+  .switch input:checked + .track::after { transform: translateX(18px); }
+  .switch input:focus-visible + .track { outline: 2px solid #0a84ff; outline-offset: 2px; }
+  /* 画面：映像は黒い「舞台」、操作は白いすりガラスの帯 */
+  #room { position: fixed; inset: 0; background: var(--parchment); display: flex; flex-direction: column; }
+  /* 窓の形は、表示している画像・動画の縦横比に合わせる（初めは縦横 9:16）。黒い帯が見えないようにする */
+  #stage {
+    --ar: 0.5625;                                   /* 幅 ÷ 高さ（9:16） */
+    position: relative; flex: 0 0 auto; margin: 0 auto; border-radius: 0; background: #000; overflow: hidden;
+    width: min(100vw, calc(56vh * var(--ar))); aspect-ratio: var(--ar); container-type: inline-size;
+  }
+  #pic, #talkPic { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  #pic { z-index: 0; }   /* 待機の画像は、いつも動画の後ろ */
+  #talkPic[hidden] { display: none !important; }
+  /* 動画は、場面ごとに1つずつ用意して、読み込み済みのものを切り替える（読み直さないので映像がちらつかない） */
+  #reactionLayer { position: absolute; inset: 0; z-index: 5; pointer-events: none; overflow: hidden; }
+  .floatReaction { position: absolute; bottom: 6%; font-size: 34px; line-height: 1; animation: floatUp 2.6s ease-out forwards; }
+  .floatReaction img { width: 40px; height: 40px; display: block; }
+  @keyframes floatUp { from { transform: translateY(0); opacity: 1; } to { transform: translateY(-70vh); opacity: 0; } }
+  .vclip { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; opacity: 0; }
+  .vclip.on { opacity: 1; }
+  #idleVideo, #idleVideo2 { transition: opacity .25s; }
+  #placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #f5f5f7; opacity: 0.6; font-size: 17px; }
+
+
+  [hidden] { display: none !important; }
+  /* 舞台の演出：狂気ゲージ（左の縦）・コメント（右から左へ流れる）・疑似スパチャ（右上のカード） */
+  #gauge { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); z-index: 6; pointer-events: none;
+    display: flex; flex-direction: column; align-items: center; gap: 6px; color: #fff; font-size: 12px; text-shadow: 0 1px 3px #000; }
+  #gauge .gaugeBars { display: flex; flex-direction: column; gap: 4px; }
+  #gauge .gaugeBars > div { width: 44px; height: 12px; border-radius: 3px; background: #3a3a3c; transition: background .2s; }
+  #gauge .gaugeBars > div.lit.y { background: #ffd60a; }
+  #gauge .gaugeBars > div.lit.o { background: #ff9500; }
+  #gauge .gaugeBars > div.lit.r { background: #ff3b30; }
+  #commentLayer { position: absolute; inset: 0; z-index: 5; overflow: hidden; pointer-events: none; }
+  #commentLayer .comment { position: absolute; left: 0; white-space: nowrap; color: #fff; font-size: clamp(14px, 2.4vw, 22px);
+    font-weight: 700; text-shadow: 0 1px 3px #000, 0 0 6px #000; }
+  #superchatCard { position: absolute; top: 10px; right: 10px; z-index: 7; width: min(300px, 62%); border-radius: 10px; overflow: hidden;
+    color: #fff; box-shadow: 0 4px 14px rgba(0,0,0,.4); opacity: 0; transform: translateY(-8px); transition: opacity .3s, transform .3s; pointer-events: none; }
+  #superchatCard.on { opacity: 1; transform: none; }
+  #superchatCard.blue { --c: #1e88e5; } #superchatCard.cyan { --c: #00e5ff; } #superchatCard.green { --c: #1de9b6; }
+  #superchatCard.yellow { --c: #ffca28; color: #222; } #superchatCard.orange { --c: #ff9100; }
+  #superchatCard.magenta { --c: #e91e63; } #superchatCard.red { --c: #e62117; }
+  #superchatCard .scHead { background: var(--c); padding: 8px 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 700; }
+  #superchatCard .scAmount { font-size: 20px; font-weight: 800; }
+  #superchatCard .scBody { background: var(--c); padding: 2px 10px 8px; font-size: 11px; opacity: .85; }
+  /* コメント（弾幕）：CommentCoreLibrary の舞台。読めなかったときは自前の .comment で流す */
+  #commentLayer { z-index: 8; }
+  #commentStage { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  #commentStage .cmt { font-family: inherit; font-weight: 700; }
+  /* クイズ：ミリオネア風の青いバー（問題＋A〜Dの2列×2行）を映像の下部に重ねる */
+  #quizOverlay { position: absolute; left: 0; right: 0; bottom: 3.5%; z-index: 6; pointer-events: none;
+    display: flex; flex-direction: column; align-items: center; gap: 1.2cqw; padding: 0 2%; }
+  .quizBar { position: relative; color: #fff; text-align: center; font-weight: 700; line-height: 1.3;
+    background: linear-gradient(180deg, #1a3fae 0%, #0a1e6e 45%, #06124a 100%);
+    border: 2px solid #5db9ff; box-shadow: 0 0 10px rgba(60,160,255,.65), inset 0 0 18px rgba(0,60,200,.8);
+    clip-path: polygon(3.5% 0, 96.5% 0, 100% 50%, 96.5% 100%, 3.5% 100%, 0 50%); }
+  .quizBar::before, .quizBar::after { content: ""; position: absolute; top: 50%; width: 6%; height: 2px; background: #5db9ff; }
+  .quizBar::before { left: -6%; } .quizBar::after { right: -6%; }
+  #quizQuestion { width: 88%; padding: 1.4cqw 6%; font-size: 22px; font-size: clamp(14px, 2.6cqw, 34px); }
+  .quizOptions { width: 88%; display: grid; grid-template-columns: 1fr 1fr; gap: 1cqw 2.5%; }
+  .quizOption { padding: 1cqw 8% 1cqw 12%; text-align: left; font-size: 18px; font-size: clamp(12px, 2.1cqw, 27px);
+    clip-path: polygon(7% 0, 93% 0, 100% 50%, 93% 100%, 7% 100%, 0 50%); }
+  .quizOption .quizLabel { color: #ffb84d; margin-right: .6em; }
+  .quizOption.correct { background: linear-gradient(180deg, #2fae4e 0%, #14702e 50%, #0a4a1e 100%);
+    border-color: #8dffab; box-shadow: 0 0 14px rgba(80,255,140,.8), inset 0 0 18px rgba(0,160,60,.8); }
+  #quizWhy { width: 88%; color: #fff; text-align: center; font-weight: 700; text-shadow: 0 1px 4px #000;
+    font-size: 16px; font-size: clamp(12px, 1.9cqw, 24px); }
+  /* 大喜利：IPPONグランプリ風の背景画像を全面に出し、中央の画面にお題を重ねる */
+  #oogiriOverlay { position: absolute; inset: 0; z-index: 4; pointer-events: none; background: #111; }
+  #oogiriBg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .oogiriTitle { position: absolute; left: 50%; top: 17.8%; transform: translate(-50%, -50%);
+    color: #5a4614; font-weight: 700; font-size: 26px; font-size: clamp(14px, 2.65cqw, 40px); }
+  #oogiriPrompt { position: absolute; left: 50%; top: 28.5%; transform: translateX(-50%); width: 54%;
+    color: #1a1a1a; font-weight: 700; text-align: center; line-height: 1.55; white-space: pre-wrap;
+    font-size: 34px; font-size: clamp(16px, 3.4cqw, 52px); }
+  @keyframes stageShake { 0%,100%{transform:none} 20%{transform:translate(-6px,2px)} 40%{transform:translate(6px,-2px)} 60%{transform:translate(-4px,-2px)} 80%{transform:translate(4px,2px)} }
+  #stage.shake { animation: stageShake .5s ease-in-out 2; }
+
+  /* 小窓（別窓が使えないスマホなどは、画面の中に小さく出す） */
+  #room.mini { background: var(--parchment); }
+  #room.mini #stage {
+    position: fixed; inset: auto; top: 16px; right: 16px; margin: 0; width: min(300px, 60vw);
+    border-radius: 14px; border: 1px solid var(--hairline); z-index: 20;
+  }
+
+  #ui {
+    flex: 0 1 auto; min-height: 0; max-height: 60vh; overflow: hidden; box-sizing: border-box;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    padding: 10px 14px 14px; background: var(--parchment);
+  }
+  #ui > * { flex-shrink: 0; }
+  #room.mini #ui { background: var(--parchment); }
+
+  #status { font-size: 13px; color: var(--muted); min-height: 1.2em; letter-spacing: 0; text-align: center; }
+  /* 返事の文は、長くても専用の枠の中でスクロールする（下のボタンに被らない） */
+  .row { display: flex; gap: 6px; width: 100%; max-width: 680px; flex-wrap: wrap; justify-content: center; align-items: center; }
+  .row input[type=text], #join input {
+    border: 1px solid var(--hairline); background: var(--canvas); color: var(--ink);
+    font: inherit; font-size: 17px; letter-spacing: -0.022em; outline: none;
+  }
+  .row input[type=text] { flex: 1; min-width: 130px; padding: 7px 14px; font-size: 15px; border-radius: 999px; }
+  #join input { padding: 12px 16px; border-radius: 12px; }
+  .row input[type=text]:focus, #join input:focus { outline: none; border-color: var(--muted); }
+
+  /* 動画などの設定は、折りたたんでおく（開いても、この枠の中でスクロールする） */
+  .panel {
+    width: 100%; max-width: 680px; background: var(--canvas); border: 1px solid var(--hairline);
+    border-radius: 14px; padding: 8px 14px; flex: 0 1 auto; min-height: 0; max-height: 32vh; overflow-y: auto;
+  }
+  .panel summary { cursor: pointer; font-size: 14px; font-weight: 600; letter-spacing: 0; list-style: none; padding: 2px 0; }
+  .panel summary::-webkit-details-marker { display: none; }
+  .panel-body { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+  #moodList { list-style: none; margin: 0; padding: 0; font-size: 15px; }
+  #moodList li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--divider); }
+  #moodList button { padding: 3px 10px; font-size: 13px; }
+  .hint { font-size: 13px; color: var(--muted); margin: 0; letter-spacing: 0; line-height: 1.5; }
+
+  /* ボタン：CTA は青い pill、それ以外は青い線の pill */
+  button, .btn {
+    font: inherit; font-size: 14px; letter-spacing: 0; line-height: 1.2;
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 7px 14px; border-radius: 999px; border: 1px solid var(--primary);
+    background: var(--primary); color: #fff; cursor: pointer; transition: background 0.15s, transform 0.12s;
+  }
+  button:hover, .btn:hover { opacity: 0.85; }
+  button:active, .btn:active { transform: scale(0.95); }
+  button, .btn, label { outline: none; -webkit-tap-highlight-color: transparent; }
+  button:disabled { background: var(--hairline); border-color: var(--hairline); color: var(--muted); cursor: default; transform: none; }
+  .secondary { background: transparent; color: var(--primary); border-color: var(--primary); }
+  .btn input { display: none; }
+  #join button { width: 100%; padding: 13px 22px; margin-top: 6px; font-size: 17px; }
+  #join button:disabled { background: var(--hairline); border-color: var(--hairline); color: var(--muted); }
+
+  @media (max-width: 600px) {
+    body { font-size: 16px; }
+    #ui { padding: 8px 10px 12px; gap: 6px; }
+  }
+  /* 全画面のときは、操作の帯を出さない（Escで戻れます） */
+  html.fs #ui { display: none; }
+  html.fs #room { background: #000; }
+  html.fs #stage { margin: 0; border-radius: 0; width: 100vw; height: 100vh; aspect-ratio: auto; }
+  /* 小窓のまま全画面にしたときも、映像が画面いっぱいになるように（小窓の位置と幅の指定を上書き） */
+  html.fs #room.mini #stage { inset: 0; top: 0; right: 0; width: 100vw; height: 100vh; border: 0; border-radius: 0; }
+  html.fs #room.mini { background: #000; }

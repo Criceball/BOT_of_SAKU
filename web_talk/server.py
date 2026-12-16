@@ -146,6 +146,36 @@ async def index(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(ROOT / "index.html")
 
 
+# 画面の部品（CSS・JS・同梱ライブラリ）。Discordアクティビティでは外部CDNが
+# CSPでブロックされるため、全部このサーバーから相対パスで配る。
+STATIC_FILES = {
+    "style.css": "text/css",
+    "app.js": "text/javascript",
+    "activity.js": "text/javascript",
+}
+VENDOR_FILES = {
+    "comment-core-library.css": "text/css",
+    "CommentCoreLibrary.min.js": "text/javascript",
+    "danmaku.canvas.min.js": "text/javascript",
+    "jszip.min.js": "text/javascript",
+    "discord-embedded-app-sdk.mjs": "text/javascript",
+}
+
+
+async def static_file(request: web.Request) -> web.StreamResponse:
+    name = request.match_info["name"]
+    if name not in STATIC_FILES:
+        raise web.HTTPNotFound()
+    return web.FileResponse(ROOT / name, headers={"Content-Type": STATIC_FILES[name]})
+
+
+async def vendor_file(request: web.Request) -> web.StreamResponse:
+    name = request.match_info["name"]
+    if name not in VENDOR_FILES:
+        raise web.HTTPNotFound()
+    return web.FileResponse(ROOT / "vendor" / name, headers={"Content-Type": VENDOR_FILES[name]})
+
+
 async def avatar(request: web.Request) -> web.StreamResponse:
     path = ROOT / "avatar.png"
     if not path.exists():
@@ -689,6 +719,8 @@ app.on_cleanup.append(stop_diagnostics)
 app.router.add_get("/", index)
 app.router.add_get("/healthz", healthz)   # Render のヘルスチェック用（軽くて、鍵もいらない）
 app.router.add_get("/avatar.png", avatar)
+app.router.add_get("/{name:style.css|app.js|activity.js}", static_file)
+app.router.add_get("/vendor/{name}", vendor_file)
 app.router.add_post("/api/chat", chat)
 app.router.add_post("/api/tts", tts)
 app.router.add_get("/api/filler", filler)
