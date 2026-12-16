@@ -267,10 +267,12 @@ async def on_ready():
     print(f"ログイン成功ですよ〜: {bot.user.name}")
 
 
-def sync_channel_id() -> int | None:
-    # 指定したチャンネルの発言は、Web画面（β版）と同期する。settings.txt の SYNC_CHANNEL_ID か環境変数
-    raw = (bot_drive.setting("SYNC_CHANNEL_ID", os.getenv("SYNC_CHANNEL_ID", "")) or "").strip()
-    return int(raw) if raw.isdigit() else None
+def is_sync_channel(channel) -> bool:
+    # 指定したチャンネルの発言は、Web画面（β版）と同期する。チャンネルの名前（#なし）か ID。settings.txt の SYNC_CHANNEL か環境変数
+    raw = (bot_drive.setting("SYNC_CHANNEL", os.getenv("SYNC_CHANNEL", "")) or "").strip().lstrip("#")
+    if not raw:
+        return False
+    return channel.id == int(raw) if raw.isdigit() else channel.name == raw
 
 
 async def sync_channel_reply(message: discord.Message) -> None:
@@ -299,7 +301,7 @@ async def on_message(message: discord.Message):
         return
 
     # 同期するチャンネルの発言は、Web画面の会話として返事する
-    if message.channel.id == sync_channel_id():
+    if is_sync_channel(message.channel):
         await sync_channel_reply(message)
         return
 
