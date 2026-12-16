@@ -499,6 +499,14 @@ async def package_manifest(request: web.Request) -> web.Response:
     return web.Response(body=data, content_type="application/json")
 
 
+async def quiz_video(request: web.Request) -> web.Response:
+    # Drive のボットフォルダ直下の quiz.mp4（クイズ中に流す）
+    data = bot_drive.get_file("quiz.mp4")
+    if data is None:
+        return json_error("quiz.mp4 がありません", 404)
+    return web.Response(body=data, content_type="video/mp4")
+
+
 async def package_file(request: web.Request) -> web.Response:
     name = request.match_info["name"]
     try:
@@ -680,6 +688,7 @@ app.router.add_post("/api/reset", reset)
 app.router.add_post("/api/beta/say", beta_say)
 app.router.add_get("/api/package/manifest", package_manifest)
 app.router.add_get("/api/package/file/{name}", package_file)
+app.router.add_get("/api/quiz/video", quiz_video)
 app.router.add_get("/api/beta/feed", beta_feed)
 code_store.add_routes(app)  # /code で作ったページの表示（/view/<id>、/raw/<id>）
 

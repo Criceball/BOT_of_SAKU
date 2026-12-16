@@ -7,7 +7,7 @@
 フォルダには、次の名前のファイルを置く（ほかの名前は読まない）。
 - persona.txt（性格）、web_persona.txt（Web画面の性格）、club.txt（部活の情報）
 - knowledge.txt（参考資料）、web_package.zip（Web画面の言葉・動画のパッケージ）
-- quiz.csv（クイズ）、oogiri.txt（大喜利のお題）
+- quiz.csv（クイズ）、oogiri.txt（大喜利のお題）、quiz.mp4（クイズ中に流す動画）
 
 テキストは、Google ドキュメントではなく、テキストファイル（.txt）としてアップロードしてください。
 読み直しは /load コマンド、または起動のときに行います。
@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]  # 読むだけ。書き込みはしない
 FOLDER_MIME = "application/vnd.google-apps.folder"
-SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "knowledge.txt", "web_package.zip", "beta_persona.txt", "settings.txt", "quiz.csv", "oogiri.txt"}
+SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "knowledge.txt", "web_package.zip", "beta_persona.txt", "settings.txt", "quiz.csv", "oogiri.txt", "quiz.mp4"}
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 
 _files: dict[str, bytes] = {}
@@ -39,6 +39,10 @@ class BotDriveError(Exception):
 
 def configured() -> bool:
     return bool(os.getenv("BOT_DRIVE_FOLDER_ID", "").strip() and os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip())
+
+
+def get_file(name: str) -> bytes | None:
+    return _files.get(name)
 
 
 def get_text(name: str) -> str | None:

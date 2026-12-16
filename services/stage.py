@@ -202,11 +202,13 @@ class Stage:
         return self.quiz
 
     def answer_quiz(self, user_key, name, index, now):
-        """リアクションの番号（0始まり）を受け付ける。同じ人は最初の答えだけ数える。"""
+        """番号（0始まり）を受け付ける。その人の最初の答えだけ (名前, 番号) を返す。2回目以降と時間切れは None。"""
         if not self.quiz or now >= self.quiz["ends_at"] or not 0 <= index < len(self.quiz["options"]):
-            return False
-        self.quiz["answers"].setdefault(str(user_key), (_clean(name, 12) or "参加者", index))
-        return True
+            return None
+        if str(user_key) in self.quiz["answers"]:
+            return None
+        self.quiz["answers"][str(user_key)] = (_clean(name, 12) or "参加者", index)
+        return self.quiz["answers"][str(user_key)]
 
     def end_quiz(self):
         quiz, self.quiz = self.quiz, None
