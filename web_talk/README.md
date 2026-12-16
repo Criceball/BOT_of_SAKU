@@ -63,6 +63,30 @@ Discord のボットを使わず、ブラウザでAIと話せる画面です。�
 2. 「画面共有」を押して、**Chrome のタブ** を選ぶ。
 3. 「音声も共有」をオンにする。
 
+## Discordアクティビティ（ボイスチャンネルの中で舞台を見る）
+
+画面共有の代わりに、Discord のボイスチャンネルの中でこの画面（舞台）を開けます。
+スマホで Chrome を背面に置くと弾幕が止まる問題を避けるための方法です。
+アクティビティで開くと、自動でβ版（舞台）になり、アクセスキーの入力は今まで通り必要です。
+
+**Developer Portal での設定（bot の所有者が1回だけ行います）**
+
+1. [Discord Developer Portal](https://discord.com/developers/applications) で、この bot のアプリケーションを開く。
+2. 左メニュー「Activities」→「Settings」で、Activities を有効にする。
+3. 「Supported Platforms」で Web / iOS / Android にチェックを入れる。
+4. 「Activities」→「URL Mappings」に、次の1件を追加する。
+   - PREFIX: `/`
+   - TARGET: Render の公開URLのホスト名だけ（例：`xxxx.onrender.com`。`https://` は付けない）
+   - Render の公開URLは、Render のダッシュボードでこのサービスのページ上部に出ている `https://〜.onrender.com` です。
+5. OAuth2 のリダイレクトURIや client secret の設定は不要です（認証はアクセスキーのままのため）。
+
+**起動方法**
+
+1. ボイスチャンネルに入る。
+2. アクティビティ（ロケットのアイコン／アプリランチャー）から、この bot のアクティビティを選ぶ。
+3. アクセスキーを入れて「参加」を押すと、舞台（弾幕・クイズ・大喜利・狂気ゲージ）が表示されます。
+4. 他の人は、同じボイスチャンネルでアクティビティに参加すると同じ舞台を見られます。
+
 ## パッケージ（Google ドライブ）
 
 - Google ドライブで zip を作り、共有を「リンクを知っている全員」にして、そのリンクを `PACKAGE_URL` に入れます。
