@@ -7,6 +7,7 @@
 フォルダには、次の名前のファイルを置く（ほかの名前は読まない）。
 - persona.txt（性格）、web_persona.txt（Web画面の性格）、club.txt（部活の情報）
 - knowledge.txt（参考資料）、web_package.zip（Web画面の言葉・動画のパッケージ）
+- quiz.csv（クイズ）、oogiri.txt（大喜利のお題）
 
 テキストは、Google ドキュメントではなく、テキストファイル（.txt）としてアップロードしてください。
 読み直しは /load コマンド、または起動のときに行います。
@@ -26,7 +27,7 @@ log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]  # 読むだけ。書き込みはしない
 FOLDER_MIME = "application/vnd.google-apps.folder"
-SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "knowledge.txt", "web_package.zip", "beta_persona.txt", "settings.txt"}
+SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "knowledge.txt", "web_package.zip", "beta_persona.txt", "settings.txt", "quiz.csv", "oogiri.txt"}
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 
 _files: dict[str, bytes] = {}
