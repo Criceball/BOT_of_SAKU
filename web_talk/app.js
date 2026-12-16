@@ -229,6 +229,11 @@
       if (audioCtx.state === 'suspended') await audioCtx.resume();
     } catch (_) {}
     await loadFiller();
+    try {
+      const me = await fetch('api/auth/me', { headers: authHeaders() });
+      if (me.ok) discordIdentity = (await me.json()).identity;
+      if (discordIdentity) betaName = discordIdentity.name;
+    } catch (_) {}
     $('join').hidden = true;
     $('room').hidden = false;
     showIdle();
@@ -824,6 +829,7 @@
   async function speakReply(sentences, myGen, signal) {
     const jobs = sentences.map(s => fetchSentence(s.text, signal, s.emotion));
     for (let i = 0; i < jobs.length; i++) {
+      showSubtitle(sentences[i].text);
       const job = jobs[i];
       const gap = job.ready ? null : playFiller();   // 間に合わないときだけ「はい！」
       const url = await job.promise;
@@ -991,23 +997,35 @@
     }
     betaOn = on;
     $('betaSwitch').checked = on;
+    $('room').classList.toggle('beta', on);
+    $('chatPanel').hidden = !on;
+    $('gauge').hidden = !on;
+    $('plusNormal').hidden = inActivity;
+    if (!on) { $('room').classList.remove('show-settings'); $('subtitle').hidden = true; }
+    if (on) { fitVisualViewport(); setTimeout(() => scrollChatBottom(false), 50); }
     // β版では「話し始める」「話すのをやめる」「リセット」は出さない（通常版では今まで通り）
     for (const id of ['talk', 'stop', 'reset']) $(id).hidden = on;
     clearInterval(betaTimer);
     betaTimer = null;
     betaQueue.length = 0;
     if (!speaking) showIdle();   // 待機の動画は、β版のときだけ
-    if (on) { lastSeen = -1; stageSince = -1; betaTimer = setInterval(betaPoll, 3000); betaPoll(); }
+    if (on) { lastSeen = -1; stageSince = -1; chatSince = -1; betaTimer = setInterval(betaPoll, 3000); betaPoll(); }
   }
   $('betaSwitch').onchange = e => setBeta(e.target.checked);
   async function betaPoll() {
     try {
-      const r = await fetch(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}`, { headers: authHeaders() });
+      const r = await fetch(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}`, { headers: authHeaders() });
       if (!r.ok) return;
       const j = await r.json();
-      if (lastSeen < 0) {   // 入ったときは、今までの分は読み上げない（舞台の今の様子だけ出す）
-        lastSeen = j.last; stageSince = j.stage_last; updateStage(j.stage); return;
+      if (lastSeen < 0) {   // 入ったときは、今までの分は読み上げない（チャット一覧と舞台の今の様子だけ出す）
+        lastSeen = j.last; stageSince = j.stage_last;
+        for (const e of j.chat_entries || []) renderChatEntry(e);
+        chatSince = j.chat_last ?? chatSince;
+        updateStage(j.stage);
+        scrollChatBottom(false);
+        return;
       }
+      for (const e of j.chat_entries || []) renderChatEntry(e);
       for (const e of j.stage_entries || []) {
         stageSince = Math.max(stageSince, e.id);
         handleStageEvent(e);
@@ -1082,6 +1100,10 @@
     // 途中から入った人にも、いま出ているクイズ・大喜利を出す（同じものは出し直さない）
     if (stage.quiz && stage.quiz.q !== quizShownQ) showQuiz(stage.quiz);
     if (stage.oogiri && stage.oogiri.prompt !== oogiriShownPrompt) showOogiri(stage.oogiri);
+    renderPoll(stage.poll || null);
+    $('chatText').placeholder = stage.oogiri
+      ? '大喜利の回答を入力...'
+      : '#櫻井と仲良くなろうへメ...';
   }
   function queueSpeak(sentences, crazy) {
     if (!sentences || !sentences.length) return;
@@ -1243,6 +1265,7 @@
       if (meta.on) showOogiri(meta); else finishOogiri();
       return;
     }
+    if (e.kind === 'poll') { renderPoll(meta.on ? meta : null); if (meta.on) return; }
     if (e.kind === 'comment') { flowComment(meta.name || '参加者', e.text); return; }
     if (e.kind === 'reaction') { floatReaction(meta); return; }
     if (e.kind === 'superchat') superchatCard(meta);
@@ -1253,6 +1276,231 @@
     }
     queueSpeak(e.sentences, e.crazy);   // Discord に bot が書いた文は、サイトでも読み上げる
   }
+
+
+
+  // ---- Discord風チャット（β版）：一覧表示・書き込み・＋メニュー・キーボード追従 ----
+  let chatSince = -1;
+  const chatSeen = new Set();
+  let discordIdentity = null;
+  // キーボード表示時に表示高さへ追従する（Android Chrome / アクティビティ内WebView）。
+  // visualViewport の高さを CSS 変数に入れ、入力欄がキーボードに隠れず舞台が見えたままにする。
+  function fitVisualViewport() {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    document.documentElement.style.setProperty('--app-height', `${Math.round(vv.height)}px`);
+    if (betaOn) scrollChatBottom(false);
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', fitVisualViewport);
+    window.visualViewport.addEventListener('scroll', fitVisualViewport);
+    fitVisualViewport();
+  }
+  window.addEventListener('orientationchange', () => setTimeout(fitVisualViewport, 300));
+
+  function scrollChatBottom(smooth = true) {
+    const el = $('chatMsgs');
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  }
+  function chatNearBottom() {
+    const el = $('chatMsgs');
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+  }
+  // 句読点・括弧類の送り幅を詰めて、Discordアプリの折り返し位置に寄せる（試作v8と同じ）
+  function appendChatText(el, text) {
+    for (const part of String(text || '').split(/([、。！？：；」』）】〜・…])/)) {
+      if (!part) continue;
+      if (/^[、。！？：；」』）】〜・…]$/.test(part)) {
+        const span = document.createElement('span');
+        span.className = 'punc';
+        span.textContent = part;
+        el.appendChild(span);
+      } else {
+        el.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+  function renderChatEntry(entry) {
+    if (!entry || chatSeen.has(entry.id)) return;
+    chatSeen.add(entry.id);
+    chatSince = Math.max(chatSince, entry.id);
+    const near = chatNearBottom();
+    const wrap = document.createElement('div');
+    wrap.className = 'chatMsg';
+    const av = document.createElement('div');
+    av.className = 'chatAv';
+    if (entry.avatar && /^https:\/\/cdn\.discordapp\.com\//.test(entry.avatar)) {
+      const img = document.createElement('img');
+      img.src = entry.avatar;
+      img.alt = '';
+      av.appendChild(img);
+    } else {
+      av.textContent = (entry.name || '参').slice(0, 1);
+    }
+    const body = document.createElement('div');
+    body.className = 'chatBody';
+    const nameRow = document.createElement('div');
+    nameRow.className = 'chatName' + (entry.app ? '' : ' user');
+    nameRow.appendChild(document.createTextNode(entry.name || '参加者'));
+    if (entry.app) {
+      const badge = document.createElement('span');
+      badge.className = 'chatApp';
+      badge.textContent = 'アプリ';
+      nameRow.appendChild(badge);
+    }
+    const time = document.createElement('span');
+    time.className = 'chatTime';
+    const d = entry.at ? new Date(entry.at * 1000) : new Date();
+    time.textContent = `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+    nameRow.appendChild(time);
+    const textEl = document.createElement('div');
+    textEl.className = 'chatText';
+    appendChatText(textEl, entry.text || '');
+    body.append(nameRow, textEl);
+    wrap.append(av, body);
+    const list = $('chatMsgs');
+    list.appendChild(wrap);
+    while (list.children.length > 120) list.firstChild.remove();
+    if (near) scrollChatBottom(false);
+  }
+  async function stageAction(body) {
+    try {
+      const r = await post('api/stage/action', { name: betaName, ...body });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) statusEl.textContent = j.error || 'できませんでした';
+      return j;
+    } catch (_) {
+      statusEl.textContent = '通信できませんでした';
+      return {};
+    }
+  }
+  let chatSending = false;
+  async function sendChat() {
+    const input = $('chatText');
+    const text = input.value.trim();
+    if (!text || chatSending) return;
+    chatSending = true;
+    input.value = '';
+    $('chatPill').classList.remove('typing');
+    try {
+      const r = await post('api/beta/post', { text, name: betaName });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        statusEl.textContent = j.error || '送れませんでした';
+        input.value = text;
+        $('chatPill').classList.add('typing');
+        return;
+      }
+      if (j.shared === false) statusEl.textContent = '「-」始まりは共有しませんでした';
+      if (j.chat) renderChatEntry(j.chat);
+      if (j.id && !heard.has(j.id)) {
+        heard.add(j.id);
+        betaQueue.push({ sentences: j.sentences || [{ emotion: null, text: j.reply }], crazy: !!j.crazy });
+        drainBeta();
+      }
+      showQuota(j);
+      scrollChatBottom(false);
+      betaPoll();   // 自分の発言と返事をチャット一覧にすぐ反映する
+    } catch (_) {
+      statusEl.textContent = '通信できませんでした';
+      input.value = text;
+    } finally {
+      chatSending = false;
+      input.focus();
+    }
+  }
+  $('chatText').addEventListener('input', e =>
+    $('chatPill').classList.toggle('typing', !!e.target.value.trim()));
+  $('chatText').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); sendChat(); }
+  });
+  $('chatText').addEventListener('focus', () => setTimeout(() => {
+    fitVisualViewport();
+    scrollChatBottom(false);
+  }, 350));
+  $('chatSend').onclick = sendChat;
+  $('chatDown').onclick = () => scrollChatBottom(true);
+  $('chatPlus').onclick = e => {
+    e.stopPropagation();
+    $('emojiMenu').hidden = true;
+    $('plusMenu').hidden = !$('plusMenu').hidden;
+  };
+  $('chatReact').onclick = e => {
+    e.stopPropagation();
+    $('plusMenu').hidden = true;
+    $('emojiMenu').hidden = !$('emojiMenu').hidden;
+  };
+  document.addEventListener('click', e => {
+    if (!$('plusMenu').contains(e.target)) $('plusMenu').hidden = true;
+    if (!$('emojiMenu').contains(e.target)) $('emojiMenu').hidden = true;
+  });
+  $('emojiMenu').addEventListener('click', e => {
+    const emoji = e.target.dataset && e.target.dataset.emoji;
+    if (!emoji) return;
+    $('emojiMenu').hidden = true;
+    stageAction({ action: 'react', emoji });
+  });
+  $('plusMenu').addEventListener('click', async e => {
+    const act = e.target.dataset && e.target.dataset.act;
+    if (!act) return;
+    $('plusMenu').hidden = true;
+    if (act === 'quiz') stageAction({ action: 'quiz' });
+    else if (act === 'oogiri') stageAction({ action: 'oogiri' });
+    else if (act === 'superchat') {
+      const amount = prompt('疑似スパチャの金額（0〜50000、実際の決済はありません）', '500');
+      if (amount !== null) stageAction({ action: 'superchat', amount: amount.trim() });
+    } else if (act === 'vote') {
+      const question = prompt('投票の質問', '次に何する？');
+      if (!question) return;
+      const options = prompt('選択肢を「/」で区切ってください', 'ラーメン/踊る/寝る/狂う');
+      if (!options) return;
+      stageAction({ action: 'poll', question, options: options.split('/').map(o => o.trim()).filter(Boolean) });
+    } else if (act === 'settings') {
+      $('room').classList.toggle('show-settings');
+    } else if (act === 'normal') {
+      $('room').classList.remove('show-settings');
+      setBeta(false);
+    }
+  });
+  // クイズの選択肢を押して答える（β版のみ）
+  document.querySelectorAll('.quizOption').forEach((el, i) => {
+    el.addEventListener('click', () => { if (betaOn) stageAction({ action: 'quiz_answer', index: i }); });
+  });
+  let pollShownKey = null;
+  function renderPoll(poll) {
+    const card = $('pollCard');
+    if (!poll) { card.hidden = true; pollShownKey = null; return; }
+    const key = `${poll.q}|${(poll.counts || []).join(',')}`;
+    if (key === pollShownKey && !card.hidden) return;
+    pollShownKey = key;
+    card.textContent = '';
+    const h = document.createElement('h4');
+    h.textContent = `投票：${poll.q}`;
+    card.appendChild(h);
+    const total = (poll.counts || []).reduce((a, b) => a + b, 0);
+    (poll.options || []).forEach((option, i) => {
+      const btn = document.createElement('button');
+      const bar = document.createElement('i');
+      bar.style.width = total ? `${Math.round((poll.counts[i] || 0) / total * 100)}%` : '0';
+      const label = document.createElement('span');
+      label.textContent = `${option} ${poll.counts[i] || 0}票`;
+      btn.append(bar, label);
+      btn.onclick = async () => {
+        const j = await stageAction({ action: 'poll_vote', index: i });
+        if (j.poll) renderPoll(j.poll);
+      };
+      card.appendChild(btn);
+    });
+    card.hidden = false;
+  }
+  function showSubtitle(text) {
+    const el = $('subtitle');
+    if (!betaOn || !$('subtitleSwitch').checked || !text) { el.hidden = true; return; }
+    el.textContent = text;
+    el.hidden = false;
+  }
+  $('subtitleSwitch').onchange = e => { if (!e.target.checked) $('subtitle').hidden = true; };
 
 
   // 声入力はデフォルトでオン、手入力はデフォルトでオフ（それぞれ、この画面で切り替えられる）
@@ -1453,5 +1701,9 @@
     if (wasOn) statusEl.textContent = "小窓を閉じました";
   }
 
+  // Discordログインが設定されているときだけ、参加画面にログインへのリンクを出す
+  fetch('auth/discord/config').then(r => r.ok ? r.json() : null)
+    .then(j => { if (j && j.discord_login) $('discordLogin').hidden = false; })
+    .catch(() => {});
   restoreState();
 })();

@@ -266,6 +266,7 @@ async def auto_talk_once() -> None:
 @bot.event
 async def on_ready():
     print(f"ログイン成功ですよ〜: {bot.user.name}")
+    register_web_bridge()   # サイトの書き込みを、この bot 経由で同期チャンネルへ出せるようにする
 
 
 def is_sync_channel(channel) -> bool:
@@ -291,10 +292,57 @@ def _stage_server():
     return web_server
 
 
+def find_sync_channel():
+    """同期チャンネルを探す（サイトからの投稿先）。見つからなければ None。"""
+    for guild in bot.guilds:
+        for channel in guild.text_channels:
+            if is_sync_channel(channel):
+                return channel
+    return None
+
+
+async def _bridge_post(text: str) -> bool:
+    """サイトの投稿・櫻井の返事を同期チャンネルへ bot 名義で書く。
+
+    書いたメッセージの ID を記録しておき、自分たちの投稿には反応しない。
+    """
+    channel = find_sync_channel()
+    if channel is None:
+        return False
+    sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT],
+                              allowed_mentions=discord.AllowedMentions.none())
+    _stage_server().note_own_post(sent.id)
+    return True
+
+
+async def _bridge_start_quiz() -> bool:
+    channel = find_sync_channel()
+    if channel is None:
+        return False
+    await start_quiz(channel)
+    return True
+
+
+async def _bridge_start_oogiri() -> bool:
+    channel = find_sync_channel()
+    if channel is None:
+        return False
+    await start_oogiri(channel)
+    return True
+
+
+def register_web_bridge() -> None:
+    """サイト側に Discord への橋渡しを登録する（サイトの書き込みを同期チャンネルへ出すため）。"""
+    _stage_server().register_discord_bridge(
+        post_user=_bridge_post, post_bot=_bridge_post,
+        start_quiz=_bridge_start_quiz, start_oogiri=_bridge_start_oogiri)
+
+
 async def _stage_post(channel, text: str) -> None:
     """Discord に書き、サイトでも読み上げる。"""
     _stage_server().bot_say(text)
-    await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    sent = await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    _stage_server().note_own_post(sent.id)
 
 
 def _stage_later(coro) -> None:
@@ -390,6 +438,17 @@ def stage_intent(text: str) -> str | None:
 
 
 async def handle_stage_command(message: discord.Message, text: str) -> bool:
+    from services import chat_sync
+    vote = chat_sync.parse_vote_command(text)
+    if vote:
+        from services.stage import StageError
+        web_server = _stage_server()
+        web_server.chat_add(message.author.display_name, text, src="discord")
+        try:
+            await web_server.start_poll_from_web(*vote)
+        except StageError as e:
+            await message.channel.send(str(e))
+        return True
     kind = stage_intent(text)
     if not kind:
         return False
@@ -486,10 +545,13 @@ async def sync_channel_reply(message: discord.Message) -> None:
         except StageError as e:
             await message.channel.send(str(e))
             return
-        await message.channel.send(sc_text, allowed_mentions=discord.AllowedMentions.none())
+        web_server.chat_add(name, text, avatar=str(message.author.display_avatar.url), src="discord")
+        web_server.chat_add(web_server.ai_display_name(), sc_text, app=True, src="discord")
+        sent = await message.channel.send(sc_text, allowed_mentions=discord.AllowedMentions.none())
+        web_server.note_own_post(sent.id)
         return
 
-    # 舞台のコマンド（!クイズ・!大喜利）はAIに回さず、このチャンネルで出題する
+    # 舞台のコマンド（!クイズ・!大喜利・!投票）はAIに回さず、このチャンネルで出題する
     if await handle_stage_command(message, text):
         return
 
@@ -502,18 +564,25 @@ async def sync_channel_reply(message: discord.Message) -> None:
         await _stage_post(message.channel, greeting)
     try:
         async with message.channel.typing():
-            entry = await web_server.beta_reply(name, text, is_crazy(text))
+            entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=str(message.author.display_avatar.url))
     except Exception as e:
         print(f"[同期] 返事を作れませんでした: {e!r}", flush=True)
         return
-    await message.channel.send(entry["text"], allowed_mentions=discord.AllowedMentions.none())
+    sent = await message.channel.send(entry["text"], allowed_mentions=discord.AllowedMentions.none())
+    web_server.note_own_post(sent.id)
 
 
 @bot.event
 async def on_message(message: discord.Message):
     # ボット自身や他のボット、Webhook（他のボットの中継）の発言には反応しない（メンションの往復を防ぐ）
+    # サイトから出した自前投稿（Webhook / bot 経由）も ID で判別して反応しない（二重反応防止）
     if message.author.bot or message.webhook_id is not None:
         return
+    try:
+        if _stage_server().is_own_post(message.id):
+            return
+    except Exception:
+        pass
 
     # 同期するチャンネルの発言は、Web画面の会話として返事する
     if is_sync_channel(message.channel):

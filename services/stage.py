@@ -87,6 +87,7 @@ class Stage:
         self.superchat_last = {}   # 利用者 → 時刻
         self.quiz = None           # 出題中のクイズ
         self.oogiri = None         # 受付中の大喜利
+        self.poll = None           # 受付中の投票
 
     # ---- 狂気ゲージ ----
     def _update(self, now):
@@ -249,3 +250,42 @@ class Stage:
     def end_oogiri(self):
         oogiri, self.oogiri = self.oogiri, None
         return oogiri
+
+    # ---- 投票（サイトと同期チャンネルで共有。1人1票、入れ直し可） ----
+    def start_poll(self, now, question, options, duration=60):
+        if getattr(self, "poll", None) and now < self.poll["ends_at"]:
+            raise StageError("今の投票が終わるまで待ってくださいね〜")
+        options = [_clean(o, 40) for o in options if _clean(o, 40)]
+        if not _clean(question, 80) or not 2 <= len(options) <= 6:
+            raise StageError("投票は「!投票 質問：選択肢1/選択肢2」の形で送ってくださいね〜")
+        self.poll = {"q": _clean(question, 80), "options": options,
+                     "ends_at": now + duration, "votes": {}}
+        return self.poll
+
+    def vote_poll(self, user_key, index, now):
+        """票を受け付ける。受付中なら集計を返し、そうでなければ None。"""
+        poll = getattr(self, "poll", None)
+        if not poll or now >= poll["ends_at"] or not 0 <= index < len(poll["options"]):
+            return None
+        poll["votes"][str(user_key)] = index
+        return self.poll_view(now)
+
+    def poll_counts(self):
+        poll = getattr(self, "poll", None)
+        counts = [0] * len(poll["options"]) if poll else []
+        for index in (poll["votes"].values() if poll else []):
+            counts[index] += 1
+        return counts
+
+    def end_poll(self):
+        poll, self.poll = getattr(self, "poll", None), None
+        return poll
+
+    def poll_view(self, now):
+        """サイト表示用の投票（受付中だけ）。"""
+        poll = getattr(self, "poll", None)
+        if not poll or now >= poll["ends_at"]:
+            return None
+        return {"q": poll["q"], "options": list(poll["options"]),
+                "counts": self.poll_counts(),
+                "ends_in": max(0, round(poll["ends_at"] - now))}
