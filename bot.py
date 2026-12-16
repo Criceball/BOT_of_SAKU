@@ -282,6 +282,7 @@ NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
 STAGE_SUPERCHAT_RE = re.compile(r"0|[1-9]\d{0,4}")   # 0〜50000 の数字だけ
 stage_quiz_message_id: int | None = None
 stage_oogiri_open = False
+stage_oogiri_message_id: int | None = None   # 大喜利のお題のメッセージ。これに返信した発言が回答になる
 stage_tasks: set = set()   # 結果発表の予約（参照を持っておき、途中で消えないようにする）
 
 
@@ -317,33 +318,34 @@ async def start_quiz(channel) -> None:
         await sent.add_reaction(emoji)
     spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
     web_server.bot_say(f"クイズですよ〜。{quiz['q']} {spoken}")
+    web_server.stage_event("quiz", "", {"on": True})   # サイトで quiz.mp4 を流す
     _stage_later(_finish_quiz_later(channel, quiz["ends_at"] - time.time()))
 
 
 async def _finish_quiz_later(channel, delay: float) -> None:
     global stage_quiz_message_id
     await asyncio.sleep(max(delay, 0))
-    quiz = _stage_server().stage_state.end_quiz()
+    web_server = _stage_server()
+    quiz = web_server.stage_state.end_quiz()
     stage_quiz_message_id = None
     if not quiz:
         return
+    web_server.stage_event("quiz", "", {"on": False})
     right = quiz["answer"]
-    correct = [name for name, idx in quiz["answers"].values() if idx == right]
-    wrong = [name for name, idx in quiz["answers"].values() if idx != right]
-    lines = [f"時間切れですよ〜。正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}"]
-    lines.append(f"正解：{'、'.join(correct) + 'さん' if correct else 'なし'}")
-    if wrong:
-        lines.append(f"不正解：{'、'.join(wrong)}さん")
-    await _stage_post(channel, "\n".join(lines))
+    await _stage_post(channel, f"時間切れですよ〜。正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}")
 
 
 async def start_oogiri(channel) -> None:
-    global stage_oogiri_open
+    global stage_oogiri_open, stage_oogiri_message_id
     from services.stage import parse_oogiri
     items = parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
     oogiri = _stage_server().stage_state.start_oogiri(time.time(), items)   # 受付中・お題なしなら StageError
     stage_oogiri_open = True
-    await _stage_post(channel, f"大喜利ですよ〜！お題は「{oogiri['prompt']}」\nこのチャンネルに2分以内に回答を書いてくださいね〜。")
+    sent = await channel.send(
+        f"大喜利ですよ〜！お題は「{oogiri['prompt']}」\n2分以内に、このメッセージに返信して回答してくださいね〜。",
+        allowed_mentions=discord.AllowedMentions.none())
+    stage_oogiri_message_id = sent.id
+    _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri['prompt']}")
     _stage_later(_finish_oogiri_later(channel, oogiri["ends_at"] - time.time()))
 
 
@@ -413,21 +415,29 @@ async def oogiri_command(interaction: discord.Interaction):
 
 @bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
-    # クイズの番号リアクションを、答えとして受け取る
+    # クイズの番号リアクションを答えとして受け取る。押したリアクションはすぐ消して、正解・不正解を書く
     if bot.user and payload.user_id == bot.user.id:
         return
-    if payload.message_id != stage_quiz_message_id:
+    if payload.message_id != stage_quiz_message_id or str(payload.emoji) not in NUMBER_EMOJIS:
         return
-    emoji = str(payload.emoji)
-    if emoji not in NUMBER_EMOJIS:
+    channel = bot.get_channel(payload.channel_id)
+    if channel is None:
         return
-    member = None
-    if payload.guild_id:
-        guild = bot.get_guild(payload.guild_id)
-        member = guild.get_member(payload.user_id) if guild else None
+    member = payload.member
     name = (member.display_name if member else "参加者")[:12]
-    _stage_server().stage_state.answer_quiz(
-        f"discord:{payload.user_id}", name, NUMBER_EMOJIS.index(emoji), time.time())
+    web_server = _stage_server()
+    idx = NUMBER_EMOJIS.index(str(payload.emoji))
+    accepted = web_server.stage_state.answer_quiz(f"discord:{payload.user_id}", name, idx, time.time())
+    try:
+        await channel.get_partial_message(payload.message_id).remove_reaction(payload.emoji, member or discord.Object(id=payload.user_id))
+    except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。理由をログに出す
+        print(f"[クイズ] リアクションを消せませんでした: {e!r}", flush=True)
+    if not accepted:
+        return   # 2回目以降の答えと、時間切れのあとは数えない
+    ok = idx == web_server.stage_state.quiz["answer"]
+    mark = "⭕️正解！" if ok else "❌️不正解！"
+    await channel.send(f"<@{payload.user_id}> {mark}", allowed_mentions=discord.AllowedMentions(users=True))
+    web_server.bot_say(f"{name}さん、{'正解ですよ〜' if ok else '残念でしたね〜'}。")
 
 
 async def sync_channel_reply(message: discord.Message) -> None:
@@ -444,23 +454,22 @@ async def sync_channel_reply(message: discord.Message) -> None:
     name = (message.author.display_name or "参加者")[:12]
     user_key = f"discord:{message.author.id}"
 
-    # 大喜利の受付中は、このチャンネルの発言を回答として集める
-    if stage_oogiri_open:
-        web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
-
-    # 絵文字だけの発言は、bot が同じ絵文字を書き直して、元の発言は消す（ゲージも上がる）
+    # 絵文字だけの発言は、サイトに出して、元の発言は消す（bot は書き直さない）
     raw = message.content.strip()
     if is_emoji_only(raw):
         try:
             web_server.stage_react(user_key, name, raw)
         except StageError:
-            return   # 連打は静かに無視する
-        await message.channel.send(raw, allowed_mentions=discord.AllowedMentions.none())
+            pass   # 連打はサイトに出さないが、発言は消す
         try:
             await message.delete()
-        except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。残して、理由をログに出す
+        except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。理由をログに出す
             print(f"[同期] 絵文字の発言を消せませんでした: {e!r}", flush=True)
         return
+
+    # 大喜利の受付中は、bot のお題に返信した発言を回答として集める
+    if stage_oogiri_open and message.reference and message.reference.message_id == stage_oogiri_message_id:
+        web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
 
     # 0〜50000 の数字だけの発言は、疑似スパチャ（サイトで読み上げ、Discord にも書く）
     if STAGE_SUPERCHAT_RE.fullmatch(text):

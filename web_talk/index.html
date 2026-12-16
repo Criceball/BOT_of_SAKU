@@ -46,7 +46,7 @@
   .switch input:checked + .track::after { transform: translateX(18px); }
   .switch input:focus-visible + .track { outline: 2px solid #0a84ff; outline-offset: 2px; }
   /* 画面：映像は黒い「舞台」、操作は白いすりガラスの帯 */
-  #room { position: fixed; inset: 0; background: #000; display: flex; flex-direction: column; }
+  #room { position: fixed; inset: 0; background: var(--parchment); display: flex; flex-direction: column; }
   /* 窓の形は、表示している画像・動画の縦横比に合わせる（初めは縦横 9:16）。黒い帯が見えないようにする */
   #stage {
     --ar: 0.5625;                                   /* 幅 ÷ 高さ（9:16） */
@@ -198,8 +198,10 @@
     <div class="switches" role="group" aria-label="表示と会話の設定">
       <label class="switch"><input type="checkbox" id="betaSwitch"><span class="track"></span><span>β版（みんなで話す）</span></label>
       <label class="switch"><input type="checkbox" id="commentSwitch"><span class="track"></span><span>コメントを流す</span></label>
+      <label class="switch"><input type="checkbox" id="voiceSwitch"><span class="track"></span><span>声で話す</span></label>
+      <label class="switch"><input type="checkbox" id="textSwitch"><span class="track"></span><span>手入力</span></label>
     </div>
-    <div class="row">
+    <div class="row" id="textRow" hidden>
       <input id="text" type="text" placeholder="文字で入力もできます" maxlength="200">
       <button id="send">送る</button>
     </div>
@@ -444,6 +446,7 @@
     showIdle();
     showUi();
     showQuota(quota);
+    if (voiceOn) beginListening();   // 声入力は、入ったら自動で聞き始める
     await loadPackageFromServer();   // アクセスキーが合ったら、パッケージ（Google ドライブの zip）を最初に読み込む
   };
 
@@ -476,7 +479,15 @@
   pic.addEventListener('error', () => { pic.dataset.broken = '1'; showIdle(); });
 
   // 待機中の表示：基本の画像を出す（動画と話している時の画像は隠す）。画像がなければ案内の文字
+  // クイズ中は、Drive の quiz.mp4 をループで流す（一度だけ取って、そのあとは使い回す）
+  let quizOn = false, quizUrl = null, quizTimer = null;
+  function loadQuizUrl() {
+    if (quizUrl) return Promise.resolve(quizUrl);
+    return fetch('/api/quiz/video').then(r => (r.ok ? r.blob() : null))
+      .then(b => (b ? (quizUrl = URL.createObjectURL(b)) : null)).catch(() => null);
+  }
   function showIdle() {
+    if (quizOn && quizUrl) { playVideo(quizUrl); return; }
     if (cur) { cur.classList.remove('on'); cur.pause(); cur = null; }
     talkPic.hidden = true;
     if (idleVids.length && betaOn) {
@@ -1316,6 +1327,15 @@
   function handleStageEvent(e) {
     const meta = e.meta || {};
     if (typeof meta.gauge === 'number') updateGauge(meta.gauge);
+    if (e.kind === 'quiz') {   // クイズの開始・終了
+      quizOn = !!meta.on;
+      clearTimeout(quizTimer);
+      // 終わりの知らせが届かなくても、制限時間（60秒）のあとには止める
+      if (quizOn) quizTimer = setTimeout(() => { quizOn = false; if (!speaking) showIdle(); }, 70000);
+      if (quizOn) loadQuizUrl().then(() => { if (quizOn && !speaking) showIdle(); });
+      else if (!speaking) showIdle();
+      return;
+    }
     if (e.kind === 'comment') { flowComment(meta.name || '参加者', e.text); return; }
     if (e.kind === 'reaction') { floatReaction(meta); return; }
     if (e.kind === 'superchat') superchatCard(meta);
@@ -1327,6 +1347,20 @@
     queueSpeak(e.sentences, e.crazy);   // Discord に bot が書いた文は、サイトでも読み上げる
   }
 
+
+  // 声入力はデフォルトでオン、手入力はデフォルトでオフ（それぞれ、この画面で切り替えられる）
+  let voiceOn = loadSwitch('voiceOn', true);
+  let textOn = loadSwitch('textOn', false);
+  $('voiceSwitch').checked = voiceOn;
+  $('textSwitch').checked = textOn;
+  $('textRow').hidden = !textOn;
+  $('textSwitch').onchange = e => { textOn = e.target.checked; saveSwitch('textOn', textOn); $('textRow').hidden = !textOn; };
+  $('voiceSwitch').onchange = e => {
+    voiceOn = e.target.checked;
+    saveSwitch('voiceOn', voiceOn);
+    if (voiceOn) beginListening();
+    else { listening = false; stopRec(); statusEl.textContent = ''; }
+  };
 
   restoreState();
 })();

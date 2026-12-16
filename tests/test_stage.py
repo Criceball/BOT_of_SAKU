@@ -108,10 +108,10 @@ class QuizTest(unittest.TestCase):
     def test_first_answer_counts(self):
         s = Stage()
         quiz = s.start_quiz(0, ITEMS)
-        self.assertTrue(s.answer_quiz("u", "a", 0, 1))
-        s.answer_quiz("u", "a", 1, 2)
+        self.assertEqual(s.answer_quiz("u", "a", 0, 1), ("a", 0))
+        self.assertIsNone(s.answer_quiz("u", "a", 1, 2))   # 2回目は数えない
         self.assertEqual(quiz["answers"]["u"], ("a", 0))
-        self.assertFalse(s.answer_quiz("v", "b", 0, 999))
+        self.assertIsNone(s.answer_quiz("v", "b", 0, 999))   # 時間切れ後
 
 
 class OogiriTest(unittest.TestCase):
