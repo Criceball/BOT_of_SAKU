@@ -480,7 +480,7 @@
 
   // 待機中の表示：基本の画像を出す（動画と話している時の画像は隠す）。画像がなければ案内の文字
   // クイズ中は、Drive の quiz.mp4 をループで流す（一度だけ取って、そのあとは使い回す）
-  let quizOn = false, quizUrl = null;
+  let quizOn = false, quizUrl = null, quizTimer = null;
   function loadQuizUrl() {
     if (quizUrl) return Promise.resolve(quizUrl);
     return fetch('/api/quiz/video').then(r => (r.ok ? r.blob() : null))
@@ -1329,6 +1329,9 @@
     if (typeof meta.gauge === 'number') updateGauge(meta.gauge);
     if (e.kind === 'quiz') {   // クイズの開始・終了
       quizOn = !!meta.on;
+      clearTimeout(quizTimer);
+      // 終わりの知らせが届かなくても、制限時間（60秒）のあとには止める
+      if (quizOn) quizTimer = setTimeout(() => { quizOn = false; if (!speaking) showIdle(); }, 70000);
       if (quizOn) loadQuizUrl().then(() => { if (quizOn && !speaking) showIdle(); });
       else if (!speaking) showIdle();
       return;
