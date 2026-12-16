@@ -281,6 +281,9 @@ async def sync_channel_reply(message: discord.Message) -> None:
     from web_talk import server as web_server   # Web画面と同じプログラムの中にある会話の部屋を使う（ここで読むのは、動いている時だけ）
     if not web_server.model_budget.any_available(web_server.WEB_CHAIN):
         return
+    # 「-」で始まる発言は、返事もサイトへの共有もしない（独り言など）
+    if message.content.strip().startswith(("-", "－")):
+        return
     text = message.clean_content.strip()[:300]
     if not text:
         return
