@@ -269,9 +269,9 @@ def stage_gauge_full(result: dict) -> None:
 
 
 def stage_crazy_word(name: str) -> None:
-    """「狂って」と言われたとき。ゲージを100%にして、すぐ30%まで戻る。"""
-    result = dict(zip(("gauge", "full"), stage_state.crazy_trigger(time.time())))
-    stage_gauge_full(result)
+    """「狂って」と言われたとき。ゲージを100%にして、狂気状態に入る。"""
+    gauge, full = stage_state.crazy_trigger(time.time())
+    stage_gauge_full({"gauge": gauge, "full": full})
 
 
 def stage_react(user_key: str, name: str, emoji: str) -> dict:
@@ -342,9 +342,13 @@ def discord_force_crazy() -> bool:
 async def beta_reply(name: str | None, text: str | None, crazy: bool = False) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     crazy = crazy or discord_force_crazy()
-    if name and text and is_crazy(text):
-        stage_crazy_word(name)   # 「狂って」で狂気ゲージが満タンになり、すぐ30%に戻る
-    rough = stage_state.rough(time.time())
+    now = time.time()
+    if name and text:
+        if is_crazy(text):
+            stage_crazy_word(name)   # 「狂って」で満タンになり、狂気状態に入る
+        stage_state.calm(text, now)   # 「落ち着いて」「本物」などで、ゲージが下がる
+    crazy = crazy or stage_state.is_crazy(now)   # 狂気状態の間は、ずっと狂って話す
+    rough = stage_state.rough(now)
     user_entry = beta_add(name, text) if name else None
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])

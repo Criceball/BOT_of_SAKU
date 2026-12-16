@@ -1262,10 +1262,11 @@
     betaQueue.push({ sentences, crazy: !!crazy });
     drainBeta();
   }
-  function floatReaction(emoji) {
+  function floatReaction(meta) {
     const el = document.createElement('div');
     el.className = 'floatReaction';
-    el.textContent = emoji;
+    if (meta.url) { const img = document.createElement('img'); img.src = meta.url; img.alt = ''; img.width = 40; img.height = 40; el.appendChild(img); }
+    else el.textContent = meta.emoji || '👏';
     el.style.left = `${8 + Math.random() * 84}%`;
     $('reactionLayer').appendChild(el);
     setTimeout(() => el.remove(), 2700);
@@ -1309,14 +1310,12 @@
     const meta = e.meta || {};
     if (typeof meta.gauge === 'number') updateGauge(meta.gauge);
     if (e.kind === 'comment') { flowComment(meta.name || '参加者', e.text); return; }
-    if (e.kind === 'reaction') { floatReaction(meta.emoji || '👏'); return; }
+    if (e.kind === 'reaction') { floatReaction(meta); return; }
     if (e.kind === 'superchat') superchatCard(meta);
     if (e.kind === 'gauge_full') {
       stage.classList.remove('shake');
       void stage.offsetWidth;
-      stage.classList.add('shake');
-      const crazy = moods.find(m => m.kw === '狂気');
-      if (crazy && !speaking) playVideo(crazy.url, { once: true, onEnd: () => { if (!speaking) showIdle(); } });
+      stage.classList.add('shake');   // 満タンになると狂気状態に入る（動画は流さず、話し方だけ変える）
     }
     queueSpeak(e.sentences, e.crazy);   // Discord に bot が書いた文は、サイトでも読み上げる
   }

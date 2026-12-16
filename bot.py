@@ -304,8 +304,10 @@ def _stage_later(coro) -> None:
 
 async def start_quiz(channel) -> None:
     global stage_quiz_message_id
+    from services.stage import parse_quiz_csv
     web_server = _stage_server()
-    quiz = web_server.stage_state.start_quiz(time.time())   # 出題中なら StageError
+    items = parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
+    quiz = web_server.stage_state.start_quiz(time.time(), items)   # 出題中・お題なしなら StageError
     lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
     sent = await channel.send(
         f"クイズですよ〜！\n{quiz['q']}\n{lines}\n60秒以内に、番号のリアクションで答えてくださいね〜。",
@@ -337,7 +339,9 @@ async def _finish_quiz_later(channel, delay: float) -> None:
 
 async def start_oogiri(channel) -> None:
     global stage_oogiri_open
-    oogiri = _stage_server().stage_state.start_oogiri(time.time())   # 受付中なら StageError
+    from services.stage import parse_oogiri
+    items = parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
+    oogiri = _stage_server().stage_state.start_oogiri(time.time(), items)   # 受付中・お題なしなら StageError
     stage_oogiri_open = True
     await _stage_post(channel, f"大喜利ですよ〜！お題は「{oogiri['prompt']}」\nこのチャンネルに2分以内に回答を書いてくださいね〜。")
     _stage_later(_finish_oogiri_later(channel, oogiri["ends_at"] - time.time()))
@@ -367,20 +371,44 @@ async def _finish_oogiri_later(channel, delay: float) -> None:
     await _stage_post(channel, f"一番良かった回答は、{a['name']}さんの「{a['text']}」ですよ〜！")
 
 
+def stage_intent(text: str) -> str | None:
+    # 「!クイズ」や「クイズしよう」なら quiz、「大喜利やろ」なら oogiri。それ以外は None（AI の会話に回す）
+    for word, kind in (("クイズ", "quiz"), ("大喜利", "oogiri")):
+        if word in text and (text.startswith("!") or re.search(r"しよ|やろ|やって|出して|出題|始め|スタート", text)):
+            return kind
+    return None
+
+
 async def handle_stage_command(message: discord.Message, text: str) -> bool:
-    # 同期チャンネルの「!クイズ」「!大喜利」で始める。それ以外は False（AI の会話に回す）
-    cmd = text.split()[0] if text.split() else ""
-    if cmd not in ("!クイズ", "!大喜利"):
+    kind = stage_intent(text)
+    if not kind:
         return False
     from services.stage import StageError
     try:
-        if cmd == "!クイズ":
-            await start_quiz(message.channel)
-        else:
-            await start_oogiri(message.channel)
+        await (start_quiz if kind == "quiz" else start_oogiri)(message.channel)
     except StageError as e:
         await message.channel.send(str(e))
     return True
+
+
+async def _stage_slash(interaction: discord.Interaction, start) -> None:
+    from services.stage import StageError
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await start(interaction.channel)
+        await interaction.followup.send("出しましたよ〜", ephemeral=True)
+    except StageError as e:
+        await interaction.followup.send(str(e), ephemeral=True)
+
+
+@bot.tree.command(name="quiz", description="ITクイズを出しますよ〜（60秒・番号のリアクションで答えてくださいね）")
+async def quiz_command(interaction: discord.Interaction):
+    await _stage_slash(interaction, start_quiz)
+
+
+@bot.tree.command(name="oogiri", description="大喜利のお題を出しますよ〜（2分間、チャンネルに書かれた発言が回答になります）")
+async def oogiri_command(interaction: discord.Interaction):
+    await _stage_slash(interaction, start_oogiri)
 
 
 @bot.event
@@ -405,7 +433,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 async def sync_channel_reply(message: discord.Message) -> None:
     # Web画面と同じ会話の部屋に入れて、返事を作る（性格は web_persona）。返事はこのチャンネルにも出し、Web画面でも読み上げる
     from prompts import is_crazy
-    from services.stage import REACTIONS_BY_EMOJI, StageError
+    from services.stage import StageError, is_emoji_only
     from web_talk import server as web_server   # Web画面と同じプログラムの中にある会話の部屋を使う（ここで読むのは、動いている時だけ）
     # 「-」で始まる発言は、返事もサイトへの共有もしない（独り言など）
     if message.content.strip().startswith(("-", "－")):
@@ -420,13 +448,14 @@ async def sync_channel_reply(message: discord.Message) -> None:
     if stage_oogiri_open:
         web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
 
-    # 絵文字1つだけの発言は、bot が同じ絵文字を書き直して、元の発言は消す（ゲージも上がる）
-    if text in REACTIONS_BY_EMOJI:
+    # 絵文字だけの発言は、bot が同じ絵文字を書き直して、元の発言は消す（ゲージも上がる）
+    raw = message.content.strip()
+    if is_emoji_only(raw):
         try:
-            web_server.stage_react(user_key, name, text)
+            web_server.stage_react(user_key, name, raw)
         except StageError:
             return   # 連打は静かに無視する
-        await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        await message.channel.send(raw, allowed_mentions=discord.AllowedMentions.none())
         try:
             await message.delete()
         except discord.HTTPException:
