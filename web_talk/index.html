@@ -1164,6 +1164,7 @@
         if (e.speaker === 'AI') {
           if (heard.has(e.id)) continue;
           heard.add(e.id);
+          replyCrazy = !!e.crazy;
           show(`AI：${e.text}`); betaQueue.push(e.sentences || [{ emotion: null, text: e.text }]);
         }
         else if (e.speaker !== betaName) show(`${e.speaker}：${e.text}`);   // 自分の発言は、送ったときに出している
