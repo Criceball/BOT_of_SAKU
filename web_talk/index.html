@@ -289,6 +289,8 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/comment-core-library@0.11.1/dist/CommentCoreLibrary.min.js"></script>
+<!-- Danmaku (//github.com/weizhenye/Danmaku) - Licensed under the MIT license -->
+<script src="https://cdn.jsdelivr.net/npm/danmaku@2.0.10/dist/danmaku.canvas.min.js"></script>
 <audio id="player"></audio>
 <audio id="filler"></audio>
 <script>
@@ -466,6 +468,8 @@
   $('pip').onclick = async () => {
     if (pipWin) { statusEl.textContent = "映像は別の窓に出しています"; return; }
     if (window.documentPictureInPicture && await openVideoWindow()) return;
+    // スマホなど別窓が使えない環境では、弾幕・クイズ・大喜利まで合成した映像を小窓に出す（試作）
+    if (await openCanvasPip()) return;
     const v = [cur, idleFront, idleBack].find(x => x && x.classList.contains('on'));   // いま映している動画
     if (v) {
       try { if (v.requestPictureInPicture) { await v.requestPictureInPicture(); return; } } catch (_) {}
@@ -1395,6 +1399,7 @@
   }
   function flowComment(name, text) {
     if (!commentOn) return;
+    emitCanvasComment(name, text);   // Canvas合成PiP中は、そちらの弾幕にも同じコメントを流す
     const cm = ensureCommentManager();
     if (cm) {
       const w = $('stage').getBoundingClientRect().width;
@@ -1419,7 +1424,9 @@
 
   // ---- クイズ表示：映像の下部に問題と4択の青いバーを重ねる ----
   let quizShownQ = null, quizHideTimer = null;
+  let quizView = null;   // Canvas合成PiP用に、いまのクイズ表示を覚えておく
   function renderQuiz(meta, answer) {
+    quizView = { meta, answer };
     $('quizQuestion').textContent = meta.q || '';
     [...document.querySelectorAll('.quizOption')].forEach((el, i) => {
       el.querySelector('.quizText').textContent = (meta.options || [])[i] || '';
@@ -1539,6 +1546,190 @@
     if (voiceOn) beginListening();
     else { listening = false; stopRec(); statusEl.textContent = ''; }
   };
+
+
+  // ---- Canvas合成PiP（試作）：スマホでも弾幕・クイズ・大喜利まで小窓に入れる ----
+  // 映像＋重ね表示をCanvasに描き直し、captureStream → 隠し動画 → PiP に出す。
+  // 弾幕は Danmaku（weizhenye/Danmaku）のcanvasエンジンで描いたレイヤーを合成する。
+  // 通常表示の弾幕（CommentCoreLibrary）はそのまま。音声は今まで通り元の再生系から出す。
+  // 入るもの: 映像（待機/会話/言葉/クイズ動画・静止画像）、大喜利背景＋お題、クイズの問題＋4択＋正解＋解説、弾幕。
+  // 入らないもの: 狂気ゲージ、リアクション、疑似スパチャ、字幕（現行DOMにも字幕表示はない）。
+  const CP_W = 960, CP_H = 540;   // スマホの負荷を考えて 960x540（小窓表示には十分）
+  let cpCanvas = null, cpCtx = null, cpVideo = null, cpStream = null, cpTimer = null;
+  let cpDanmaku = null, cpDanmakuBox = null, cpOn = false;
+
+  function ensureCanvasPipParts() {
+    if (cpCanvas) return;
+    cpCanvas = document.createElement('canvas');
+    cpCanvas.width = CP_W; cpCanvas.height = CP_H;
+    cpCtx = cpCanvas.getContext('2d');
+    // Danmaku の舞台置き場（画面外。display:none だと大きさが取れないので置くだけ置く）
+    cpDanmakuBox = document.createElement('div');
+    cpDanmakuBox.style.cssText = `position:fixed;left:-9999px;top:0;width:${CP_W}px;height:${CP_H}px;overflow:hidden;pointer-events:none`;
+    document.body.appendChild(cpDanmakuBox);
+    cpVideo = document.createElement('video');
+    cpVideo.muted = true; cpVideo.playsInline = true;
+    cpVideo.style.cssText = 'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0;pointer-events:none';
+    document.body.appendChild(cpVideo);
+    cpVideo.addEventListener('leavepictureinpicture', stopCanvasPip);
+  }
+  function ensureCanvasDanmaku() {
+    if (cpDanmaku || typeof Danmaku === 'undefined') return cpDanmaku;
+    try {
+      cpDanmaku = new Danmaku({ container: cpDanmakuBox, engine: 'canvas', speed: 110 });   // 約9秒で流れる速さ
+    } catch (_) { cpDanmaku = null; }   // 読めなければ弾幕なしで合成を続ける
+    return cpDanmaku;
+  }
+  function emitCanvasComment(name, text) {
+    if (!cpOn) return;
+    const dm = ensureCanvasDanmaku();
+    if (!dm) return;
+    try {
+      dm.emit({ text: `${name}：${text}`, mode: 'rtl',
+        style: { font: '700 28px sans-serif', fillStyle: '#ffffff', strokeStyle: '#000000', lineWidth: 3 } });
+    } catch (_) {}
+  }
+  // 画像・動画を、縦横比を保って枠いっぱい（contain）／枠を覆う（cover）形で描く
+  function drawFitted(el, iw, ih, cover) {
+    if (!iw || !ih) return;
+    const scale = cover ? Math.max(CP_W / iw, CP_H / ih) : Math.min(CP_W / iw, CP_H / ih);
+    const w = iw * scale, h = ih * scale;
+    try { cpCtx.drawImage(el, (CP_W - w) / 2, (CP_H - h) / 2, w, h); } catch (_) {}
+  }
+  function wrapLines(text, maxWidth) {
+    const lines = [];
+    for (const para of String(text || '').split('\n')) {
+      let line = '';
+      for (const ch of para) {
+        if (line && cpCtx.measureText(line + ch).width > maxWidth) { lines.push(line); line = ch; }
+        else line += ch;
+      }
+      lines.push(line);
+    }
+    return lines;
+  }
+  // ミリオネア風の青いバー（六角形＋グラデーション＋水色の枠と横線）
+  function drawQuizBar(x, y, w, h, correct) {
+    const cut = h * 0.55;
+    const grad = cpCtx.createLinearGradient(0, y, 0, y + h);
+    if (correct) { grad.addColorStop(0, '#2fae4e'); grad.addColorStop(.5, '#14702e'); grad.addColorStop(1, '#0a4a1e'); }
+    else { grad.addColorStop(0, '#1a3fae'); grad.addColorStop(.45, '#0a1e6e'); grad.addColorStop(1, '#06124a'); }
+    cpCtx.beginPath();
+    cpCtx.moveTo(x + cut, y); cpCtx.lineTo(x + w - cut, y); cpCtx.lineTo(x + w, y + h / 2);
+    cpCtx.lineTo(x + w - cut, y + h); cpCtx.lineTo(x + cut, y + h); cpCtx.lineTo(x, y + h / 2);
+    cpCtx.closePath();
+    cpCtx.fillStyle = grad; cpCtx.fill();
+    cpCtx.strokeStyle = correct ? '#8dffab' : '#5db9ff'; cpCtx.lineWidth = 2; cpCtx.stroke();
+    cpCtx.strokeStyle = '#5db9ff'; cpCtx.lineWidth = 2;
+    cpCtx.beginPath();
+    cpCtx.moveTo(Math.max(0, x - 46), y + h / 2); cpCtx.lineTo(x, y + h / 2);
+    cpCtx.moveTo(x + w, y + h / 2); cpCtx.lineTo(Math.min(CP_W, x + w + 46), y + h / 2);
+    cpCtx.stroke();
+  }
+  function drawQuizCanvas() {
+    if (!quizView || $('quizOverlay').hidden) return;
+    const { meta, answer } = quizView;
+    const bw = CP_W * 0.88, bx = (CP_W - bw) / 2;
+    cpCtx.textBaseline = 'middle';
+    // 問題バー
+    cpCtx.font = '700 25px sans-serif';
+    const qLines = wrapLines(meta.q || '', bw * 0.82);
+    const qH = Math.max(46, qLines.length * 32 + 18);
+    // 選択肢バー（2列×2行）
+    cpCtx.font = '700 20px sans-serif';
+    const ow = (bw - 22) / 2;
+    const optLines = [0, 1, 2, 3].map(i => wrapLines((meta.options || [])[i] || '', ow * 0.68));
+    const oH = Math.max(40, Math.max(...optLines.map(l => l.length)) * 26 + 14);
+    const why = (answer != null && meta.why) ? `解説：${meta.why}` : '';
+    cpCtx.font = '700 18px sans-serif';
+    const whyLines = why ? wrapLines(why, bw * 0.9) : [];
+    const whyH = whyLines.length ? whyLines.length * 24 + 6 : 0;
+    let y = CP_H - CP_H * 0.035 - (qH + 10 + oH * 2 + 8 + whyH);
+    drawQuizBar(bx, y, bw, qH, false);
+    cpCtx.fillStyle = '#fff'; cpCtx.textAlign = 'center'; cpCtx.font = '700 25px sans-serif';
+    qLines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, y + qH / 2 + (i - (qLines.length - 1) / 2) * 32));
+    y += qH + 10;
+    const labels = ['A:', 'B:', 'C:', 'D:'];
+    for (let i = 0; i < 4; i++) {
+      const ox = bx + (i % 2) * (ow + 22), oy = y + Math.floor(i / 2) * (oH + 8);
+      drawQuizBar(ox, oy, ow, oH, answer === i);
+      cpCtx.textAlign = 'left'; cpCtx.font = '700 20px sans-serif';
+      cpCtx.fillStyle = '#ffb84d';
+      cpCtx.fillText(labels[i], ox + ow * 0.14, oy + oH / 2);
+      cpCtx.fillStyle = '#fff';
+      optLines[i].forEach((ln, j) =>
+        cpCtx.fillText(ln, ox + ow * 0.14 + 34, oy + oH / 2 + (j - (optLines[i].length - 1) / 2) * 26));
+    }
+    y += oH * 2 + 8;
+    if (whyLines.length) {
+      cpCtx.textAlign = 'center'; cpCtx.font = '700 18px sans-serif';
+      cpCtx.shadowColor = '#000'; cpCtx.shadowBlur = 4; cpCtx.fillStyle = '#fff';
+      whyLines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, y + 12 + i * 24));
+      cpCtx.shadowBlur = 0;
+    }
+  }
+  function drawOogiriCanvas() {
+    const bg = $('oogiriBg');
+    cpCtx.fillStyle = '#111'; cpCtx.fillRect(0, 0, CP_W, CP_H);
+    if (bg && bg.naturalWidth) drawFitted(bg, bg.naturalWidth, bg.naturalHeight, true);
+    cpCtx.textAlign = 'center'; cpCtx.textBaseline = 'middle';
+    cpCtx.fillStyle = '#5a4614'; cpCtx.font = '700 26px sans-serif';
+    cpCtx.fillText('お題', CP_W / 2, CP_H * 0.178);
+    cpCtx.fillStyle = '#1a1a1a'; cpCtx.font = '700 33px sans-serif';
+    const lines = wrapLines($('oogiriPrompt').textContent || '', CP_W * 0.54);
+    lines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, CP_H * 0.285 + 26 + i * 51));
+  }
+  function drawCanvasFrame() {
+    cpCtx.fillStyle = '#000'; cpCtx.fillRect(0, 0, CP_W, CP_H);
+    if (!$('oogiriOverlay').hidden) {
+      drawOogiriCanvas();
+    } else {
+      // いま映っているもの（動画＞待機動画＞話している時の画像＞待機画像）
+      const v = [cur, idleFront, idleBack].find(x => x && x.classList.contains('on') && x.readyState >= 2);
+      if (v) drawFitted(v, v.videoWidth, v.videoHeight, false);
+      else if (!talkPic.hidden && talkPic.naturalWidth) drawFitted(talkPic, talkPic.naturalWidth, talkPic.naturalHeight, false);
+      else if (!pic.hidden && pic.naturalWidth && !pic.dataset.broken) drawFitted(pic, pic.naturalWidth, pic.naturalHeight, false);
+      drawQuizCanvas();
+    }
+    // 弾幕レイヤー（Danmaku の canvas）を一番上に重ねる
+    if (commentOn && cpDanmakuBox) {
+      const layer = cpDanmakuBox.querySelector('canvas');
+      if (layer) { try { cpCtx.drawImage(layer, 0, 0, CP_W, CP_H); } catch (_) {} }
+    }
+  }
+  async function openCanvasPip() {
+    if (cpOn) { statusEl.textContent = "映像は小窓に出しています"; return true; }
+    ensureCanvasPipParts();
+    if (!cpCanvas.captureStream || !cpVideo.requestPictureInPicture) return false;
+    try {
+      ensureCanvasDanmaku();
+      if (cpDanmaku) { try { cpDanmaku.show(); } catch (_) {} }
+      drawCanvasFrame();
+      cpStream = cpCanvas.captureStream(30);
+      cpVideo.srcObject = cpStream;
+      await cpVideo.play();
+      await cpVideo.requestPictureInPicture();
+    } catch (_) {
+      stopCanvasPip();
+      return false;   // だめなら従来の動画だけPiPに落とす
+    }
+    cpOn = true;
+    // requestAnimationFrame はページが隠れると止まるので、setInterval で描き続ける。
+    // （背面では間隔が伸びることがあるが、映像が完全に固まるよりはまし、という試作の割り切り）
+    clearInterval(cpTimer);
+    cpTimer = setInterval(drawCanvasFrame, 33);
+    statusEl.textContent = "映像を小窓に出しています（弾幕・クイズ・大喜利も入ります）";
+    return true;
+  }
+  function stopCanvasPip() {
+    const wasOn = cpOn;
+    cpOn = false;
+    clearInterval(cpTimer); cpTimer = null;
+    if (cpStream) { cpStream.getTracks().forEach(t => t.stop()); cpStream = null; }
+    if (cpVideo) { try { cpVideo.pause(); } catch (_) {} cpVideo.srcObject = null; }
+    if (cpDanmaku) { try { cpDanmaku.hide(); } catch (_) {} }
+    if (wasOn) statusEl.textContent = "小窓を閉じました";
+  }
 
   restoreState();
 })();
