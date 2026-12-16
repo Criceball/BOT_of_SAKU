@@ -242,7 +242,6 @@ async def on_ready():
     print(f"ログイン成功ですよ〜: {bot.user.name}")
 
 
-@bot.event
 def sync_channel_id() -> int | None:
     # 指定したチャンネルの発言は、Web画面（β版）と同期する。settings.txt の SYNC_CHANNEL_ID か環境変数
     raw = (bot_drive.setting("SYNC_CHANNEL_ID", os.getenv("SYNC_CHANNEL_ID", "")) or "").strip()
@@ -268,6 +267,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
     await message.channel.send(entry["text"], allowed_mentions=discord.AllowedMentions.none())
 
 
+@bot.event
 async def on_message(message: discord.Message):
     # ボット自身や他のボットの発言には反応しない
     if message.author.bot:
