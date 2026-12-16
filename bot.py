@@ -271,8 +271,8 @@ async def sync_channel_reply(message: discord.Message) -> None:
 
 @bot.event
 async def on_message(message: discord.Message):
-    # ボット自身や他のボットの発言には反応しない
-    if message.author.bot:
+    # ボット自身や他のボット、Webhook（他のボットの中継）の発言には反応しない（メンションの往復を防ぐ）
+    if message.author.bot or message.webhook_id is not None:
         return
 
     # 同期するチャンネルの発言は、Web画面の会話として返事する
