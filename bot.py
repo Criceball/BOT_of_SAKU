@@ -243,9 +243,39 @@ async def on_ready():
 
 
 @bot.event
+def sync_channel_id() -> int | None:
+    # 指定したチャンネルの発言は、Web画面（β版）と同期する。settings.txt の SYNC_CHANNEL_ID か環境変数
+    raw = (bot_drive.setting("SYNC_CHANNEL_ID", os.getenv("SYNC_CHANNEL_ID", "")) or "").strip()
+    return int(raw) if raw.isdigit() else None
+
+
+async def sync_channel_reply(message: discord.Message) -> None:
+    # Web画面と同じ会話の部屋に入れて、返事を作る（性格は web_persona）。返事はこのチャンネルにも出し、Web画面でも読み上げる
+    from prompts import is_crazy
+    from web_talk import server as web_server   # Web画面と同じプログラムの中にある会話の部屋を使う（ここで読むのは、動いている時だけ）
+    if not web_server.model_budget.any_available(web_server.WEB_CHAIN):
+        return
+    text = message.clean_content.strip()[:300]
+    if not text:
+        return
+    name = (message.author.display_name or "参加者")[:12]
+    try:
+        async with message.channel.typing():
+            entry = await web_server.beta_reply(name, text, is_crazy(text))
+    except Exception as e:
+        print(f"[同期] 返事を作れませんでした: {e!r}", flush=True)
+        return
+    await message.channel.send(entry["text"], allowed_mentions=discord.AllowedMentions.none())
+
+
 async def on_message(message: discord.Message):
     # ボット自身や他のボットの発言には反応しない
     if message.author.bot:
+        return
+
+    # 同期するチャンネルの発言は、Web画面の会話として返事する
+    if message.channel.id == sync_channel_id():
+        await sync_channel_reply(message)
         return
 
     # 「ウェブで話そう」と送られたら、リンクとアクセスコードを個人宛てに送る
