@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Virtual「S」</title>
+<!-- CommentCoreLibrary (//github.com/jabbany/CommentCoreLibrary) - Licensed under the MIT license -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/comment-core-library@0.11.1/dist/css/style.min.css">
 <style>
   /* Apple 風（ライト）。色は1つのアクセント（#0066cc）だけ。影は使わず、境界線と面の色で区切る */
   :root {
@@ -51,7 +53,7 @@
   #stage {
     --ar: 0.5625;                                   /* 幅 ÷ 高さ（9:16） */
     position: relative; flex: 0 0 auto; margin: 0 auto; border-radius: 0; background: #000; overflow: hidden;
-    width: min(100vw, calc(56vh * var(--ar))); aspect-ratio: var(--ar);
+    width: min(100vw, calc(56vh * var(--ar))); aspect-ratio: var(--ar); container-type: inline-size;
   }
   #pic, #talkPic { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
   #pic { z-index: 0; }   /* 待機の画像は、いつも動画の後ろ */
@@ -88,6 +90,36 @@
   #superchatCard .scHead { background: var(--c); padding: 8px 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 700; }
   #superchatCard .scAmount { font-size: 20px; font-weight: 800; }
   #superchatCard .scBody { background: var(--c); padding: 2px 10px 8px; font-size: 11px; opacity: .85; }
+  /* コメント（弾幕）：CommentCoreLibrary の舞台。読めなかったときは自前の .comment で流す */
+  #commentLayer { z-index: 8; }
+  #commentStage { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  #commentStage .cmt { font-family: inherit; font-weight: 700; }
+  /* クイズ：ミリオネア風の青いバー（問題＋A〜Dの2列×2行）を映像の下部に重ねる */
+  #quizOverlay { position: absolute; left: 0; right: 0; bottom: 3.5%; z-index: 6; pointer-events: none;
+    display: flex; flex-direction: column; align-items: center; gap: 1.2cqw; padding: 0 2%; }
+  .quizBar { position: relative; color: #fff; text-align: center; font-weight: 700; line-height: 1.3;
+    background: linear-gradient(180deg, #1a3fae 0%, #0a1e6e 45%, #06124a 100%);
+    border: 2px solid #5db9ff; box-shadow: 0 0 10px rgba(60,160,255,.65), inset 0 0 18px rgba(0,60,200,.8);
+    clip-path: polygon(3.5% 0, 96.5% 0, 100% 50%, 96.5% 100%, 3.5% 100%, 0 50%); }
+  .quizBar::before, .quizBar::after { content: ""; position: absolute; top: 50%; width: 6%; height: 2px; background: #5db9ff; }
+  .quizBar::before { left: -6%; } .quizBar::after { right: -6%; }
+  #quizQuestion { width: 88%; padding: 1.4cqw 6%; font-size: 22px; font-size: clamp(14px, 2.6cqw, 34px); }
+  .quizOptions { width: 88%; display: grid; grid-template-columns: 1fr 1fr; gap: 1cqw 2.5%; }
+  .quizOption { padding: 1cqw 8% 1cqw 12%; text-align: left; font-size: 18px; font-size: clamp(12px, 2.1cqw, 27px);
+    clip-path: polygon(7% 0, 93% 0, 100% 50%, 93% 100%, 7% 100%, 0 50%); }
+  .quizOption .quizLabel { color: #ffb84d; margin-right: .6em; }
+  .quizOption.correct { background: linear-gradient(180deg, #2fae4e 0%, #14702e 50%, #0a4a1e 100%);
+    border-color: #8dffab; box-shadow: 0 0 14px rgba(80,255,140,.8), inset 0 0 18px rgba(0,160,60,.8); }
+  #quizWhy { width: 88%; color: #fff; text-align: center; font-weight: 700; text-shadow: 0 1px 4px #000;
+    font-size: 16px; font-size: clamp(12px, 1.9cqw, 24px); }
+  /* 大喜利：IPPONグランプリ風の背景画像を全面に出し、中央の画面にお題を重ねる */
+  #oogiriOverlay { position: absolute; inset: 0; z-index: 4; pointer-events: none; background: #111; }
+  #oogiriBg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  .oogiriTitle { position: absolute; left: 50%; top: 17.8%; transform: translate(-50%, -50%);
+    color: #5a4614; font-weight: 700; font-size: 26px; font-size: clamp(14px, 2.65cqw, 40px); }
+  #oogiriPrompt { position: absolute; left: 50%; top: 28.5%; transform: translateX(-50%); width: 54%;
+    color: #1a1a1a; font-weight: 700; text-align: center; line-height: 1.55; white-space: pre-wrap;
+    font-size: 34px; font-size: clamp(16px, 3.4cqw, 52px); }
   @keyframes stageShake { 0%,100%{transform:none} 20%{transform:translate(-6px,2px)} 40%{transform:translate(6px,-2px)} 60%{transform:translate(-4px,-2px)} 80%{transform:translate(4px,2px)} }
   #stage.shake { animation: stageShake .5s ease-in-out 2; }
 
@@ -180,7 +212,22 @@
     <div id="placeholder">画像を選んでください</div>
     <div id="reactionLayer"></div>
     <div id="gauge" aria-label="狂気ゲージ" hidden></div>
-    <div id="commentLayer"></div>
+    <div id="oogiriOverlay" hidden>
+      <img id="oogiriBg" alt="">
+      <div class="oogiriTitle">お題</div>
+      <div id="oogiriPrompt"></div>
+    </div>
+    <div id="quizOverlay" hidden>
+      <div id="quizQuestion" class="quizBar"></div>
+      <div class="quizOptions">
+        <div class="quizBar quizOption"><span class="quizLabel">A:</span><span class="quizText"></span></div>
+        <div class="quizBar quizOption"><span class="quizLabel">B:</span><span class="quizText"></span></div>
+        <div class="quizBar quizOption"><span class="quizLabel">C:</span><span class="quizText"></span></div>
+        <div class="quizBar quizOption"><span class="quizLabel">D:</span><span class="quizText"></span></div>
+      </div>
+      <div id="quizWhy" hidden></div>
+    </div>
+    <div id="commentLayer" class="abp"><div id="commentStage" class="container"></div></div>
     <div id="superchatCard"></div>
   </div>
   <div id="ui">
@@ -241,6 +288,7 @@
 </section>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/comment-core-library@0.11.1/dist/CommentCoreLibrary.min.js"></script>
 <audio id="player"></audio>
 <audio id="filler"></audio>
 <script>
@@ -1087,7 +1135,7 @@
 
   async function ask(text) {
     if (busy) {
-      statusEl.textContent = "返事の途中です。終わるか「話すのをやめる」を押してください";
+      statusEl.textContent = betaOn ? "返事の途中です。少し待ってくださいね〜" : "返事の途中です。終わるか「話すのをやめる」を押してください";
       return;
     }
     busy = true;
@@ -1165,7 +1213,7 @@
     const t = $('text').value.trim();
     if (!t) return;
     if (busy) {
-      statusEl.textContent = "返事の途中です。終わるか「話すのをやめる」を押してください";
+      statusEl.textContent = betaOn ? "返事の途中です。少し待ってくださいね〜" : "返事の途中です。終わるか「話すのをやめる」を押してください";
       return;   // 入力は残しておく（消えないように）
     }
     $('text').value = '';
@@ -1195,6 +1243,8 @@
     }
     betaOn = on;
     $('betaSwitch').checked = on;
+    // β版では「話し始める」「話すのをやめる」「リセット」は出さない（通常版では今まで通り）
+    for (const id of ['talk', 'stop', 'reset']) $(id).hidden = on;
     clearInterval(betaTimer);
     betaTimer = null;
     betaQueue.length = 0;
@@ -1263,7 +1313,11 @@
   for (let i = 0; i < 10; i++) gaugeBars.appendChild(document.createElement('div'));   // 上が10段目、下が1段目
   $('commentSwitch').checked = commentOn;
   $('commentLayer').hidden = !commentOn;
-  $('commentSwitch').onchange = e => { commentOn = e.target.checked; saveSwitch('commentOn', commentOn); $('commentLayer').hidden = !commentOn; };
+  $('commentSwitch').onchange = e => {
+    commentOn = e.target.checked; saveSwitch('commentOn', commentOn);
+    $('commentLayer').hidden = !commentOn;
+    if (commentManager) { if (commentOn) commentManager.start(); else commentManager.stop(); }
+  };
   function updateGauge(value) {
     if (typeof value !== 'number') return;
     const v = Math.max(0, Math.min(100, value));
@@ -1274,7 +1328,13 @@
     });
     $('gaugeText').textContent = Math.round(v);
   }
-  function updateStage(stage) { if (stage) updateGauge(stage.gauge); }
+  function updateStage(stage) {
+    if (!stage) return;
+    updateGauge(stage.gauge);
+    // 途中から入った人にも、いま出ているクイズ・大喜利を出す（同じものは出し直さない）
+    if (stage.quiz && stage.quiz.q !== quizShownQ) showQuiz(stage.quiz);
+    if (stage.oogiri && stage.oogiri.prompt !== oogiriShownPrompt) showOogiri(stage.oogiri);
+  }
   function queueSpeak(sentences, crazy) {
     if (!sentences || !sentences.length) return;
     betaQueue.push({ sentences, crazy: !!crazy });
@@ -1289,10 +1349,40 @@
     $('reactionLayer').appendChild(el);
     setTimeout(() => el.remove(), 2700);
   }
+  // コメントは CommentCoreLibrary で流す（レーン割り当てで重なりにくい）。
+  // CDN から読めなかったときは、今までの自前の流し方に落とす。
+  let commentManager = null, commentManagerTried = false;
+  function ensureCommentManager() {
+    if (commentManager || commentManagerTried) return commentManager;
+    commentManagerTried = true;
+    if (typeof CommentManager === 'undefined') return null;
+    try {
+      commentManager = new CommentManager($('commentStage'));
+      commentManager.init();
+      commentManager.options.scroll.scale = 2.2;   // 既定の4秒では速いので、約9秒かけて流す
+      commentManager.options.global.opacity = 0.95;
+      const fit = () => {
+        const r = $('stage').getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) commentManager.setBounds(r.width, r.height);
+      };
+      fit();
+      if (window.ResizeObserver) new ResizeObserver(fit).observe($('stage'));
+      if (commentOn) commentManager.start();
+    } catch (_) { commentManager = null; }
+    return commentManager;
+  }
   function flowComment(name, text) {
     if (!commentOn) return;
+    const cm = ensureCommentManager();
+    if (cm) {
+      const w = $('stage').getBoundingClientRect().width;
+      cm.send({ mode: 1, text: `${name}：${text}`, stime: 0,
+                size: Math.max(16, Math.min(28, Math.round(w / 45))), color: 0xffffff });
+      return;
+    }
     const layer = $('commentLayer');
-    while (layer.children.length > 40) layer.firstChild.remove();
+    const old = layer.querySelectorAll('.comment');
+    for (let i = 0; i < old.length - 40; i++) old[i].remove();
     const el = document.createElement('div');
     el.className = 'comment';
     el.textContent = `${name}：${text}`;
@@ -1303,6 +1393,73 @@
       [{ transform: `translateX(${w}px)` }, { transform: `translateX(-${el.offsetWidth}px)` }],
       { duration: 9000 + Math.random() * 3000, easing: 'linear' });
     anim.onfinish = () => el.remove();
+  }
+
+  // ---- クイズ表示：映像の下部に問題と4択の青いバーを重ねる ----
+  let quizShownQ = null, quizHideTimer = null;
+  function renderQuiz(meta, answer) {
+    $('quizQuestion').textContent = meta.q || '';
+    [...document.querySelectorAll('.quizOption')].forEach((el, i) => {
+      el.querySelector('.quizText').textContent = (meta.options || [])[i] || '';
+      el.classList.toggle('correct', answer === i);
+    });
+    const why = $('quizWhy');
+    why.hidden = !(answer != null && meta.why);
+    why.textContent = meta.why ? `解説：${meta.why}` : '';
+    $('quizOverlay').hidden = false;
+    setStageRatio(1280, 720);
+  }
+  function showQuiz(meta) {
+    quizOn = true;
+    quizShownQ = meta.q || null;
+    clearTimeout(quizHideTimer);
+    renderQuiz(meta, null);
+    clearTimeout(quizTimer);
+    // 終わりの知らせが届かなくても、制限時間のあとには止める
+    const wait = (typeof meta.ends_in === 'number' ? meta.ends_in + 15 : 75) * 1000;
+    quizTimer = setTimeout(() => finishQuiz({}), wait);
+    loadQuizUrl().then(() => { if (quizOn && !speaking) showIdle(); });
+  }
+  function finishQuiz(meta) {
+    quizOn = false;
+    clearTimeout(quizTimer);
+    if (meta && typeof meta.answer === 'number' && meta.q) {
+      quizShownQ = meta.q;
+      renderQuiz(meta, meta.answer);   // 正解を光らせて、しばらく見せてから消す
+      clearTimeout(quizHideTimer);
+      quizHideTimer = setTimeout(() => { $('quizOverlay').hidden = true; quizShownQ = null; }, 12000);
+    } else {
+      $('quizOverlay').hidden = true;
+      quizShownQ = null;
+    }
+    if (!speaking) showIdle();
+  }
+
+  // ---- 大喜利表示：背景画像を全面に出し、中央の画面にお題を重ねる ----
+  let oogiriOn = false, oogiriShownPrompt = null, oogiriBgUrl = null, oogiriTimer = null;
+  function loadOogiriBg() {
+    if (oogiriBgUrl) return Promise.resolve(oogiriBgUrl);
+    return fetch('/api/oogiri/bg', { headers: authHeaders() })
+      .then(r => (r.ok ? r.blob() : null))
+      .then(b => (b ? (oogiriBgUrl = URL.createObjectURL(b)) : null)).catch(() => null);
+  }
+  function showOogiri(meta) {
+    oogiriOn = true;
+    oogiriShownPrompt = meta.prompt || null;
+    $('oogiriPrompt').textContent = meta.prompt || '';
+    $('oogiriOverlay').hidden = false;
+    setStageRatio(1280, 720);
+    loadOogiriBg().then(url => { if (url) $('oogiriBg').src = url; });
+    clearTimeout(oogiriTimer);
+    const wait = (typeof meta.ends_in === 'number' ? meta.ends_in + 15 : 135) * 1000;
+    oogiriTimer = setTimeout(() => finishOogiri(), wait);
+  }
+  function finishOogiri() {
+    oogiriOn = false;
+    oogiriShownPrompt = null;
+    clearTimeout(oogiriTimer);
+    $('oogiriOverlay').hidden = true;
+    if (!speaking) showIdle();
   }
   let scTimer = null;
   function superchatCard(meta) {
@@ -1327,13 +1484,12 @@
   function handleStageEvent(e) {
     const meta = e.meta || {};
     if (typeof meta.gauge === 'number') updateGauge(meta.gauge);
-    if (e.kind === 'quiz') {   // クイズの開始・終了
-      quizOn = !!meta.on;
-      clearTimeout(quizTimer);
-      // 終わりの知らせが届かなくても、制限時間（60秒）のあとには止める
-      if (quizOn) quizTimer = setTimeout(() => { quizOn = false; if (!speaking) showIdle(); }, 70000);
-      if (quizOn) loadQuizUrl().then(() => { if (quizOn && !speaking) showIdle(); });
-      else if (!speaking) showIdle();
+    if (e.kind === 'quiz') {   // クイズの開始・終了（問題と4択を映像に重ね、正解は光らせる）
+      if (meta.on) showQuiz(meta); else finishQuiz(meta);
+      return;
+    }
+    if (e.kind === 'oogiri') {   // 大喜利の開始・終了（背景画像の中央にお題を出す）
+      if (meta.on) showOogiri(meta); else finishOogiri();
       return;
     }
     if (e.kind === 'comment') { flowComment(meta.name || '参加者', e.text); return; }

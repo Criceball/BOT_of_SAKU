@@ -318,7 +318,9 @@ async def start_quiz(channel) -> None:
         await sent.add_reaction(emoji)
     spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
     web_server.bot_say(f"クイズですよ〜。{quiz['q']} {spoken}")
-    web_server.stage_event("quiz", "", {"on": True})   # サイトで quiz.mp4 を流す
+    # サイトで quiz.mp4 を流し、問題と4択を重ねて出す（正解は送らない）
+    web_server.stage_event("quiz", "", {"on": True, "q": quiz["q"], "options": quiz["options"],
+                                        "ends_in": max(0, round(quiz["ends_at"] - time.time()))})
     _stage_later(_finish_quiz_later(channel, quiz["ends_at"] - time.time()))
 
 
@@ -330,8 +332,10 @@ async def _finish_quiz_later(channel, delay: float) -> None:
     stage_quiz_message_id = None
     if not quiz:
         return
-    web_server.stage_event("quiz", "", {"on": False})
     right = quiz["answer"]
+    # サイトでは正解をしばらく光らせてから消す
+    web_server.stage_event("quiz", "", {"on": False, "q": quiz["q"], "options": quiz["options"],
+                                        "answer": right, "why": quiz["why"]})
     await _stage_post(channel, f"時間切れですよ〜。正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}")
 
 
@@ -346,6 +350,9 @@ async def start_oogiri(channel) -> None:
         allowed_mentions=discord.AllowedMentions.none())
     stage_oogiri_message_id = sent.id
     _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri['prompt']}")
+    # サイトでは背景画像の中央にお題を出す
+    _stage_server().stage_event("oogiri", "", {"on": True, "prompt": oogiri["prompt"],
+                                               "ends_in": max(0, round(oogiri["ends_at"] - time.time()))})
     _stage_later(_finish_oogiri_later(channel, oogiri["ends_at"] - time.time()))
 
 
@@ -357,6 +364,7 @@ async def _finish_oogiri_later(channel, delay: float) -> None:
     stage_oogiri_open = False
     if not oogiri:
         return
+    web_server.stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"]})
     answers = list(oogiri["answers"].values())
     if not answers:
         await _stage_post(channel, "回答はありませんでしたね〜。")

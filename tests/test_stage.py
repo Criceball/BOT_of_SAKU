@@ -114,6 +114,27 @@ class QuizTest(unittest.TestCase):
         self.assertIsNone(s.answer_quiz("v", "b", 0, 999))   # 時間切れ後
 
 
+class ViewTest(unittest.TestCase):
+    def test_quiz_view_hides_answer(self):
+        s = Stage()
+        self.assertIsNone(s.quiz_view(0))
+        s.start_quiz(0, ITEMS)
+        view = s.quiz_view(10)
+        self.assertEqual(view["q"], "Q")
+        self.assertEqual(view["options"], ["a", "b", "c", "d"])
+        self.assertEqual(view["ends_in"], 50)
+        self.assertNotIn("answer", view)
+        self.assertNotIn("why", view)
+        self.assertIsNone(s.quiz_view(999))   # 時間切れ後は出さない
+
+    def test_oogiri_view(self):
+        s = Stage()
+        self.assertIsNone(s.oogiri_view(0))
+        s.start_oogiri(0, ["お題"])
+        self.assertEqual(s.oogiri_view(20), {"prompt": "お題", "ends_in": 100})
+        self.assertIsNone(s.oogiri_view(999))
+
+
 class OogiriTest(unittest.TestCase):
     def test_submit_while_open(self):
         s = Stage()

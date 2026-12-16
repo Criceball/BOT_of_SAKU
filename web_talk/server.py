@@ -251,7 +251,8 @@ def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = Fa
 
 def stage_snapshot() -> dict:
     now = time.time()
-    return {"gauge": stage_state.gauge_value(now), "rough": stage_state.rough(now)}
+    return {"gauge": stage_state.gauge_value(now), "rough": stage_state.rough(now),
+            "quiz": stage_state.quiz_view(now), "oogiri": stage_state.oogiri_view(now)}
 
 
 def stage_greet(name: str) -> str | None:
@@ -507,6 +508,15 @@ async def quiz_video(request: web.Request) -> web.Response:
     return web.Response(body=data, content_type="video/mp4")
 
 
+async def oogiri_bg(request: web.Request) -> web.Response:
+    # Drive のボットフォルダ直下の oogiri-bg.png（大喜利中にサイトへ出す背景）
+    await refresh_drive()
+    data = bot_drive.get_file("oogiri-bg.png")
+    if data is None:
+        return json_error("oogiri-bg.png がありません", 404)
+    return web.Response(body=data, content_type="image/png")
+
+
 async def package_file(request: web.Request) -> web.Response:
     name = request.match_info["name"]
     try:
@@ -689,6 +699,7 @@ app.router.add_post("/api/beta/say", beta_say)
 app.router.add_get("/api/package/manifest", package_manifest)
 app.router.add_get("/api/package/file/{name}", package_file)
 app.router.add_get("/api/quiz/video", quiz_video)
+app.router.add_get("/api/oogiri/bg", oogiri_bg)
 app.router.add_get("/api/beta/feed", beta_feed)
 code_store.add_routes(app)  # /code で作ったページの表示（/view/<id>、/raw/<id>）
 
