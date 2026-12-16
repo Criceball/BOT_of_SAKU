@@ -823,6 +823,12 @@ async def say_command(
     if quota_key is None:
         await interaction.response.send_message(QUOTA_MESSAGE, ephemeral=True)
         return
+    # Web画面（β版）でも読み上げる
+    try:
+        from web_talk import server as web_server
+        web_server.beta_add("AI", text, [{"emotion": None, "text": text}])
+    except Exception as e:
+        print(f"[/say] サイトへ送れませんでした: {e!r}", flush=True)
     mentions = discord.AllowedMentions.none()
     with_voice = voice is not None and voice.value == "yes"
     if not with_voice:
