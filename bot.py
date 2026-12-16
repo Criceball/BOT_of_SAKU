@@ -444,23 +444,22 @@ async def sync_channel_reply(message: discord.Message) -> None:
     name = (message.author.display_name or "参加者")[:12]
     user_key = f"discord:{message.author.id}"
 
-    # 大喜利の受付中は、このチャンネルの発言を回答として集める
-    if stage_oogiri_open:
-        web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
-
-    # 絵文字だけの発言は、bot が同じ絵文字を書き直して、元の発言は消す（ゲージも上がる）
+    # 絵文字だけの発言は、サイトに出して、元の発言は消す（bot は書き直さない）
     raw = message.content.strip()
     if is_emoji_only(raw):
         try:
             web_server.stage_react(user_key, name, raw)
         except StageError:
-            return   # 連打は静かに無視する
-        await message.channel.send(raw, allowed_mentions=discord.AllowedMentions.none())
+            pass   # 連打はサイトに出さないが、発言は消す
         try:
             await message.delete()
-        except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。残して、理由をログに出す
+        except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。理由をログに出す
             print(f"[同期] 絵文字の発言を消せませんでした: {e!r}", flush=True)
         return
+
+    # 大喜利の受付中は、このチャンネルの発言を回答として集める
+    if stage_oogiri_open:
+        web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
 
     # 0〜50000 の数字だけの発言は、疑似スパチャ（サイトで読み上げ、Discord にも書く）
     if STAGE_SUPERCHAT_RE.fullmatch(text):
