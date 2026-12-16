@@ -54,6 +54,42 @@
   #idleVideo, #idleVideo2 { transition: opacity .25s; }
   #placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #f5f5f7; opacity: 0.6; font-size: 17px; }
 
+
+  /* 舞台の演出：字幕・狂気ゲージ・入室挨拶・疑似スパチャ・リアクション（動画の上に重ねる） */
+  #stageSubtitle {
+    position: absolute; left: 50%; bottom: 4%; transform: translateX(-50%); z-index: 6;
+    max-width: 92%; padding: 6px 14px; border-radius: 10px; background: rgba(0,0,0,.62);
+    color: #fff; font-size: clamp(15px, 2.6vw, 24px); font-weight: 600; line-height: 1.4;
+    text-align: center; white-space: pre-wrap; word-break: break-word; pointer-events: none;
+  }
+  #stageSubtitle:empty { display: none; }
+  body.overlay-subtitles #subtitle { display: none; }   /* 字幕は動画の上だけに出す（二重にしない） */
+  #gauge { position: absolute; top: 10px; left: 10px; z-index: 6; width: min(220px, 45%);
+    background: rgba(0,0,0,.55); border-radius: 999px; padding: 5px 10px; color: #fff;
+    font-size: 12px; pointer-events: none; }
+  #gaugeBar { height: 8px; border-radius: 999px; background: rgba(255,255,255,.25); overflow: hidden; margin-top: 3px; }
+  #gaugeFill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg,#ff9500,#ff3b30); transition: width .4s; }
+  #stageBanner { position: absolute; top: 12%; left: 50%; transform: translateX(-50%); z-index: 7;
+    max-width: 92%; padding: 8px 18px; border-radius: 999px; background: rgba(0,0,0,.66); color: #fff;
+    font-size: clamp(15px, 2.4vw, 22px); font-weight: 700; text-align: center; pointer-events: none;
+    opacity: 0; transition: opacity .3s; }
+  #stageBanner.on { opacity: 1; }
+  #superchatCard { position: absolute; top: 10px; right: 10px; z-index: 7; max-width: 62%;
+    padding: 10px 14px; border-radius: 14px; color: #fff; pointer-events: none;
+    opacity: 0; transform: translateY(-8px); transition: opacity .3s, transform .3s; }
+  #superchatCard.on { opacity: 1; transform: none; }
+  #superchatCard.blue { background: #1565c0; } #superchatCard.pink { background: #c2185b; }
+  #superchatCard.gold { background: #b8860b; }
+  #superchatCard .amount { font-size: 20px; font-weight: 800; }
+  #superchatCard .note { font-size: 11px; opacity: .85; }
+  #reactionLayer { position: absolute; inset: 0; z-index: 5; overflow: hidden; pointer-events: none; }
+  .floatReaction { position: absolute; bottom: 6%; font-size: 34px; animation: floatUp 2.6s ease-out forwards; }
+  @keyframes floatUp { to { transform: translateY(-46vh) rotate(14deg); opacity: 0; } }
+  @keyframes stageShake { 0%,100%{transform:none} 20%{transform:translate(-6px,2px)} 40%{transform:translate(6px,-2px)} 60%{transform:translate(-4px,-2px)} 80%{transform:translate(4px,2px)} }
+  #stage.shake { animation: stageShake .5s ease-in-out 2; }
+  .stageBox { border-top: 1px solid var(--divider); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .stageBox h3 { margin: 0; font-size: 14px; }
+
   /* 小窓（別窓が使えないスマホなどは、画面の中に小さく出す） */
   #room.mini { background: var(--parchment); }
   #room.mini #stage {
@@ -142,6 +178,11 @@
     <video id="idleVideo" class="vclip" muted playsinline></video>
     <video id="idleVideo2" class="vclip" muted playsinline></video>
     <div id="placeholder">画像を選んでください</div>
+    <div id="reactionLayer"></div>
+    <div id="gauge">狂気ゲージ <span id="gaugeText">0</span>%<div id="gaugeBar"><div id="gaugeFill"></div></div></div>
+    <div id="stageBanner"></div>
+    <div id="superchatCard"></div>
+    <div id="stageSubtitle"></div>
   </div>
   <div id="ui">
     <div id="status"></div>
@@ -152,6 +193,7 @@
       <label class="btn secondary">画像を選ぶ<input id="file" type="file" accept="image/*" hidden></label>
       <button id="pip" class="secondary">小窓に出す</button>
       <button id="betaBtn" class="secondary">β：オフ</button>
+      <button id="subtitleBtn" class="secondary">字幕：オン</button>
       <button id="fullscreen" class="secondary">全画面</button>
       <button id="talk">話し始める</button>
       <button id="stop" class="secondary">話すのをやめる</button>
@@ -161,6 +203,42 @@
       <input id="text" type="text" placeholder="文字で入力もできます" maxlength="200">
       <button id="send">送る</button>
     </div>
+
+
+    <div class="row" id="reactionRow">
+      <button class="secondary" data-reaction="clap">👏 拍手</button>
+      <button class="secondary" data-reaction="fire">🔥 熱い</button>
+      <button class="secondary" data-reaction="laugh">😂 笑い</button>
+      <button class="secondary" data-reaction="heart">❤️ ハート</button>
+      <button class="secondary" data-reaction="zap">⚡ ビリビリ</button>
+    </div>
+
+    <details class="panel" id="stagePanel">
+      <summary>舞台の遊び（投票・クイズ・大喜利・疑似スパチャ）</summary>
+      <div class="panel-body">
+      <p class="hint">Discordの同期チャンネルと共有します。β版をオンにすると、みんなの反応が届きます。AIは使わないので、会話の回数は減りません。</p>
+      <div class="stageBox"><h3>投票</h3><div id="voteBox" class="hint">今は投票していません</div>
+        <div class="row"><button id="voteStart" class="secondary">投票を始める（ラーメン／踊る／寝る／狂う）</button></div></div>
+      <div class="stageBox"><h3>クイズ</h3><div id="quizBox" class="hint">今はクイズをしていません</div>
+        <div class="row"><button id="quizStart" class="secondary">クイズを始める</button></div></div>
+      <div class="stageBox"><h3>大喜利</h3><div id="oogiriBox" class="hint">今は大喜利をしていません</div>
+        <div class="row"><input id="oogiriText" type="text" placeholder="大喜利の回答" maxlength="80">
+        <button id="oogiriSubmit" class="secondary">回答する</button></div>
+        <div class="row"><button id="oogiriStart" class="secondary">大喜利を始める</button>
+        <button id="oogiriFinish" class="secondary">回答を締め切る</button></div></div>
+      <div class="stageBox"><h3>疑似スパチャ（実際の決済はありません）</h3>
+        <div class="row">
+          <select id="superchatAmount">
+            <option value="100">100円分</option><option value="500" selected>500円分</option>
+            <option value="1000">1,000円分</option><option value="5000">5,000円分</option>
+            <option value="10000">10,000円分</option>
+          </select>
+          <input id="superchatText" type="text" placeholder="応援メッセージ" maxlength="100">
+          <button id="superchatSend">疑似スパチャを送る</button>
+        </div></div>
+      <div class="stageBox"><h3>得点（クイズ・大喜利）</h3><div id="scoreBox" class="hint">まだ得点はありません</div></div>
+      </div>
+    </details>
 
     <details class="panel">
       <summary>動画・画像・パッケージの設定</summary>
@@ -1055,11 +1133,10 @@
       }
       if (betaOn) {
         // みんなの画面は、フィードの読み上げの列に入れる（自分の返事も、二重に読まない）
-        lastSeen = Math.max(lastSeen, j.id);
         if (!heard.has(j.id)) {
           heard.add(j.id);
           show(`AI：${j.reply}`);
-          betaQueue.push(j.sentences || [{ emotion: null, text: j.reply }]);
+          betaQueue.push({ sentences: j.sentences || [{ emotion: null, text: j.reply }], crazy: !!j.crazy });
         }
       } else {
         show(`AI：${j.reply}`);
@@ -1132,6 +1209,7 @@
   const heard = new Set(); // 聞いた（読み上げに入れた）AI の返事の番号。二重に読まないため
   const betaLines = [];
   function show(line) {
+    $('stageSubtitle').textContent = line;   // 動画の上の字幕（最新行）
     if (!betaOn) { subtitle.textContent = line; return; }
     betaLines.push(line);
     betaLines.splice(0, betaLines.length - 6);
@@ -1150,22 +1228,29 @@
     betaTimer = null;
     betaQueue.length = 0;
     if (!speaking) showIdle();   // 待機の動画は、β版のときだけ
-    if (on) { lastSeen = -1; betaTimer = setInterval(betaPoll, 3000); betaPoll(); }
+    if (on) { lastSeen = -1; stageSince = -1; betaTimer = setInterval(betaPoll, 3000); betaPoll(); }
   }
   $('betaBtn').onclick = () => setBeta(!betaOn);
   async function betaPoll() {
     try {
-      const r = await fetch(`/api/beta/feed?since=${lastSeen}`, { headers: authHeaders() });
+      const r = await fetch(`/api/beta/feed?since=${lastSeen}&stage_since=${stageSince}`, { headers: authHeaders() });
       if (!r.ok) return;
       const j = await r.json();
-      if (lastSeen < 0) { lastSeen = j.last; return; }   // 入ったときは、今までの分は読み上げない
+      if (lastSeen < 0) {   // 入ったときは、今までの分は読み上げない（舞台の今の様子だけ出す）
+        lastSeen = j.last; stageSince = j.stage_last; updateStage(j.stage); return;
+      }
+      for (const e of j.stage_entries || []) {
+        stageSince = Math.max(stageSince, e.id);
+        handleStageEvent(e);
+      }
+      updateStage(j.stage);
       for (const e of j.entries) {
         lastSeen = Math.max(lastSeen, e.id);
         if (e.speaker === 'AI') {
           if (heard.has(e.id)) continue;
           heard.add(e.id);
           replyCrazy = !!e.crazy;
-          show(`AI：${e.text}`); betaQueue.push(e.sentences || [{ emotion: null, text: e.text }]);
+          show(`AI：${e.text}`); betaQueue.push({ sentences: e.sentences || [{ emotion: null, text: e.text }], crazy: !!e.crazy });
         }
         else if (e.speaker !== betaName) show(`${e.speaker}：${e.text}`);   // 自分の発言は、送ったときに出している
       }
@@ -1180,7 +1265,11 @@
     abortCtl = new AbortController();
     statusEl.textContent = "話しています…";
     try {
-      while (betaQueue.length && myGen === gen) await speakReply(betaQueue.shift(), myGen, abortCtl.signal);
+      while (betaQueue.length && myGen === gen) {
+        const item = betaQueue.shift();
+        replyCrazy = !!item.crazy;
+        await speakReply(item.sentences || item, myGen, abortCtl.signal);
+      }
     } finally {
       if (myGen === gen) {
         busy = false; speaking = false; abortCtl = null;
@@ -1190,6 +1279,182 @@
       }
     }
   }
+
+  // ---- 舞台：字幕・狂気ゲージ・リアクション・投票・クイズ・大喜利・疑似スパチャ ----
+  let stageSince = -1;
+  let subtitleOn = true;
+  try { subtitleOn = localStorage.getItem('subtitleOn') !== '0'; } catch (_) {}
+  function applySubtitle() {
+    document.body.classList.toggle('overlay-subtitles', subtitleOn);
+    $('stageSubtitle').hidden = !subtitleOn;
+    $('subtitleBtn').textContent = subtitleOn ? '字幕：オン' : '字幕：オフ';
+    try { localStorage.setItem('subtitleOn', subtitleOn ? '1' : '0'); } catch (_) {}
+  }
+  $('subtitleBtn').onclick = () => { subtitleOn = !subtitleOn; applySubtitle(); };
+  applySubtitle();
+
+  function stageName() {
+    if (betaOn) return betaName;
+    try { return localStorage.getItem('betaName') || '参加者'; } catch (_) { return '参加者'; }
+  }
+  let bannerTimer = null;
+  function stageBanner(text) {
+    const el = $('stageBanner');
+    el.textContent = text;
+    el.classList.add('on');
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(() => el.classList.remove('on'), 6000);
+  }
+  function queueSpeak(sentences, crazy) {
+    if (!sentences || !sentences.length) return;
+    betaQueue.push({ sentences, crazy: !!crazy });
+    drainBeta();
+  }
+  function floatReaction(emoji) {
+    const el = document.createElement('div');
+    el.className = 'floatReaction';
+    el.textContent = emoji;
+    el.style.left = `${8 + Math.random() * 84}%`;
+    $('reactionLayer').appendChild(el);
+    setTimeout(() => el.remove(), 2700);
+  }
+  function updateGauge(value) {
+    if (typeof value !== 'number') return;
+    $('gaugeFill').style.width = `${Math.max(0, Math.min(100, value))}%`;
+    $('gaugeText').textContent = value;
+  }
+  function choiceButtons(box, options, counts, onPick, disabled) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    options.forEach((option, i) => {
+      const b = document.createElement('button');
+      b.className = 'secondary';
+      b.textContent = counts ? `${i + 1}. ${option}（${counts[i]}票）` : `${i + 1}. ${option}`;
+      b.disabled = !!disabled;
+      b.onclick = () => onPick(i);
+      row.appendChild(b);
+    });
+    box.appendChild(row);
+  }
+  function updateStage(stage) {
+    if (!stage) return;
+    updateGauge(stage.gauge);
+    const voteBox = $('voteBox');
+    voteBox.textContent = '';
+    if (stage.vote && !stage.vote.closed) {
+      voteBox.textContent = `${stage.vote.title}（あと${stage.vote.ends_in}秒）`;
+      choiceButtons(voteBox, stage.vote.options, stage.vote.counts,
+        i => postStage('/api/beta/vote', { name: stageName(), index: i }));
+    } else if (stage.vote && stage.vote.result && stage.vote.result.winners.length) {
+      voteBox.textContent = `結果：「${stage.vote.result.winners.join('」と「')}」でした`;
+    } else voteBox.textContent = '今は投票していません';
+
+    const quizBox = $('quizBox');
+    quizBox.textContent = '';
+    if (stage.quiz && !stage.quiz.closed) {
+      quizBox.textContent = `${stage.quiz.q}（あと${stage.quiz.ends_in}秒・${stage.quiz.answered}人回答）`;
+      choiceButtons(quizBox, stage.quiz.options, null,
+        i => postStage('/api/beta/quiz', { name: stageName(), action: 'answer', index: i })
+          .then(j => { if (j && j.result) statusEl.textContent = j.result.correct ? '正解ですよ〜！' : '残念でしたね〜'; }));
+    } else if (stage.quiz && stage.quiz.closed) {
+      quizBox.textContent = stage.quiz.winner
+        ? `正解者は${stage.quiz.winner}さんでした。${stage.quiz.why || ''}`
+        : `正解は「${stage.quiz.options[stage.quiz.answer]}」でした。${stage.quiz.why || ''}`;
+    } else quizBox.textContent = '今はクイズをしていません';
+
+    const oogiriBox = $('oogiriBox');
+    oogiriBox.textContent = '';
+    if (stage.oogiri && stage.oogiri.phase !== 'done') {
+      const phase = stage.oogiri.phase === 'collect' ? '回答受付中' : '投票受付中';
+      oogiriBox.textContent = `お題「${stage.oogiri.prompt}」（${phase}・あと${stage.oogiri.ends_in}秒）`;
+      if (stage.oogiri.phase === 'voting' && stage.oogiri.answers.length) {
+        choiceButtons(oogiriBox,
+          stage.oogiri.answers.map(a => `${a.name}「${a.text}」`),
+          stage.oogiri.answers.map(a => a.likes),
+          i => postStage('/api/beta/oogiri', { name: stageName(), action: 'like', index: i }));
+      } else if (stage.oogiri.answers.length) {
+        const list = document.createElement('div');
+        list.textContent = stage.oogiri.answers.map((a, i) => `${i + 1}. ${a.name}「${a.text}」`).join('　');
+        oogiriBox.appendChild(list);
+      }
+    } else if (stage.oogiri && stage.oogiri.result && stage.oogiri.result.winner) {
+      const w = stage.oogiri.result.winner;
+      oogiriBox.textContent = `優勝は${w.name}さん「${w.text}」でした`;
+    } else oogiriBox.textContent = '今は大喜利をしていません';
+
+    $('scoreBox').textContent = stage.scores && stage.scores.length
+      ? stage.scores.map(x => `${x.name}さん ${x.points}点`).join('　') : 'まだ得点はありません';
+  }
+  async function postStage(url, body) {
+    try {
+      const r = await post(url, body);
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { statusEl.textContent = j.error || 'できませんでした'; return null; }
+      updateStage(j.stage);
+      return j;
+    } catch (_) {
+      statusEl.textContent = '通信できませんでした';
+      return null;
+    }
+  }
+  function handleStageEvent(e) {
+    const meta = e.meta || {};
+    if (typeof meta.gauge === 'number') updateGauge(meta.gauge);
+    if (e.kind === 'reaction') { floatReaction(meta.emoji || '👏'); return; }
+    if (e.kind === 'superchat') {
+      const card = $('superchatCard');
+      card.className = meta.tier || 'blue';
+      card.textContent = '';
+      const amount = document.createElement('div');
+      amount.className = 'amount';
+      amount.textContent = `${(meta.amount || 0).toLocaleString()}円分`;
+      const msg = document.createElement('div');
+      msg.textContent = `${meta.name || ''}さん「${meta.message || ''}」`;
+      const note = document.createElement('div');
+      note.className = 'note';
+      note.textContent = '疑似スパチャ（実際の決済はありません）';
+      card.append(amount, msg, note);
+      card.classList.add('on');
+      setTimeout(() => card.classList.remove('on'), 9000);
+    }
+    if (e.kind === 'gauge_full') {
+      stage.classList.remove('shake');
+      void stage.offsetWidth;
+      stage.classList.add('shake');
+      const crazy = moods.find(m => m.kw === '狂気');
+      if (crazy && !speaking) playVideo(crazy.url, { once: true, onEnd: () => { if (!speaking) showIdle(); } });
+    }
+    if (e.kind === 'vote_result' && meta.winners && meta.winners.length && !speaking) {
+      const hit = moods.find(m => meta.winners.includes(m.kw));
+      if (hit) playVideo(hit.url, { once: true, onEnd: () => { if (!speaking) showIdle(); } });
+    }
+    stageBanner(e.text);
+    show(e.text);
+    queueSpeak(e.sentences, e.crazy);
+  }
+  document.querySelectorAll('#reactionRow button').forEach(b => {
+    b.onclick = () => postStage('/api/beta/react', { name: stageName(), reaction: b.dataset.reaction })
+      .then(j => { if (j) floatReaction(j.result.emoji); });
+  });
+  $('voteStart').onclick = () => postStage('/api/beta/vote',
+    { name: stageName(), action: 'start', title: '次に何をしますか？', options: ['ラーメン', '踊る', '寝る', '狂う'] });
+  $('quizStart').onclick = () => postStage('/api/beta/quiz', { name: stageName(), action: 'start' });
+  $('oogiriStart').onclick = () => postStage('/api/beta/oogiri', { name: stageName(), action: 'start' });
+  $('oogiriFinish').onclick = () => postStage('/api/beta/oogiri', { name: stageName(), action: 'finish' });
+  $('oogiriSubmit').onclick = () => {
+    const text = $('oogiriText').value.trim();
+    if (!text) { statusEl.textContent = '大喜利の回答を入れてください'; return; }
+    postStage('/api/beta/oogiri', { name: stageName(), action: 'submit', text })
+      .then(j => { if (j) { $('oogiriText').value = ''; statusEl.textContent = '回答を受け付けました'; } });
+  };
+  $('superchatSend').onclick = () => {
+    const message = $('superchatText').value.trim();
+    if (!message) { statusEl.textContent = '応援メッセージを入れてください'; return; }
+    postStage('/api/beta/superchat',
+      { name: stageName(), amount: Number($('superchatAmount').value), message })
+      .then(j => { if (j) $('superchatText').value = ''; });
+  };
+
 
   restoreState();
 })();
