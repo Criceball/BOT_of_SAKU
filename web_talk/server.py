@@ -209,11 +209,11 @@ BETA_RULES = """【みんなで話すとき】
 """
 
 
-def beta_persona() -> str:
+def beta_persona(crazy: bool = False) -> str:
     # 普通の版と同じ性格・語尾・感情のルールを使い、みんなで話す用のルールを足す（部活の情報は入れない）
     name = bot_drive.setting("BETA_NAME", BETA_NAME)
     rules = bot_drive.get_text("beta_persona.txt") or BETA_RULES
-    return f"{build_system_prompt(web_persona(), club=False)}\n{rules}".replace("{name}", name)
+    return f"{build_system_prompt(web_persona(), club=False, crazy=crazy)}\n{rules}".replace("{name}", name)
 BETA_MAX_TOKENS = 1024
 BETA_QUESTION = re.compile(r"[？?]|何|誰|いつ|どこ|なぜ|調べ|教えて|とは|知って|ですか|ますか")  # 事実を聞かれているらしい発言
 BETA_LOG_LIMIT = 60
@@ -237,14 +237,14 @@ def beta_add(speaker: str, text: str, sentences: list | None = None) -> dict:
     return entry
 
 
-async def beta_reply(name: str | None, text: str | None) -> dict:
+async def beta_reply(name: str | None, text: str | None, crazy: bool = False) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     user_entry = beta_add(name, text) if name else None
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
     ask = "次の発言に、AI として返事をしてください。" if user_entry else "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
     messages = [
-        {"role": "system", "content": beta_persona()},
+        {"role": "system", "content": beta_persona(crazy)},
         {"role": "user", "content": f"<会話>\n{lines}\n</会話>\n{ask}"},
     ]
     model = model_budget.pick(WEB_CHAIN)
@@ -276,7 +276,9 @@ async def beta_reply(name: str | None, text: str | None) -> dict:
     if not answer.strip():
         raise RuntimeError("返事が空でした（もう一度、話しかけてください）")
     raw = sanitize_reply(answer, web_persona())
-    return beta_add("AI", strip_emotions(raw), parse_emotions(raw))
+    entry = beta_add("AI", strip_emotions(raw), parse_emotions(raw))
+    entry["crazy"] = crazy   # みんなの画面でも、狂気の動画に切り替えるため
+    return entry
 
 
 async def beta_say(request: web.Request) -> web.Response:
@@ -292,14 +294,14 @@ async def beta_say(request: web.Request) -> web.Response:
         return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
     name = (str(data.get("name", "")).strip()[:12]) or "参加者"
     try:
-        entry = await beta_reply(name, text)
+        entry = await beta_reply(name, text, is_crazy(text))
     except Exception as e:
         if not request.get("unlimited"):
             web_usage[(client_id(request), today())] -= 1
         return json_error(f"AIとの通信に失敗しました: {e}", 502)
     return web.json_response({
         "id": entry["id"], "reply": entry["text"], "sentences": entry["sentences"],
-        "remaining": remaining_for(request),
+        "crazy": entry["crazy"], "remaining": remaining_for(request),
     })
 
 
