@@ -458,8 +458,8 @@ async def sync_channel_reply(message: discord.Message) -> None:
         await message.channel.send(raw, allowed_mentions=discord.AllowedMentions.none())
         try:
             await message.delete()
-        except discord.HTTPException:
-            pass   # 削除権限がないときは、残して終わる
+        except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。残して、理由をログに出す
+            print(f"[同期] 絵文字の発言を消せませんでした: {e!r}", flush=True)
         return
 
     # 0〜50000 の数字だけの発言は、疑似スパチャ（サイトで読み上げ、Discord にも書く）

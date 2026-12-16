@@ -46,17 +46,21 @@
   .switch input:checked + .track::after { transform: translateX(18px); }
   .switch input:focus-visible + .track { outline: 2px solid #0a84ff; outline-offset: 2px; }
   /* 画面：映像は黒い「舞台」、操作は白いすりガラスの帯 */
-  #room { position: fixed; inset: 0; background: var(--parchment); display: flex; flex-direction: column; }
+  #room { position: fixed; inset: 0; background: #000; display: flex; flex-direction: column; }
   /* 窓の形は、表示している画像・動画の縦横比に合わせる（初めは縦横 9:16）。黒い帯が見えないようにする */
   #stage {
     --ar: 0.5625;                                   /* 幅 ÷ 高さ（9:16） */
-    position: relative; flex: 0 0 auto; margin: 12px auto 0; border-radius: 18px; background: #000; overflow: hidden;
-    width: min(calc(100vw - 24px), calc(56vh * var(--ar))); aspect-ratio: var(--ar);
+    position: relative; flex: 0 0 auto; margin: 0 auto; border-radius: 0; background: #000; overflow: hidden;
+    width: min(100vw, calc(56vh * var(--ar))); aspect-ratio: var(--ar);
   }
   #pic, #talkPic { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
   #pic { z-index: 0; }   /* 待機の画像は、いつも動画の後ろ */
   #talkPic[hidden] { display: none !important; }
   /* 動画は、場面ごとに1つずつ用意して、読み込み済みのものを切り替える（読み直さないので映像がちらつかない） */
+  #reactionLayer { position: absolute; inset: 0; z-index: 5; pointer-events: none; overflow: hidden; }
+  .floatReaction { position: absolute; bottom: 6%; font-size: 34px; line-height: 1; animation: floatUp 2.6s ease-out forwards; }
+  .floatReaction img { width: 40px; height: 40px; display: block; }
+  @keyframes floatUp { from { transform: translateY(0); opacity: 1; } to { transform: translateY(-70vh); opacity: 0; } }
   .vclip { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; opacity: 0; }
   .vclip.on { opacity: 1; }
   #idleVideo, #idleVideo2 { transition: opacity .25s; }
@@ -175,7 +179,7 @@
     <video id="idleVideo2" class="vclip" muted playsinline></video>
     <div id="placeholder">画像を選んでください</div>
     <div id="reactionLayer"></div>
-    <div id="gauge" aria-label="狂気ゲージ"></div>
+    <div id="gauge" aria-label="狂気ゲージ" hidden></div>
     <div id="commentLayer"></div>
     <div id="superchatCard"></div>
   </div>
@@ -194,7 +198,6 @@
     <div class="switches" role="group" aria-label="表示と会話の設定">
       <label class="switch"><input type="checkbox" id="betaSwitch"><span class="track"></span><span>β版（みんなで話す）</span></label>
       <label class="switch"><input type="checkbox" id="commentSwitch"><span class="track"></span><span>コメントを流す</span></label>
-      <label class="switch"><input type="checkbox" id="gaugeSwitch"><span class="track"></span><span>狂気ゲージを出す</span></label>
     </div>
     <div class="row">
       <input id="text" type="text" placeholder="文字で入力もできます" maxlength="200">
@@ -391,6 +394,14 @@
   $('pip').onclick = async () => {
     if (pipWin) { statusEl.textContent = "映像は別の窓に出しています"; return; }
     if (window.documentPictureInPicture && await openVideoWindow()) return;
+    const v = [cur, idleFront, idleBack].find(x => x && x.classList.contains('on'));   // いま映している動画
+    if (v) {
+      try { if (v.requestPictureInPicture) { await v.requestPictureInPicture(); return; } } catch (_) {}
+      if (v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode('picture-in-picture')) {   // iPhone の Safari
+        v.webkitSetPresentationMode('picture-in-picture');
+        return;
+      }
+    }
     toggleMiniWindow();
   };
 
@@ -1235,17 +1246,13 @@
   }
   function saveSwitch(key, on) { try { localStorage.setItem(key, on ? '1' : '0'); } catch (_) {} }
   let commentOn = loadSwitch('commentOn', true);
-  let gaugeOn = loadSwitch('gaugeOn', true);
   const gaugeEl = $('gauge');
   gaugeEl.innerHTML = '<div class="gaugeLabel">狂気 <span id="gaugeText">0</span>%</div><div class="gaugeBars"></div>';
   const gaugeBars = gaugeEl.querySelector('.gaugeBars');
   for (let i = 0; i < 10; i++) gaugeBars.appendChild(document.createElement('div'));   // 上が10段目、下が1段目
   $('commentSwitch').checked = commentOn;
-  $('gaugeSwitch').checked = gaugeOn;
   $('commentLayer').hidden = !commentOn;
-  gaugeEl.hidden = !gaugeOn;
   $('commentSwitch').onchange = e => { commentOn = e.target.checked; saveSwitch('commentOn', commentOn); $('commentLayer').hidden = !commentOn; };
-  $('gaugeSwitch').onchange = e => { gaugeOn = e.target.checked; saveSwitch('gaugeOn', gaugeOn); gaugeEl.hidden = !gaugeOn; };
   function updateGauge(value) {
     if (typeof value !== 'number') return;
     const v = Math.max(0, Math.min(100, value));
@@ -1265,7 +1272,7 @@
   function floatReaction(meta) {
     const el = document.createElement('div');
     el.className = 'floatReaction';
-    if (meta.url) { const img = document.createElement('img'); img.src = meta.url; img.alt = ''; img.width = 40; img.height = 40; el.appendChild(img); }
+    if (meta.url) { const img = document.createElement('img'); img.src = meta.url; img.alt = ''; el.appendChild(img); }
     else el.textContent = meta.emoji || '👏';
     el.style.left = `${8 + Math.random() * 84}%`;
     $('reactionLayer').appendChild(el);
