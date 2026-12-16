@@ -398,6 +398,16 @@
   // ---- 映像だけを別の窓に出す（Discord では、この窓を共有する） ----
   // 別窓は、Chrome の画面が隠れても描画が止まりにくい。操作は元の画面で行う。
   let pipWin = null;
+  // 舞台が別ドキュメントへ移ると ResizeObserver が発火しないことがあるので、移動直後に弾幕の範囲を合わせ直す
+  function refitCommentBounds(win) {
+    const fit = () => {
+      if (typeof commentManager === 'undefined' || !commentManager) return;
+      const r = stage.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) commentManager.setBounds(r.width, r.height);
+    };
+    if (win && win.requestAnimationFrame) win.requestAnimationFrame(fit);
+    else fit();
+  }
   function openVideoWindow() {
     if (!window.documentPictureInPicture) return Promise.resolve(false);
     if (pipWin) return Promise.resolve(true);
@@ -408,7 +418,17 @@
       pipWin = win;
       $('room').classList.remove('mini');
       // 見た目（CSS）を別窓にもコピーする
+      // <link> のCSS（弾幕のCDN等）はクロスオリジンで cssRules が読めないので、href ごと複製する
       for (const sheet of document.styleSheets) {
+        const owner = sheet.ownerNode;
+        if (owner && owner.tagName === 'LINK' && owner.href) {
+          const link = pipWin.document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = owner.href;
+          if (owner.media) link.media = owner.media;
+          pipWin.document.head.append(link);
+          continue;
+        }
         try {
           const style = pipWin.document.createElement('style');
           style.textContent = [...sheet.cssRules].map(r => r.cssText).join('\n');
@@ -421,6 +441,7 @@
       fill.textContent = '#stage{margin:0!important;width:100%!important;height:100%!important;max-width:none!important;aspect-ratio:auto!important;border-radius:0!important;border:0!important}';
       pipWin.document.head.append(fill);
       pipWin.document.body.append(stage);
+      refitCommentBounds(pipWin);
       // 別窓を閉じたら、映像を元の画面に戻す
       pipWin.addEventListener('pagehide', closeVideoWindow);
       statusEl.textContent = "映像は別の窓に出しています（Discord ではその窓を共有）";
@@ -431,6 +452,7 @@
     if (!pipWin) return;
     pipWin = null;
     $('room').insertBefore(stage, $('room').firstChild);
+    refitCommentBounds(window);
     statusEl.textContent = "映像を元の画面に戻しました";
     showUi();   // 操作パネル（全画面ボタンを含む）をもう一度見せる
   }
