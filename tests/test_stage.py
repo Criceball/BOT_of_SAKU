@@ -1,98 +1,91 @@
-"""services/stage.py の単体テスト。python -m unittest discover -s tests で実行。"""
-
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from services.stage import Stage, StageError  # noqa: E402
+from services import stage
+from services.stage import Stage, StageError
 
 
-class StageTest(unittest.TestCase):
-    def setUp(self):
-        self.stage = Stage()
-        self.now = 1_000_000.0
+class GaugeTest(unittest.TestCase):
+    def test_full_gauge_resets_to_after_full(self):
+        s = Stage()
+        s.crazy_trigger(0)
+        self.assertEqual(s.gauge_value(0), stage.GAUGE_AFTER_FULL)
 
-    def test_greeting_once_per_cooldown(self):
-        self.assertIn("Aさん", self.stage.note_speaker("A", self.now))
-        self.assertIsNone(self.stage.note_speaker("A", self.now + 60))
-        self.assertIn("Aさん", self.stage.note_speaker("A", self.now + 31 * 60))
+    def test_rough_above_threshold(self):
+        s = Stage()
+        s.add_gauge(85, 0)
+        self.assertTrue(s.rough(0))
+        s.add_gauge(-0, 0)
+        self.assertFalse(Stage().rough(0))
 
-    def test_reaction_gauge_decay_and_full(self):
-        result = self.stage.react("u1", "A", "zap", self.now)
-        self.assertEqual(result["gauge"], 10)
+    def test_decay_starts_after_one_idle_minute_4_percent_per_10s(self):
+        s = Stage()
+        s.add_gauge(50, 0)
+        self.assertEqual(s.gauge_value(60), 50)          # 1分たつまでは減らない
+        self.assertEqual(s.gauge_value(70), 46)          # 10秒で4%
+        self.assertEqual(s.gauge_value(80), 42)
+
+    def test_change_resets_idle_timer(self):
+        s = Stage()
+        s.add_gauge(50, 0)
+        s.add_gauge(0, 50)   # 変化があった時刻
+        self.assertEqual(s.gauge_value(90), 50)           # 50秒後の時点ではまだ減らない
+        self.assertLess(s.gauge_value(120), 50)
+
+
+class SuperchatTest(unittest.TestCase):
+    def test_digits_only_within_range(self):
+        s = Stage()
+        for bad in ["-1", "50001", "abc", "1.5", ""]:
+            with self.assertRaises(StageError):
+                s.superchat("u", "a", bad, 0)
+        self.assertEqual(s.superchat("u", "a", "50000", 0)["tier"], "red")
+
+    def test_cooldown(self):
+        s = Stage()
+        s.superchat("u", "a", "100", 0)
         with self.assertRaises(StageError):
-            self.stage.react("u1", "A", "zap", self.now + 1)   # 連打は止める
-        self.assertEqual(self.stage.gauge_value(self.now + 10), 5)   # 時間で下がる
-        full = None
-        for i in range(20):
-            full = self.stage.react(f"u{i + 2}", "B", "zap", self.now + 10)
-            if full["full"]:
-                break
-        self.assertTrue(full["full"])
-        self.assertEqual(full["gauge"], 30)   # 満タン後は下がる
+            s.superchat("u", "a", "100", 10)
+        s.superchat("u", "a", "100", 31)
 
-    def test_superchat_validation_and_cooldown(self):
-        result = self.stage.superchat("u1", "A", 1000, "応援しています", self.now)
-        self.assertEqual(result["tier"], "pink")
+    def test_tiers(self):
+        self.assertEqual(stage.superchat_tier(100), "blue")
+        self.assertEqual(stage.superchat_tier(777), "green")
+        self.assertEqual(stage.superchat_tier(3000), "orange")
+
+
+class ReactionTest(unittest.TestCase):
+    def test_single_emoji_only_known(self):
+        s = Stage()
+        self.assertEqual(s.react("u", "a", "👏", 0)["emoji"], "👏")
         with self.assertRaises(StageError):
-            self.stage.superchat("u1", "A", 1000, "もう一度", self.now + 1)
-        with self.assertRaises(StageError):
-            self.stage.superchat("u2", "B", 50, "安すぎ", self.now)
-        with self.assertRaises(StageError):
-            self.stage.superchat("u2", "B", 500, "", self.now)
+            s.react("u", "a", "🐱", 10)
 
-    def test_vote_flow(self):
-        snap = self.stage.start_vote("次は何する？", ["ラーメン", "踊る", "寝る"], "A", self.now, duration=60)
-        self.assertEqual(snap["counts"], [0, 0, 0])
-        self.stage.cast_vote("u1", 0, self.now + 1)
-        self.stage.cast_vote("u2", 0, self.now + 1)
-        snap = self.stage.cast_vote("u1", 1, self.now + 2)   # 入れ直しで変更できる
-        self.assertEqual(snap["counts"], [1, 1, 0])
-        events = self.stage.tick(self.now + 61)
-        self.assertEqual(events[0]["kind"], "vote_result")
-        self.assertEqual(set(events[0]["meta"]["winners"]), {"ラーメン", "踊る"})
-        with self.assertRaises(StageError):
-            self.stage.cast_vote("u3", 0, self.now + 62)
 
-    def test_quiz_first_correct_wins(self):
-        snap = self.stage.start_quiz("A", self.now, duration=60)
-        self.assertNotIn("answer", snap)   # 答えは見せない
-        answer = self.stage.quiz["answer"]
-        wrong = (answer + 1) % len(snap["options"])
-        self.assertFalse(self.stage.answer_quiz("u1", "A", wrong, self.now + 1)["correct"])
-        with self.assertRaises(StageError):
-            self.stage.answer_quiz("u1", "A", answer, self.now + 2)   # 1人1回
-        result = self.stage.answer_quiz("u2", "B", answer, self.now + 3)
-        self.assertTrue(result["correct"])
-        self.assertEqual(self.stage.scores["B"], 10)
-        self.assertEqual(self.stage.quiz_snapshot(self.now + 4)["winner"], "B")
+class QuizTest(unittest.TestCase):
+    def test_first_answer_counts(self):
+        s = Stage()
+        quiz = s.start_quiz(0)
+        self.assertTrue(s.answer_quiz("u", "a", 0, 1))
+        s.answer_quiz("u", "a", 1, 2)
+        self.assertEqual(quiz["answers"]["u"], ("a", 0))
+        self.assertFalse(s.answer_quiz("v", "b", 0, 999))   # 時間切れ後は受け付けない
 
-    def test_quiz_timeout(self):
-        self.stage.start_quiz("A", self.now, duration=60)
-        events = self.stage.tick(self.now + 61)
-        self.assertEqual(events[0]["kind"], "quiz_result")
-        self.assertTrue(self.stage.quiz_snapshot(self.now + 61)["closed"])
 
-    def test_oogiri_flow(self):
-        self.stage.start_oogiri("A", self.now, duration=120, vote_duration=30)
-        self.stage.submit_oogiri("u1", "A", "回答その1", self.now + 1)
-        self.stage.submit_oogiri("u2", "B", "回答その2", self.now + 2)
-        event = self.stage.finish_oogiri_collect(self.now + 3)
-        self.assertEqual(event["kind"], "oogiri_voting")
-        self.stage.like_oogiri("u3", 1, self.now + 4)
-        self.stage.like_oogiri("u4", 1, self.now + 4)
-        events = self.stage.tick(self.now + 40)
-        self.assertEqual(events[0]["kind"], "oogiri_result")
-        self.assertEqual(events[0]["meta"]["winner"]["name"], "B")
-        self.assertEqual(self.stage.scores["B"], 10)
+class OogiriTest(unittest.TestCase):
+    def test_submit_while_open(self):
+        s = Stage()
+        s.start_oogiri(0)
+        self.assertTrue(s.submit_oogiri("u", "a", "回答", 10))
+        self.assertFalse(s.submit_oogiri("v", "b", "遅い", 999))
+        self.assertEqual(len(s.end_oogiri()["answers"]), 1)
 
-    def test_snapshot_shape(self):
-        snap = self.stage.snapshot(self.now)
-        self.assertEqual(snap["gauge"], 0)
-        self.assertIsNone(snap["vote"])
-        self.assertEqual(snap["scores"], [])
+
+class GreetingTest(unittest.TestCase):
+    def test_greets_once_per_cooldown(self):
+        s = Stage()
+        self.assertIsNotNone(s.note_speaker("a", 0))
+        self.assertIsNone(s.note_speaker("a", 60))
+        self.assertIsNotNone(s.note_speaker("a", stage.GREETING_COOLDOWN_SECONDS + 1))
 
 
 if __name__ == "__main__":

@@ -211,11 +211,15 @@ BETA_RULES = """【みんなで話すとき】
 """
 
 
-def beta_persona(crazy: bool = False) -> str:
+ROUGH_RULE = "今は狂気ゲージが高いので、口調を荒っぽく、語気強めに話してください。"
+
+
+def beta_persona(crazy: bool = False, rough: bool = False) -> str:
     # 普通の版と同じ性格・語尾・感情のルールを使い、みんなで話す用のルールを足す（部活の情報は入れない）
     name = bot_drive.setting("BETA_NAME", BETA_NAME)
     rules = bot_drive.get_text("beta_persona.txt") or BETA_RULES
-    return f"{build_system_prompt(web_persona(), club=False, crazy=crazy)}\n{rules}".replace("{name}", name)
+    extra = f"\n{ROUGH_RULE}" if rough else ""
+    return f"{build_system_prompt(web_persona(), club=False, crazy=crazy)}\n{rules}{extra}".replace("{name}", name)
 BETA_MAX_TOKENS = 1024
 BETA_QUESTION = re.compile(r"[？?]|何|誰|いつ|どこ|なぜ|調べ|教えて|とは|知って|ですか|ますか")  # 事実を聞かれているらしい発言
 BETA_LOG_LIMIT = 60
@@ -225,69 +229,92 @@ BETA_AUTO_MAX_SECONDS = 300
 BETA_ACTIVE_SECONDS = 120    # 最後に画面が見られてから、この時間が過ぎたら話さない
 beta = {"log": [], "next_id": 1, "at": 0.0, "auto_next": 0.0, "seen": 0.0}
 
-# ===== 舞台：入室挨拶・リアクション・狂気ゲージ・投票・クイズ・大喜利・疑似スパチャ =====
-# Discord の同期チャンネルとサイト（β版）で同じ状態を共有する。AIは使わないので、
-# 会話の回数制限は消費しない（連打は services/stage.py のクールダウンで止める）。
+# ===== 舞台：狂気ゲージ・入室挨拶・リアクション・疑似スパチャ・コメント =====
+# Discord の同期チャンネルとサイト（β版）で同じ状態を共有する。AIは使わないので回数制限は消費しない。
 stage_state = stage_service.Stage()
 stage_log: list[dict] = []
 stage_next_id = 1
 STAGE_LOG_LIMIT = 120
-# サイトで読み上げてほしい出来事（それ以外は画面の演出だけ）
-STAGE_SPEAK_KINDS = {"greeting", "gauge_full", "vote_result", "quiz_result",
-                     "oogiri_voting", "oogiri_result", "superchat"}
 
 
-def stage_event(kind: str, text: str, meta: dict | None = None) -> dict:
-    """舞台の出来事を1件記録する。サイトは /api/beta/feed で受け取る。"""
+def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = False) -> dict:
+    """舞台の出来事を1件記録する。speak=True のものは、サイトが読み上げる（bot が Discord に書いた文）。"""
     global stage_next_id
-    meta = meta or {}
-    entry = {"id": stage_next_id, "kind": kind, "text": text, "meta": meta,
-             "crazy": bool(meta.get("full")) or kind == "gauge_full",
-             "sentences": ([{"emotion": None, "text": text}] if kind in STAGE_SPEAK_KINDS else None)}
+    entry = {"id": stage_next_id, "kind": kind, "text": text, "meta": meta or {},
+             "crazy": kind == "gauge_full",
+             "sentences": [{"emotion": None, "text": text}] if speak else None}
     stage_next_id += 1
     stage_log.append(entry)
     del stage_log[:-STAGE_LOG_LIMIT]
     return entry
 
 
-def stage_tick_events() -> list[dict]:
-    """時間切れ（投票・クイズ・大喜利）を進め、起きた出来事を記録して返す。"""
-    return [stage_event(e["kind"], e["text"], e["meta"]) for e in stage_state.tick(time.time())]
-
-
 def stage_snapshot() -> dict:
-    stage_tick_events()
-    return stage_state.snapshot(time.time())
+    now = time.time()
+    return {"gauge": stage_state.gauge_value(now), "rough": stage_state.rough(now)}
 
 
 def stage_greet(name: str) -> str | None:
-    """新しい発言者なら入室挨拶を出して、その文を返す（Discord側でも使う）。"""
+    """新しい発言者なら入室挨拶を記録して、その文を返す（Discord 側でも書き込む）。"""
     greeting = stage_state.note_speaker(name, time.time())
     if greeting:
-        stage_event("greeting", greeting, {"name": name})
+        stage_event("greeting", greeting, {"name": name}, speak=True)
     return greeting
 
 
-def _stage_gauge_full(result: dict) -> None:
+def stage_gauge_full(result: dict) -> None:
     if result.get("full"):
         stage_event("gauge_full", "うわぁぁぁああ！狂気ゲージが満タンですよ〜！はい！？",
-                    {"gauge": result.get("gauge")})
+                    {"gauge": result.get("gauge")}, speak=True)
 
 
-def stage_react(user_key: str, name: str, reaction: str) -> dict:
-    result = stage_state.react(user_key, name, reaction, time.time())
-    stage_event("reaction", f"{result['name']} {result['emoji']}", result)
-    _stage_gauge_full(result)
+def stage_crazy_word(name: str) -> None:
+    """「狂って」と言われたとき。ゲージを100%にして、すぐ30%まで戻る。"""
+    result = dict(zip(("gauge", "full"), stage_state.crazy_trigger(time.time())))
+    stage_gauge_full(result)
+
+
+def stage_react(user_key: str, name: str, emoji: str) -> dict:
+    result = stage_state.react(user_key, name, emoji, time.time())
+    stage_event("reaction", f"{result['name']} {emoji}", result)
+    stage_gauge_full(result)
     return result
 
 
-def stage_superchat(user_key: str, name: str, amount, message: str) -> dict:
-    result = stage_state.superchat(user_key, name, amount, message, time.time())
-    text = (f"疑似スパチャですよ〜。{result['name']}さんから{result['amount']:,}円分、"
-            f"「{result['message']}」ありがとうございますね〜。")
-    stage_event("superchat", text, result)
-    _stage_gauge_full(result)
-    return result
+def stage_superchat(user_key: str, name: str, amount) -> tuple[dict, str]:
+    result = stage_state.superchat(user_key, name, amount, time.time())
+    text = f"疑似スパチャですよ〜。{result['name']}さんから{result['amount']:,}円ですね〜。ありがとうございますね〜。"
+    stage_event("superchat", text, result, speak=True)
+    stage_gauge_full(result)
+    return result, text
+
+
+def stage_comment(name: str, text: str) -> None:
+    """Discord のユーザーの発言を、サイトで右から左へ流すコメントとして記録する（読み上げはしない）。"""
+    stage_event("comment", text[:60], {"name": name, "src": "discord"})
+
+
+def bot_say(text: str, kind: str = "bot", meta: dict | None = None) -> dict:
+    """Discord に bot が書いた文を、サイトでも読み上げる。"""
+    return stage_event(kind, text, meta, speak=True)
+
+
+async def stage_judge_oogiri(prompt: str, answers: list[dict]) -> int | None:
+    """大喜利の回答から、一番良いものの番号（0始まり）を AI に選んでもらう。"""
+    lines = "\n".join(f"{i}: {a['text']}" for i, a in enumerate(answers))
+    messages = [
+        {"role": "system", "content": "大喜利の採点係です。お題に対して一番面白い回答を選び、その番号だけを半角数字で答えてください。"},
+        {"role": "user", "content": f"お題：{prompt}\n回答：\n{lines}"},
+    ]
+    model = model_budget.pick(WEB_CHAIN)
+    completion = await asyncio.to_thread(lambda: groq_client.chat.completions.create(
+        messages=messages, model=model, max_completion_tokens=20, reasoning_effort="low"))
+    if completion.usage:
+        await model_budget.record(completion.usage.total_tokens, model)
+    m = re.search(r"\d+", completion.choices[0].message.content or "")
+    if not m or int(m.group()) >= len(answers):
+        return None
+    return int(m.group())
 
 
 def _safe(text: str) -> str:
@@ -315,16 +342,15 @@ def discord_force_crazy() -> bool:
 async def beta_reply(name: str | None, text: str | None, crazy: bool = False) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     crazy = crazy or discord_force_crazy()
-    if crazy and name:
-        # 狂気の発言でも狂気ゲージがたまる（/crazy の状態そのものは変えない）
-        gauge, full = stage_state.add_gauge(15, time.time())
-        _stage_gauge_full({"gauge": gauge, "full": full})
+    if name and text and is_crazy(text):
+        stage_crazy_word(name)   # 「狂って」で狂気ゲージが満タンになり、すぐ30%に戻る
+    rough = stage_state.rough(time.time())
     user_entry = beta_add(name, text) if name else None
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
     ask = "次の発言に、AI として返事をしてください。" if user_entry else "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
     messages = [
-        {"role": "system", "content": beta_persona(crazy)},
+        {"role": "system", "content": beta_persona(crazy, rough)},
         {"role": "user", "content": f"<会話>\n{lines}\n</会話>\n{ask}"},
     ]
     model = model_budget.pick(WEB_CHAIN)
@@ -395,10 +421,9 @@ async def beta_feed(request: web.Request) -> web.Response:
         stage_since = int(request.query.get("stage_since", "-1"))
     except ValueError:
         return json_error("番号が違います", 400)
-    stage_tick_events()
     last = beta["next_id"] - 1
     stage_last = stage_next_id - 1
-    snapshot = stage_state.snapshot(time.time())
+    snapshot = stage_snapshot()
     if since < 0:
         return web.json_response({"entries": [], "last": last, "stage_entries": [],
                                   "stage_last": stage_last, "stage": snapshot})
@@ -407,110 +432,6 @@ async def beta_feed(request: web.Request) -> web.Response:
         "stage_entries": [e for e in stage_log if e["id"] > stage_since],
         "stage_last": stage_last, "stage": snapshot,
     })
-
-
-def stage_start_vote(title: str, options: list, starter: str) -> dict:
-    snap = stage_state.start_vote(title, options, starter, time.time())
-    stage_event("vote_start", f"投票ですよ〜。{snap['title']}", {"vote": snap})
-    return snap
-
-
-def stage_start_quiz(starter: str) -> dict:
-    snap = stage_state.start_quiz(starter, time.time())
-    stage_event("quiz_start", f"クイズですよ〜。{snap['q']}", {"quiz": snap})
-    return snap
-
-
-def stage_answer_quiz(user_key: str, name: str, index) -> dict:
-    result = stage_state.answer_quiz(user_key, name, index, time.time())
-    if result["closed"]:
-        stage_event("quiz_result",
-                    f"正解ですよ〜。{result['name']}さん、いけるね！{result['why']}", result)
-        _stage_gauge_full(result)
-    return result
-
-
-def stage_start_oogiri(starter: str) -> dict:
-    snap = stage_state.start_oogiri(starter, time.time())
-    stage_event("oogiri_start", f"大喜利ですよ〜。{snap['prompt']}", {"oogiri": snap})
-    return snap
-
-
-def stage_finish_oogiri() -> dict:
-    event = stage_state.finish_oogiri_collect(time.time())
-    stage_event(event["kind"], event["text"], event["meta"])
-    _stage_gauge_full(event["meta"])
-    return stage_state.oogiri_snapshot(time.time())
-
-
-def _stage_name(data: dict) -> str:
-    return (str(data.get("name", "")).strip()[:12]) or "参加者"
-
-
-async def _stage_call(request: web.Request, fn) -> web.Response:
-    """舞台の操作を1つ実行して、今の舞台の様子と一緒に返す。"""
-    try:
-        data = await request.json()
-    except Exception:
-        return json_error("入力が違います", 400)
-    if not isinstance(data, dict):
-        return json_error("入力が違います", 400)
-    stage_tick_events()
-    try:
-        result = fn(data)
-    except stage_service.StageError as e:
-        return json_error(str(e), 400)
-    return web.json_response({"result": result, "stage": stage_state.snapshot(time.time())})
-
-
-async def beta_react(request: web.Request) -> web.Response:
-    return await _stage_call(request, lambda data: stage_react(
-        f"web:{client_id(request)}:{_stage_name(data)}", _stage_name(data),
-        str(data.get("reaction", ""))))
-
-
-async def beta_superchat(request: web.Request) -> web.Response:
-    # 疑似スパチャ。実際の決済は一切しない（演出だけ）
-    return await _stage_call(request, lambda data: stage_superchat(
-        f"web:{client_id(request)}:{_stage_name(data)}", _stage_name(data),
-        data.get("amount"), str(data.get("message", ""))))
-
-
-async def beta_vote(request: web.Request) -> web.Response:
-    def act(data):
-        name = _stage_name(data)
-        if data.get("action") == "start":
-            options = data.get("options") or ["ラーメン", "踊る", "寝る", "狂う"]
-            return stage_start_vote(str(data.get("title", "")), list(options), name)
-        return stage_state.cast_vote(f"web:{client_id(request)}:{name}", data.get("index"), time.time())
-    return await _stage_call(request, act)
-
-
-async def beta_quiz(request: web.Request) -> web.Response:
-    def act(data):
-        name = _stage_name(data)
-        if data.get("action") == "start":
-            return stage_start_quiz(name)
-        return stage_answer_quiz(f"web:{client_id(request)}:{name}", name, data.get("index"))
-    return await _stage_call(request, act)
-
-
-async def beta_oogiri(request: web.Request) -> web.Response:
-    def act(data):
-        name = _stage_name(data)
-        action = data.get("action")
-        if action == "start":
-            return stage_start_oogiri(name)
-        if action == "submit":
-            return stage_state.submit_oogiri(
-                f"web:{client_id(request)}:{name}", name, str(data.get("text", "")), time.time())
-        if action == "like":
-            return stage_state.like_oogiri(
-                f"web:{client_id(request)}:{name}", data.get("index"), time.time())
-        if action == "finish":
-            return stage_finish_oogiri()
-        raise stage_service.StageError("その操作はありませんよ〜")
-    return await _stage_call(request, act)
 
 
 async def beta_loop(app: web.Application) -> None:
@@ -756,11 +677,6 @@ app.router.add_post("/api/beta/say", beta_say)
 app.router.add_get("/api/package/manifest", package_manifest)
 app.router.add_get("/api/package/file/{name}", package_file)
 app.router.add_get("/api/beta/feed", beta_feed)
-app.router.add_post("/api/beta/react", beta_react)
-app.router.add_post("/api/beta/superchat", beta_superchat)
-app.router.add_post("/api/beta/vote", beta_vote)
-app.router.add_post("/api/beta/quiz", beta_quiz)
-app.router.add_post("/api/beta/oogiri", beta_oogiri)
 code_store.add_routes(app)  # /code で作ったページの表示（/view/<id>、/raw/<id>）
 
 if __name__ == "__main__":
