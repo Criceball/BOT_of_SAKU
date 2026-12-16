@@ -214,6 +214,20 @@ class Stage:
         quiz, self.quiz = self.quiz, None
         return quiz
 
+    def quiz_view(self, now):
+        """サイト表示用のクイズ（出題中だけ。正解と解説は含めない）。"""
+        if not self.quiz or now >= self.quiz["ends_at"]:
+            return None
+        return {"q": self.quiz["q"], "options": list(self.quiz["options"]),
+                "ends_in": max(0, round(self.quiz["ends_at"] - now))}
+
+    def oogiri_view(self, now):
+        """サイト表示用の大喜利（受付中だけ）。"""
+        if not self.oogiri or now >= self.oogiri["ends_at"]:
+            return None
+        return {"prompt": self.oogiri["prompt"],
+                "ends_in": max(0, round(self.oogiri["ends_at"] - now))}
+
     # ---- 大喜利（回答の受付と、終わったあとの回答の一覧） ----
     def start_oogiri(self, now, items, duration=120):
         if self.oogiri and now < self.oogiri["ends_at"]:
