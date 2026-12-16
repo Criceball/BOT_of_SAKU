@@ -61,6 +61,10 @@ GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b")  # �
 NORMAL_CHAIN = [GROQ_MODEL, GROQ_FALLBACK_MODEL]
 DEEP_CHAIN = [GROQ_DEEP_MODEL, GROQ_MODEL, GROQ_FALLBACK_MODEL]
 SEARCH_CHAIN = [GROQ_SEARCH_MODEL, GROQ_FALLBACK_MODEL]
+# 調べ物は、ウェブ検索（browser_search）が使える gpt-oss だけで答える。普段の会話とは別に上限を数える
+SEARCH_MODELS = [m for m in SEARCH_CHAIN if m.startswith("openai/gpt-oss")]
+SEARCH_KEYS = [m + model_budget.SEARCH_SUFFIX for m in SEARCH_MODELS]
+SEARCH_LIMIT_MESSAGE = "今日は、調べ物の上限に達しました。明日また調べられますよ〜"
 # メンションでの会話で、チャンネルごとに保持するメッセージ数の上限
 HISTORY_LIMIT = 3
 # 履歴の返答1件あたりの文字数上限（入力トークンを抑えて、Groqの1分・1日の上限を守るため）
@@ -124,6 +128,27 @@ daily_tokens: dict[str, int] = defaultdict(int)
 
 def today_jst() -> str:
     return datetime.now(JST).strftime("%Y-%m-%d")
+
+
+class SearchLimitError(Exception):
+    pass
+
+
+async def search_complete(**kwargs):
+    """調べ物の答えを作る。上限に達していない gpt-oss から順に試す。(応答, 数えるモデル名) を返す。"""
+    last_error = None
+    for model in SEARCH_MODELS:
+        key = model + model_budget.SEARCH_SUFFIX
+        if not model_budget.available(key):
+            continue
+        try:
+            completion = await asyncio.to_thread(groq_client.chat.completions.create, model=model, **kwargs)
+            return completion, key
+        except Exception as e:
+            last_error = e
+    if last_error:
+        raise last_error
+    raise SearchLimitError()
 
 
 def budget_available(models: list[str]) -> bool:
@@ -658,7 +683,7 @@ async def stats_command(interaction: discord.Interaction):
     requests = stored["requests"]
     users = len({uid for (uid, day), n in daily_usage.items() if day == today and n > 0})
     channels = sum(1 for history in chat_history.values() if history)
-    models = sorted(set(NORMAL_CHAIN + DEEP_CHAIN + SEARCH_CHAIN))
+    models = sorted(set(NORMAL_CHAIN + DEEP_CHAIN + SEARCH_CHAIN + SEARCH_KEYS))
     model_lines = "\n".join(
         f"  - `{m}`：{model_budget.used_today(m):,} / {model_budget.model_limit(m):,}" for m in models
     )
@@ -865,7 +890,7 @@ async def setup_hook() -> None:
     today = today_jst()
     daily_tokens[today] = (await usage_store.totals(today))["tokens"]
     # モデルごとの使用量も、続きから数えられるように読み直す
-    await model_budget.load_today(NORMAL_CHAIN + DEEP_CHAIN + SEARCH_CHAIN)
+    await model_budget.load_today(NORMAL_CHAIN + DEEP_CHAIN + SEARCH_CHAIN + SEARCH_KEYS)
     # HTTP の応答は main.py（Web画面と同じポート）が受け持つので、ここでは立てない
     # Google ドライブの bot フォルダを読む（失敗しても、ボットは起動する）
     if bot_drive.configured():
@@ -1044,17 +1069,16 @@ async def run_search(user_id: int, query: str) -> tuple[list[str], discord.File 
     quota_key = take_quota(user_id)
     if quota_key is None:
         return [QUOTA_MESSAGE], None
-    if not budget_available(SEARCH_CHAIN):
+    if not any(model_budget.available(k) for k in SEARCH_KEYS):
         refund_quota(quota_key)
-        return [BUDGET_MESSAGE], None
+        return [SEARCH_LIMIT_MESSAGE], None
     try:
         knowledge_text = await knowledge.lookup(query)
         # まず /deta の記録から、質問に関係する行を探す。見つかれば、記録だけで答える（ウェブは使わない）
         records_text = await deta_search.excerpts(query)
         text, used, used_model = "", 0, None
         if records_text:
-            completion, used_model = await groq_complete(
-                SEARCH_CHAIN,
+            completion, used_model = await search_complete(
                 messages=web_search.build_record_messages(query, knowledge_text, records_text),
                 reasoning_effort="low",
                 max_completion_tokens=MAX_REPLY_TOKENS,
@@ -1066,8 +1090,7 @@ async def run_search(user_id: int, query: str) -> tuple[list[str], discord.File 
                 await record_tokens(used, user_id, used_model)
                 text = ""
         if not text:
-            completion, used_model = await groq_complete(
-                SEARCH_CHAIN,
+            completion, used_model = await search_complete(
                 messages=web_search.build_messages(query, knowledge_text, None),
                 tools=web_search.GROQ_SEARCH_TOOLS,
                 tool_choice="required",
@@ -1076,6 +1099,9 @@ async def run_search(user_id: int, query: str) -> tuple[list[str], discord.File 
             )
             text = web_search.clean_answer(completion.choices[0].message.content)
             used += completion.usage.total_tokens if completion.usage else 0
+    except SearchLimitError:
+        refund_quota(quota_key)
+        return [SEARCH_LIMIT_MESSAGE], None
     except Exception as e:
         print(f"[調べる] 失敗: {e!r}", flush=True)
         refund_quota(quota_key)

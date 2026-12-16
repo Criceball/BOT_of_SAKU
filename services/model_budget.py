@@ -29,7 +29,14 @@ def today() -> str:
     return datetime.now(JST).strftime("%Y-%m-%d")
 
 
+# 調べ物（/search）は、普段の会話と別に数える。「モデル名 + #search」の名前で、上限の一部を使う
+SEARCH_SUFFIX = "#search"
+SEARCH_SHARE = 0.6
+
+
 def model_limit(model: str) -> int:
+    if model.endswith(SEARCH_SUFFIX):
+        return int(model_limit(model[:-len(SEARCH_SUFFIX)]) * SEARCH_SHARE)
     return int(MODEL_DAILY_TOKENS.get(model, DEFAULT_MODEL_DAILY_TOKENS) * LIMIT_RATIO)
 
 
