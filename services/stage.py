@@ -1,83 +1,34 @@
-"""サイト（β版）と Discord 同期チャンネルで共有する「舞台」の状態。
+"""舞台（Discord の同期チャンネルとサイトのβ版で共有する状態）。
 
-入室挨拶・リアクション・狂気ゲージ・投票・クイズ・大喜利・疑似スパチャの
-状態だけを持つ。Discord や HTTP のことは知らないので、単体でテストできる。
-時刻は呼び出し側が渡す（time.time() の値）。状態はメモリ内だけに置き、
-再起動するとリセットされる（既存のβ版の会話と同じ扱い）。
+狂気ゲージ・入室挨拶・絵文字・疑似スパチャ・クイズ・大喜利の状態を持つ。
+Discord や HTTP のことは知らないので単体でテストできる。時刻は呼び出し側が渡す。
+状態はメモリ内だけ（再起動でリセット）。お題は Drive の quiz.csv / oogiri.txt から渡される。
 """
 
+import csv
+import io
 import random
-
-# リアクションの種類: キー → (絵文字, 表示名, 狂気ゲージへの加算)
-REACTIONS = {
-    "clap": ("👏", "拍手", 4),
-    "fire": ("🔥", "熱い", 6),
-    "laugh": ("😂", "笑い", 5),
-    "heart": ("❤️", "ハート", 3),
-    "zap": ("⚡", "ビリビリ", 10),
-}
-EMOJI_TO_REACTION = {emoji: key for key, (emoji, _label, _pts) in REACTIONS.items()}
-# Discord のリアクションは絵文字の表記が少し違うことがある（異体字セレクタの有無）
-EMOJI_TO_REACTION["❤"] = "heart"
+import re
 
 GAUGE_MAX = 100
-GAUGE_DECAY_PER_SECOND = 0.5   # 何もないと少しずつ下がる
-GAUGE_AFTER_FULL = 30          # 満タンで狂ったあとは、ここまで下がる
-GREETING_COOLDOWN_SECONDS = 30 * 60   # 同じ人への入室挨拶は30分に1回まで
-REACTION_COOLDOWN_SECONDS = 2         # 同じ人の同じリアクションは2秒に1回まで
-SUPERCHAT_COOLDOWN_SECONDS = 30       # 疑似スパチャは1人30秒に1回まで
-SUPERCHAT_MIN = 100
-SUPERCHAT_MAX = 10000
+GAUGE_AFTER_FULL = 30          # 狂気状態が終わったあとの値
+GAUGE_ROUGH_AT = 80            # これを超えると口調が荒くなる
+GAUGE_IDLE_SECONDS = 60        # 何も変化がなくなってから、この秒数たつと減り始める
+GAUGE_DECAY_STEP = 4           # 減る量（%）
+GAUGE_DECAY_EVERY = 10         # この秒数ごとに GAUGE_DECAY_STEP ずつ減る
+GAUGE_REACTION_SPAN = 5        # 絵文字は −5〜+5 のどれか
+GAUGE_CALM_DROP = 10           # 「落ち着いて」「本物」などで下がる量
+GAUGE_CRAZY_SECONDS = 120      # 満タンになってから、この秒数たつと強制的に戻す
+GAUGE_RESET_SECONDS = 2        # 戻すのにかける秒数
+CALM_RE = re.compile(r"落ち着|本物|すごい|天才|さすが|かっこいい|尊敬|最高|素晴らし")
+EMOJI_ONLY_RE = re.compile(
+    r"(?:<a?:\w+:\d+>|(?:[\U0001F000-\U0001FAFF☀-➿⌀-⏿⬀-⯿"
+    r"←-⇿〰〽㊗㊙\U0001F1E6-\U0001F1FF️‍⃣]|\d️⃣))+")
 
-QUIZ_QUESTIONS = [
-    {"q": "Pythonで、リストの末尾に要素を追加するメソッドはどれ？",
-     "options": ["append", "push", "add_last", "insert_end"], "answer": 0,
-     "why": "list.append() で末尾に追加できますよ〜"},
-    {"q": "HTTPで「ページが見つからない」を表すステータスコードは？",
-     "options": ["200", "301", "404", "500"], "answer": 2,
-     "why": "404 Not Found ですね〜"},
-    {"q": "2進数の 1010 は、10進数でいくつ？",
-     "options": ["8", "10", "12", "16"], "answer": 1,
-     "why": "8+2で10ですよ〜"},
-    {"q": "パスワードをそのまま保存せず、変換して保存する仕組みを何という？",
-     "options": ["圧縮", "ハッシュ化", "暗号化の鍵", "バックアップ"], "answer": 1,
-     "why": "ハッシュ化して、元のパスワードは保存しないのが安全ですよ〜"},
-    {"q": "Gitで、今の変更を記録する操作はどれ？",
-     "options": ["clone", "commit", "branch", "merge"], "answer": 1,
-     "why": "commit で記録しますね〜"},
-    {"q": "1バイトは何ビット？",
-     "options": ["4ビット", "8ビット", "16ビット", "100ビット"], "answer": 1,
-     "why": "1バイトは8ビットですよ〜"},
-    {"q": "ウェブサイトの見た目（色や配置）を決める言語は？",
-     "options": ["HTML", "CSS", "SQL", "Python"], "answer": 1,
-     "why": "見た目はCSS、骨組みはHTMLですね〜"},
-    {"q": "「脆弱性」の読み方はどれ？",
-     "options": ["きじゃくせい", "ぜいじゃくせい", "もろじゃくせい", "じゃくぜいせい"], "answer": 1,
-     "why": "ぜいじゃくせい、ですよ〜。はい！？"},
-    {"q": "コンピューターの頭脳にあたる部品は？",
-     "options": ["HDD", "メモリ", "CPU", "電源"], "answer": 2,
-     "why": "計算をするのはCPUですね〜"},
-    {"q": "Pythonで画面に文字を表示する関数は？",
-     "options": ["echo", "print", "show", "display"], "answer": 1,
-     "why": "print() ですよ〜"},
-    {"q": "Wi-Fiのパスワードを推測されにくくするには？",
-     "options": ["誕生日を使う", "長くてランダムにする", "123456にする", "名前を使う"], "answer": 1,
-     "why": "長くてランダムなものが安全ですよ〜"},
-    {"q": "ファイルの拡張子「.png」は何のファイル？",
-     "options": ["音声", "画像", "動画", "文書"], "answer": 1,
-     "why": "PNGは画像の形式ですね〜"},
-]
-
-OOGIRI_PROMPTS = [
-    "櫻井先生が絶対に言わない一言とは？",
-    "コンピューター班の部室に、なぜか置いてある物とは？",
-    "新しいプログラミング言語の名前と、その特徴とは？",
-    "櫻井先生のスマホの待ち受け画面は、どんな画像？",
-    "文化祭で大行列ができた、櫻井先生の出し物とは？",
-    "AIが「もうあなたとは話したくない」と言った理由とは？",
-    "とんぼ祭の新しい名物とは？",
-    "狂気モードの櫻井先生を止める、意外な方法とは？",
-]
+GREETING_COOLDOWN_SECONDS = 30 * 60
+REACTION_COOLDOWN_SECONDS = 2
+SUPERCHAT_COOLDOWN_SECONDS = 30
+SUPERCHAT_MAX = 50000
 
 
 class StageError(ValueError):
@@ -88,38 +39,115 @@ def _clean(text, limit):
     return str(text or "").strip()[:limit]
 
 
+def is_emoji_only(text: str) -> bool:
+    return bool(EMOJI_ONLY_RE.fullmatch(text.strip()))
+
+
+def emoji_image_url(text: str) -> str | None:
+    """サーバーの絵文字（<:name:id>）なら画像の URL を返す。普通の絵文字なら None。"""
+    m = re.fullmatch(r"<(a?):\w+:(\d+)>", text.strip())
+    if not m:
+        return None
+    return f"https://cdn.discordapp.com/emojis/{m.group(2)}.{'gif' if m.group(1) else 'png'}"
+
+
+def superchat_tier(amount: int) -> str:
+    """YouTube のスーパーチャットに近い色の段階（サイトの色と対応）。"""
+    for limit, tier in ((200, "blue"), (500, "cyan"), (1000, "green"), (2000, "yellow"),
+                        (5000, "orange"), (20000, "magenta")):
+        if amount < limit:
+            return tier
+    return "red"
+
+
+def parse_quiz_csv(text: str) -> list[dict]:
+    """quiz.csv: 問題,選択肢1,選択肢2,選択肢3,選択肢4,正解(1〜4),解説。1行目が見出しなら読み飛ばす。"""
+    items = []
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) < 7 or not row[5].strip().isdigit() or not 1 <= int(row[5]) <= 4:
+            continue
+        items.append({"q": row[0].strip(), "options": [o.strip() for o in row[1:5]],
+                      "answer": int(row[5]) - 1, "why": row[6].strip()})
+    return items
+
+
+def parse_oogiri(text: str) -> list[str]:
+    """oogiri.txt: お題を1行に1つ。"""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 class Stage:
     def __init__(self):
         self.gauge = 0.0
-        self.gauge_at = 0.0
+        self.gauge_at = 0.0        # 最後に計算した時刻
+        self.changed_at = 0.0      # 最後に変化があった時刻
+        self.crazy_since = None    # 満タンになった時刻（狂気状態の間だけ値がある）
         self.seen = {}             # 名前 → 最後に挨拶した時刻
-        self.reaction_last = {}    # (利用者, 種類) → 時刻
+        self.reaction_last = {}    # (利用者, 絵文字) → 時刻
         self.superchat_last = {}   # 利用者 → 時刻
-        self.vote = None
-        self.quiz = None
-        self.oogiri = None
-        self.scores = {}           # 名前 → 点（クイズ・大喜利）
-        self._quiz_order = []
-        self._oogiri_order = []
+        self.quiz = None           # 出題中のクイズ
+        self.oogiri = None         # 受付中の大喜利
 
     # ---- 狂気ゲージ ----
-    def _decay(self, now):
-        if self.gauge_at and now > self.gauge_at:
-            self.gauge = max(0.0, self.gauge - (now - self.gauge_at) * GAUGE_DECAY_PER_SECOND)
+    def _update(self, now):
+        if self.crazy_since is not None:
+            over = now - self.crazy_since - GAUGE_CRAZY_SECONDS
+            if over >= 0:   # 時間切れ：2秒かけて少しずつ GAUGE_AFTER_FULL まで戻す
+                t = min(1.0, over / GAUGE_RESET_SECONDS)
+                self.gauge = GAUGE_MAX - (GAUGE_MAX - GAUGE_AFTER_FULL) * t
+                if t >= 1:
+                    self.crazy_since = None
+                    self.changed_at = self.gauge_at = now
+            return
+        if self.gauge > 0 and now > max(self.gauge_at, self.changed_at + GAUGE_IDLE_SECONDS):
+            steps = (now - max(self.gauge_at, self.changed_at + GAUGE_IDLE_SECONDS)) / GAUGE_DECAY_EVERY
+            self.gauge = max(0.0, self.gauge - steps * GAUGE_DECAY_STEP)
         self.gauge_at = now
 
     def gauge_value(self, now):
-        self._decay(now)
+        self._update(now)
         return int(round(self.gauge))
 
+    def rough(self, now):
+        return self.gauge_value(now) > GAUGE_ROUGH_AT
+
+    def is_crazy(self, now):
+        self._update(now)
+        return self.crazy_since is not None
+
+    def _start_crazy(self, now):
+        self.gauge = float(GAUGE_MAX)
+        self.crazy_since = now
+        self.changed_at = now
+        return True
+
+    def crazy_trigger(self, now):
+        """「狂って」。満タンにして狂気状態に入る。入ったときだけ True を返す。"""
+        self._update(now)
+        if self.crazy_since is not None:
+            return GAUGE_MAX, False
+        return GAUGE_MAX, self._start_crazy(now)
+
     def add_gauge(self, points, now):
-        """ゲージを増やす。(今の値, 満タンになったか) を返す。満タンなら少し下げる。"""
-        self._decay(now)
-        self.gauge = min(float(GAUGE_MAX), self.gauge + points)
-        full = self.gauge >= GAUGE_MAX
-        if full:
-            self.gauge = float(GAUGE_AFTER_FULL)
-        return int(round(self.gauge)), full
+        """ゲージを増減する。満タンになった瞬間だけ (100, True)。狂気中は100%のまま動かない。"""
+        self._update(now)
+        if self.crazy_since is not None:
+            return GAUGE_MAX, False
+        self.gauge = max(0.0, min(float(GAUGE_MAX), self.gauge + points))
+        self.changed_at = now
+        if self.gauge >= GAUGE_MAX:
+            return GAUGE_MAX, self._start_crazy(now)
+        return int(round(self.gauge)), False
+
+    def calm(self, text, now):
+        """「落ち着いて」「本物」などの言葉で下がる。狂気中なら狂気を終える。"""
+        if not CALM_RE.search(text):
+            return False
+        self._update(now)
+        self.crazy_since = None
+        self.gauge = max(0.0, self.gauge - GAUGE_CALM_DROP)
+        self.changed_at = self.gauge_at = now
+        return True
 
     # ---- 入室挨拶 ----
     def note_speaker(self, name, now):
@@ -129,17 +157,16 @@ class Stage:
         if last is not None and now - last < GREETING_COOLDOWN_SECONDS:
             return None
         self.seen[name] = now
-        # 記録が増えすぎないように、古いものは捨てる
         if len(self.seen) > 200:
             for old in [k for k, v in self.seen.items() if now - v >= GREETING_COOLDOWN_SECONDS]:
                 del self.seen[old]
         return f"はい！はい！{name}さん、いらっしゃいですよ〜。ゆっくりしていってくださいね〜。"
 
-    # ---- リアクション ----
-    def react(self, user_key, name, reaction, now):
-        if reaction not in REACTIONS:
-            raise StageError("そのリアクションはありませんよ〜")
-        key = (str(user_key), reaction)
+    # ---- 絵文字（−5〜+5 のランダム） ----
+    def react(self, user_key, name, emoji, now):
+        if not is_emoji_only(emoji):
+            raise StageError("絵文字だけ送ってくださいね〜")
+        key = (str(user_key), emoji)
         last = self.reaction_last.get(key)
         if last is not None and now - last < REACTION_COOLDOWN_SECONDS:
             raise StageError("少し待ってくださいね〜")
@@ -147,226 +174,62 @@ class Stage:
         if len(self.reaction_last) > 500:
             for old in [k for k, v in self.reaction_last.items() if now - v > 60]:
                 del self.reaction_last[old]
-        emoji, label, points = REACTIONS[reaction]
-        gauge, full = self.add_gauge(points, now)
-        return {"reaction": reaction, "emoji": emoji, "label": label,
-                "name": _clean(name, 12) or "参加者", "gauge": gauge, "full": full}
+        gauge, full = self.add_gauge(random.randint(-GAUGE_REACTION_SPAN, GAUGE_REACTION_SPAN), now)
+        return {"emoji": emoji, "url": emoji_image_url(emoji), "name": _clean(name, 12) or "参加者",
+                "gauge": gauge, "full": full}
 
     # ---- 疑似スパチャ（実際の決済はしない） ----
-    def superchat(self, user_key, name, amount, message, now):
-        try:
-            amount = int(amount)
-        except (TypeError, ValueError):
-            raise StageError("金額は数字で入れてくださいね〜")
-        if not SUPERCHAT_MIN <= amount <= SUPERCHAT_MAX:
-            raise StageError(f"疑似スパチャは{SUPERCHAT_MIN}〜{SUPERCHAT_MAX}円分までですよ〜")
-        message = _clean(message, 100)
-        if not message:
-            raise StageError("応援メッセージを入れてくださいね〜")
+    def superchat(self, user_key, name, amount, now):
+        if not str(amount).isdigit() or not 0 <= int(amount) <= SUPERCHAT_MAX:
+            raise StageError(f"0〜{SUPERCHAT_MAX}の数字だけ送ってくださいね〜")
+        amount = int(amount)
         last = self.superchat_last.get(str(user_key))
         if last is not None and now - last < SUPERCHAT_COOLDOWN_SECONDS:
             wait = int(SUPERCHAT_COOLDOWN_SECONDS - (now - last)) + 1
-            raise StageError(f"疑似スパチャはあと{wait}秒待ってくださいね〜")
+            raise StageError(f"スパチャはあと{wait}秒待ってくださいね〜")
         self.superchat_last[str(user_key)] = now
-        tier = "gold" if amount >= 5000 else "pink" if amount >= 1000 else "blue"
         gauge, full = self.add_gauge(min(30, amount // 100), now)
-        return {"name": _clean(name, 12) or "参加者", "amount": amount, "message": message,
-                "tier": tier, "gauge": gauge, "full": full}
+        return {"name": _clean(name, 12) or "参加者", "amount": amount, "tier": superchat_tier(amount),
+                "gauge": gauge, "full": full}
 
-    # ---- 投票 ----
-    def start_vote(self, title, options, starter, now, duration=60):
-        if self.vote and not self.vote["closed"] and now < self.vote["ends_at"]:
-            raise StageError("今の投票が終わるまで待ってくださいね〜")
-        options = [_clean(o, 20) for o in options if _clean(o, 20)]
-        if not 2 <= len(options) <= 4 or len(set(options)) != len(options):
-            raise StageError("選択肢は、重ならないものを2〜4個入れてくださいね〜")
-        self.vote = {"title": _clean(title, 60) or "次に何をしますか？", "options": options,
-                     "votes": {}, "starter": _clean(starter, 12), "ends_at": now + duration,
-                     "closed": False, "result": None}
-        return self.vote_snapshot(now)
-
-    def cast_vote(self, user_key, index, now):
-        if not self.vote or self.vote["closed"] or now >= self.vote["ends_at"]:
-            raise StageError("今は投票を受け付けていませんよ〜")
-        if not isinstance(index, int) or not 0 <= index < len(self.vote["options"]):
-            raise StageError("選択肢の番号が違いますよ〜")
-        self.vote["votes"][str(user_key)] = index   # 入れ直しで変更できる
-        return self.vote_snapshot(now)
-
-    def vote_snapshot(self, now):
-        if not self.vote:
-            return None
-        counts = [0] * len(self.vote["options"])
-        for idx in self.vote["votes"].values():
-            counts[idx] += 1
-        return {"title": self.vote["title"], "options": self.vote["options"], "counts": counts,
-                "total": sum(counts), "ends_in": max(0, int(self.vote["ends_at"] - now)),
-                "closed": self.vote["closed"], "result": self.vote["result"]}
-
-    def _close_vote(self, now):
-        vote = self.vote
-        vote["closed"] = True
-        snap = self.vote_snapshot(now)
-        top = max(snap["counts"]) if snap["counts"] else 0
-        winners = [vote["options"][i] for i, c in enumerate(snap["counts"]) if c == top and top > 0]
-        vote["result"] = {"winners": winners, "counts": snap["counts"], "total": snap["total"]}
-        gauge, full = self.add_gauge(5, now) if winners else (self.gauge_value(now), False)
-        if winners:
-            text = f"投票の結果は「{'」と「'.join(winners)}」ですよ〜（{top}票）。"
-        else:
-            text = "投票は、誰も入れないまま終わりましたね〜。"
-        return {"kind": "vote_result", "text": text,
-                "meta": {"winners": winners, "counts": snap["counts"], "gauge": gauge, "full": full}}
-
-    # ---- クイズ ----
-    def start_quiz(self, starter, now, duration=60):
-        if self.quiz and not self.quiz["closed"] and now < self.quiz["ends_at"]:
+    # ---- クイズ（出題と答えの判定は bot が行う。ここは出題中の状態だけ） ----
+    def start_quiz(self, now, items, duration=60):
+        if self.quiz and now < self.quiz["ends_at"]:
             raise StageError("今のクイズが終わるまで待ってくださいね〜")
-        if not self._quiz_order:
-            self._quiz_order = list(range(len(QUIZ_QUESTIONS)))
-            random.shuffle(self._quiz_order)
-        item = QUIZ_QUESTIONS[self._quiz_order.pop()]
-        self.quiz = {**item, "starter": _clean(starter, 12), "ends_at": now + duration,
-                     "answered": {}, "winner": None, "closed": False}
-        return self.quiz_snapshot(now)
+        if not items:
+            raise StageError("クイズの問題（quiz.csv）が見つかりませんでした〜")
+        self.quiz = {**random.choice(items), "ends_at": now + duration, "answers": {}}
+        return self.quiz
 
     def answer_quiz(self, user_key, name, index, now):
-        if not self.quiz or self.quiz["closed"] or now >= self.quiz["ends_at"]:
-            raise StageError("今はクイズを受け付けていませんよ〜")
-        if not isinstance(index, int) or not 0 <= index < len(self.quiz["options"]):
-            raise StageError("選択肢の番号が違いますよ〜")
-        user_key = str(user_key)
-        if user_key in self.quiz["answered"]:
-            raise StageError("もう答えていますよ〜")
-        self.quiz["answered"][user_key] = index
-        correct = index == self.quiz["answer"]
-        result = {"correct": correct, "name": _clean(name, 12) or "参加者", "closed": False}
-        if correct:
-            self.quiz["closed"] = True
-            self.quiz["winner"] = result["name"]
-            self.scores[result["name"]] = self.scores.get(result["name"], 0) + 10
-            gauge, full = self.add_gauge(10, now)
-            result.update({"closed": True, "answer": self.quiz["answer"], "why": self.quiz["why"],
-                           "gauge": gauge, "full": full})
-        return result
+        """リアクションの番号（0始まり）を受け付ける。同じ人は最初の答えだけ数える。"""
+        if not self.quiz or now >= self.quiz["ends_at"] or not 0 <= index < len(self.quiz["options"]):
+            return False
+        self.quiz["answers"].setdefault(str(user_key), (_clean(name, 12) or "参加者", index))
+        return True
 
-    def quiz_snapshot(self, now):
-        if not self.quiz:
-            return None
-        snap = {"q": self.quiz["q"], "options": self.quiz["options"],
-                "ends_in": max(0, int(self.quiz["ends_at"] - now)),
-                "closed": self.quiz["closed"], "winner": self.quiz["winner"],
-                "answered": len(self.quiz["answered"])}
-        if self.quiz["closed"]:
-            snap["answer"] = self.quiz["answer"]
-            snap["why"] = self.quiz["why"]
-        return snap
+    def end_quiz(self):
+        quiz, self.quiz = self.quiz, None
+        return quiz
 
-    def _close_quiz(self, now):
-        self.quiz["closed"] = True
-        answer = self.quiz["options"][self.quiz["answer"]]
-        return {"kind": "quiz_result",
-                "text": f"時間切れですよ〜。正解は「{answer}」でした。{self.quiz['why']}",
-                "meta": {"answer": self.quiz["answer"], "winner": None}}
-
-    # ---- 大喜利 ----
-    def start_oogiri(self, starter, now, duration=120, vote_duration=30):
-        if self.oogiri and self.oogiri["phase"] != "done" and now < self.oogiri["ends_at"]:
+    # ---- 大喜利（回答の受付と、終わったあとの回答の一覧） ----
+    def start_oogiri(self, now, items, duration=120):
+        if self.oogiri and now < self.oogiri["ends_at"]:
             raise StageError("今の大喜利が終わるまで待ってくださいね〜")
-        if not self._oogiri_order:
-            self._oogiri_order = list(range(len(OOGIRI_PROMPTS)))
-            random.shuffle(self._oogiri_order)
-        self.oogiri = {"prompt": OOGIRI_PROMPTS[self._oogiri_order.pop()],
-                       "starter": _clean(starter, 12), "phase": "collect",
-                       "ends_at": now + duration, "vote_duration": vote_duration,
-                       "answers": {}, "order": [], "likes": {}, "result": None}
-        return self.oogiri_snapshot(now)
+        if not items:
+            raise StageError("大喜利のお題（oogiri.txt）が見つかりませんでした〜")
+        self.oogiri = {"prompt": random.choice(items), "ends_at": now + duration, "answers": {}}
+        return self.oogiri
 
     def submit_oogiri(self, user_key, name, text, now):
-        if not self.oogiri or self.oogiri["phase"] != "collect" or now >= self.oogiri["ends_at"]:
-            raise StageError("今は大喜利の回答を受け付けていませんよ〜")
+        """回答を受け付ける。受け付けていなければ False。"""
+        if not self.oogiri or now >= self.oogiri["ends_at"]:
+            return False
         text = _clean(text, 80)
-        if not text:
-            raise StageError("回答を入れてくださいね〜")
-        user_key = str(user_key)
-        if user_key not in self.oogiri["answers"]:
-            if len(self.oogiri["order"]) >= 20:
-                raise StageError("回答が集まりすぎましたよ〜")
-            self.oogiri["order"].append(user_key)
-        self.oogiri["answers"][user_key] = {"name": _clean(name, 12) or "参加者", "text": text}
-        return self.oogiri_snapshot(now)
+        if text:
+            self.oogiri["answers"][str(user_key)] = {"name": _clean(name, 12) or "参加者", "text": text}
+        return True
 
-    def like_oogiri(self, user_key, index, now):
-        if not self.oogiri or self.oogiri["phase"] != "voting" or now >= self.oogiri["ends_at"]:
-            raise StageError("今は大喜利の投票を受け付けていませんよ〜")
-        if not isinstance(index, int) or not 0 <= index < len(self.oogiri["order"]):
-            raise StageError("回答の番号が違いますよ〜")
-        self.oogiri["likes"][str(user_key)] = self.oogiri["order"][index]
-        return self.oogiri_snapshot(now)
-
-    def oogiri_snapshot(self, now):
-        if not self.oogiri:
-            return None
-        likes = [0] * len(self.oogiri["order"])
-        for target in self.oogiri["likes"].values():
-            if target in self.oogiri["order"]:
-                likes[self.oogiri["order"].index(target)] += 1
-        return {"prompt": self.oogiri["prompt"], "phase": self.oogiri["phase"],
-                "ends_in": max(0, int(self.oogiri["ends_at"] - now)),
-                "answers": [{**self.oogiri["answers"][k], "likes": likes[i]}
-                            for i, k in enumerate(self.oogiri["order"])],
-                "result": self.oogiri["result"]}
-
-    def _oogiri_to_voting(self, now):
-        self.oogiri["phase"] = "voting"
-        self.oogiri["ends_at"] = now + self.oogiri["vote_duration"]
-        return {"kind": "oogiri_voting",
-                "text": "大喜利の回答がそろいましたよ〜。気に入った回答に投票してくださいね〜。",
-                "meta": {"answers": self.oogiri_snapshot(now)["answers"]}}
-
-    def _close_oogiri(self, now):
-        self.oogiri["phase"] = "done"
-        snap = self.oogiri_snapshot(now)
-        if not snap["answers"]:
-            self.oogiri["result"] = {"winner": None}
-            return {"kind": "oogiri_result", "text": "大喜利は、回答がないまま終わりましたね〜。",
-                    "meta": {"winner": None}}
-        best = max(range(len(snap["answers"])), key=lambda i: snap["answers"][i]["likes"])
-        winner = snap["answers"][best]
-        self.oogiri["result"] = {"winner": winner}
-        self.scores[winner["name"]] = self.scores.get(winner["name"], 0) + 10
-        gauge, full = self.add_gauge(10, now)
-        return {"kind": "oogiri_result",
-                "text": f"大喜利の優勝は{winner['name']}さんですよ〜。「{winner['text']}」いけるね！",
-                "meta": {"winner": winner, "gauge": gauge, "full": full}}
-
-    def finish_oogiri_collect(self, now):
-        """回答の受付を早めに締め切って、投票に移る（回答が無ければ終了）。"""
-        if not self.oogiri or self.oogiri["phase"] != "collect":
-            raise StageError("今は大喜利の回答を受け付けていませんよ〜")
-        if len(self.oogiri["order"]) < 2:
-            return self._close_oogiri(now)
-        return self._oogiri_to_voting(now)
-
-    # ---- 時間切れの処理と全体の様子 ----
-    def tick(self, now):
-        """時間切れになったものを進め、起きた出来事の一覧を返す。"""
-        events = []
-        if self.vote and not self.vote["closed"] and now >= self.vote["ends_at"]:
-            events.append(self._close_vote(now))
-        if self.quiz and not self.quiz["closed"] and now >= self.quiz["ends_at"]:
-            events.append(self._close_quiz(now))
-        if self.oogiri and self.oogiri["phase"] != "done" and now >= self.oogiri["ends_at"]:
-            if self.oogiri["phase"] == "collect" and len(self.oogiri["order"]) >= 2:
-                events.append(self._oogiri_to_voting(now))
-            else:
-                events.append(self._close_oogiri(now))
-        return events
-
-    def snapshot(self, now):
-        top = sorted(self.scores.items(), key=lambda kv: -kv[1])[:5]
-        return {"gauge": self.gauge_value(now),
-                "vote": self.vote_snapshot(now),
-                "quiz": self.quiz_snapshot(now),
-                "oogiri": self.oogiri_snapshot(now),
-                "scores": [{"name": name, "points": points} for name, points in top]}
+    def end_oogiri(self):
+        oogiri, self.oogiri = self.oogiri, None
+        return oogiri

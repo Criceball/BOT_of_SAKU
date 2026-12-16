@@ -276,12 +276,13 @@ def is_sync_channel(channel) -> bool:
     return channel.id == int(raw) if raw.isdigit() else channel.name == raw
 
 
-# ===== 舞台：同期チャンネルとサイトで共有する遊び（AIは使わない） =====
-# 入口は同期チャンネルでの「!投票」「!クイズ」「!大喜利」「!スパチャ」などの
-# コマンドと、メッセージへのリアクション。状態は web_talk/server.py の舞台が持つ。
-STAGE_NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
-stage_vote_message_id: int | None = None
-stage_announced: set = set()   # 結果をもう発表した投票・クイズ・大喜利の目印
+# ===== 舞台：同期チャンネルの遊び（クイズ・大喜利・疑似スパチャ・絵文字・コメント）。状態は web_talk/server.py が持つ =====
+# bot が Discord に書いた文は、サイトでも読み上げる（_stage_post）
+NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
+STAGE_SUPERCHAT_RE = re.compile(r"0|[1-9]\d{0,4}")   # 0〜50000 の数字だけ
+stage_quiz_message_id: int | None = None
+stage_oogiri_open = False
+stage_tasks: set = set()   # 結果発表の予約（参照を持っておき、途中で消えないようにする）
 
 
 def _stage_server():
@@ -289,219 +290,150 @@ def _stage_server():
     return web_server
 
 
-async def _stage_send(channel, text: str):
-    return await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+async def _stage_post(channel, text: str) -> None:
+    """Discord に書き、サイトでも読み上げる。"""
+    _stage_server().bot_say(text)
+    await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
 
 
-async def _announce_stage_later(channel, delay: float, key, make_text) -> None:
-    """投票・クイズ・大喜利の締め切り後に、結果をチャンネルへ発表する。"""
-    await asyncio.sleep(delay)
-    if key in stage_announced:
+def _stage_later(coro) -> None:
+    task = asyncio.create_task(coro)
+    stage_tasks.add(task)
+    task.add_done_callback(stage_tasks.discard)
+
+
+async def start_quiz(channel) -> None:
+    global stage_quiz_message_id
+    from services.stage import parse_quiz_csv
+    web_server = _stage_server()
+    items = parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
+    quiz = web_server.stage_state.start_quiz(time.time(), items)   # 出題中・お題なしなら StageError
+    lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
+    sent = await channel.send(
+        f"クイズですよ〜！\n{quiz['q']}\n{lines}\n60秒以内に、番号のリアクションで答えてくださいね〜。",
+        allowed_mentions=discord.AllowedMentions.none())
+    stage_quiz_message_id = sent.id
+    for emoji in NUMBER_EMOJIS:
+        await sent.add_reaction(emoji)
+    spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
+    web_server.bot_say(f"クイズですよ〜。{quiz['q']} {spoken}")
+    _stage_later(_finish_quiz_later(channel, quiz["ends_at"] - time.time()))
+
+
+async def _finish_quiz_later(channel, delay: float) -> None:
+    global stage_quiz_message_id
+    await asyncio.sleep(max(delay, 0))
+    quiz = _stage_server().stage_state.end_quiz()
+    stage_quiz_message_id = None
+    if not quiz:
         return
-    stage_announced.add(key)
-    if len(stage_announced) > 100:
-        stage_announced.clear()
-    try:
-        web_server = _stage_server()
-        web_server.stage_tick_events()   # サイト側が先に進めていても、結果は状態から読む
-        text = make_text(web_server.stage_snapshot())
-    except Exception as e:
-        print(f"[舞台] 結果を発表できませんでした: {e!r}", flush=True)
+    right = quiz["answer"]
+    correct = [name for name, idx in quiz["answers"].values() if idx == right]
+    wrong = [name for name, idx in quiz["answers"].values() if idx != right]
+    lines = [f"時間切れですよ〜。正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}"]
+    lines.append(f"正解：{'、'.join(correct) + 'さん' if correct else 'なし'}")
+    if wrong:
+        lines.append(f"不正解：{'、'.join(wrong)}さん")
+    await _stage_post(channel, "\n".join(lines))
+
+
+async def start_oogiri(channel) -> None:
+    global stage_oogiri_open
+    from services.stage import parse_oogiri
+    items = parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
+    oogiri = _stage_server().stage_state.start_oogiri(time.time(), items)   # 受付中・お題なしなら StageError
+    stage_oogiri_open = True
+    await _stage_post(channel, f"大喜利ですよ〜！お題は「{oogiri['prompt']}」\nこのチャンネルに2分以内に回答を書いてくださいね〜。")
+    _stage_later(_finish_oogiri_later(channel, oogiri["ends_at"] - time.time()))
+
+
+async def _finish_oogiri_later(channel, delay: float) -> None:
+    global stage_oogiri_open
+    await asyncio.sleep(max(delay, 0))
+    web_server = _stage_server()
+    oogiri = web_server.stage_state.end_oogiri()
+    stage_oogiri_open = False
+    if not oogiri:
         return
-    if text and ("text", text) not in stage_announced:
-        stage_announced.add(("text", text))   # 早めに締め切った場合など、二重に発表しない
-        await _stage_send(channel, text)
+    answers = list(oogiri["answers"].values())
+    if not answers:
+        await _stage_post(channel, "回答はありませんでしたね〜。")
+        return
+    best = None
+    if len(answers) > 1:
+        try:
+            best = await web_server.stage_judge_oogiri(oogiri["prompt"], answers)
+        except Exception as e:
+            print(f"[大喜利] 採点できませんでした: {e!r}", flush=True)
+    if best is None:
+        best = random.randrange(len(answers))   # 採点できなければ、どれか1つを選ぶ
+    a = answers[best]
+    await _stage_post(channel, f"一番良かった回答は、{a['name']}さんの「{a['text']}」ですよ〜！")
 
 
-def _vote_result_text(snapshot: dict) -> str | None:
-    vote = snapshot.get("vote")
-    if not vote or not vote["closed"] or not vote["result"]:
-        return None
-    winners = vote["result"]["winners"]
-    if not winners:
-        return "投票は、誰も入れないまま終わりましたね〜。"
-    return f"投票の結果は「{'」と「'.join(winners)}」ですよ〜。サイトでも櫻井が反応しますね〜。"
-
-
-def _quiz_result_text(snapshot: dict) -> str | None:
-    quiz = snapshot.get("quiz")
-    if not quiz or not quiz["closed"] or quiz["winner"]:
-        return None   # 正解者がいた場合は、その場で発表済み
-    return f"クイズは時間切れですよ〜。正解は「{quiz['options'][quiz['answer']]}」でした。{quiz['why']}"
-
-
-def _oogiri_answers_text(snapshot: dict) -> str | None:
-    oogiri = snapshot.get("oogiri")
-    if not oogiri or oogiri["phase"] != "voting":
-        return None
-    lines = "\n".join(f"{i + 1}. {a['name']}さん「{a['text']}」" for i, a in enumerate(oogiri["answers"]))
-    return f"大喜利の回答がそろいましたよ〜。気に入った回答に「!いいね 番号」で投票してくださいね〜。\n{lines}"
-
-
-def _oogiri_result_text(snapshot: dict) -> str | None:
-    oogiri = snapshot.get("oogiri")
-    if not oogiri or oogiri["phase"] != "done" or not oogiri["result"]:
-        return None
-    winner = oogiri["result"]["winner"]
-    if not winner:
-        return "大喜利は、回答がないまま終わりましたね〜。"
-    return f"大喜利の優勝は{winner['name']}さんですよ〜。「{winner['text']}」いけるね！"
+def stage_intent(text: str) -> str | None:
+    # 「!クイズ」や「クイズしよう」なら quiz、「大喜利やろ」なら oogiri。それ以外は None（AI の会話に回す）
+    for word, kind in (("クイズ", "quiz"), ("大喜利", "oogiri")):
+        if word in text and (text.startswith("!") or re.search(r"しよ|やろ|やって|出して|出題|始め|スタート", text)):
+            return kind
+    return None
 
 
 async def handle_stage_command(message: discord.Message, text: str) -> bool:
-    """同期チャンネルの舞台コマンドを処理する。処理したら True（AIには回さない）。"""
-    global stage_vote_message_id
-    from services.stage import EMOJI_TO_REACTION, StageError
-    web_server = _stage_server()
-    name = (message.author.display_name or "参加者")[:12]
-    user_key = f"discord:{message.author.id}"
-    body = text[1:].strip() if text[:1] in ("!", "！") else ""
-    command, _, arg = body.partition(" ")
-    arg = arg.strip()
-
-    # 絵文字だけの発言はリアクションとして扱う
-    if not body and text in EMOJI_TO_REACTION:
-        command, arg = "リアクション", text
-    if command not in ("投票", "クイズ", "答え", "大喜利", "大喜利終了", "回答", "いいね",
-                       "スパチャ", "リアクション", "舞台"):
+    kind = stage_intent(text)
+    if not kind:
         return False
+    from services.stage import StageError
     try:
-        web_server.stage_tick_events()
-        if command == "舞台":
-            await _stage_send(message.channel,
-                              "舞台の遊びですよ〜\n"
-                              "・!投票 ラーメン/踊る/寝る … 投票を始める（リアクションか !投票 番号 で投票）\n"
-                              "・!クイズ … クイズを始める（答えは番号だけ送るか !答え 番号）\n"
-                              "・!大喜利 … 大喜利を始める（!回答 文章、!大喜利終了、!いいね 番号）\n"
-                              "・!スパチャ 500 応援メッセージ … 疑似スパチャ（実際の決済はありません）\n"
-                              "・👏🔥😂❤️⚡ のリアクション … サイトに飛んで、狂気ゲージがたまります")
-        elif command == "リアクション":
-            reaction = EMOJI_TO_REACTION.get(arg)
-            if not reaction:
-                raise StageError("リアクションは 👏🔥😂❤️⚡ のどれかですよ〜")
-            result = web_server.stage_react(user_key, name, reaction)
-            if result["full"]:
-                await _stage_send(message.channel, "うわぁぁぁああ！狂気ゲージが満タンですよ〜！はい！？")
-        elif command == "スパチャ":
-            amount, _, msg = arg.partition(" ")
-            result = web_server.stage_superchat(user_key, name, amount, msg.strip())
-            await _stage_send(message.channel,
-                              f"🎉 疑似スパチャ（実際の決済はありません）\n"
-                              f"{result['name']}さんから{result['amount']:,}円分「{result['message']}」"
-                              f"ありがとうございますね〜。サイトにも大きく出していますよ〜。")
-            if result["full"]:
-                await _stage_send(message.channel, "うわぁぁぁああ！狂気ゲージが満タンですよ〜！はい！？")
-        elif command == "投票" and arg.isdigit():
-            snap = web_server.stage_state.cast_vote(user_key, int(arg) - 1, time.time())
-            await _stage_send(message.channel, f"{name}さんの投票を受け付けましたよ〜（今{sum(snap['counts'])}票）。")
-        elif command == "投票":
-            title, sep, options_text = arg.partition(":")
-            if not sep:
-                title, sep, options_text = arg.partition("：")
-            if not sep:
-                title, options_text = "次に何をしますか？", arg
-            options = [o.strip() for o in re.split(r"[/／、]", options_text) if o.strip()]
-            snap = web_server.stage_start_vote(title.strip(), options, name)
-            lines = "\n".join(f"{STAGE_NUMBER_EMOJIS[i]} {option}" for i, option in enumerate(snap["options"]))
-            sent = await _stage_send(
-                message.channel,
-                f"投票ですよ〜。{snap['title']}\n{lines}\n"
-                f"リアクションか「!投票 番号」で投票してくださいね〜（{snap['ends_in']}秒）。サイトからも投票できます。")
-            stage_vote_message_id = sent.id
-            for emoji in STAGE_NUMBER_EMOJIS[:len(snap["options"])]:
-                try:
-                    await sent.add_reaction(emoji)
-                except discord.HTTPException:
-                    pass
-            asyncio.create_task(_announce_stage_later(
-                message.channel, snap["ends_in"] + 1, ("vote", snap["title"], int(time.time())),
-                _vote_result_text))
-        elif command == "クイズ":
-            snap = web_server.stage_start_quiz(name)
-            lines = "\n".join(f"{i + 1}. {option}" for i, option in enumerate(snap["options"]))
-            await _stage_send(message.channel,
-                              f"クイズですよ〜。{snap['q']}\n{lines}\n"
-                              f"答えの番号だけ送るか「!答え 番号」で答えてくださいね〜（{snap['ends_in']}秒、1人1回）。")
-            asyncio.create_task(_announce_stage_later(
-                message.channel, snap["ends_in"] + 1, ("quiz", snap["q"], int(time.time())), _quiz_result_text))
-        elif command == "答え":
-            if not arg.isdigit():
-                raise StageError("答えは番号で入れてくださいね〜（例: !答え 2）")
-            result = web_server.stage_answer_quiz(user_key, name, int(arg) - 1)
-            if result["closed"]:
-                await _stage_send(message.channel,
-                                  f"正解ですよ〜。{result['name']}さん、いけるね！{result['why']}")
-            else:
-                await _stage_send(message.channel, f"{result['name']}さん、残念でしたね〜。")
-        elif command == "大喜利":
-            snap = web_server.stage_start_oogiri(name)
-            await _stage_send(message.channel,
-                              f"大喜利ですよ〜。お題は「{snap['prompt']}」\n"
-                              f"「!回答 文章」で答えてくださいね〜（{snap['ends_in']}秒）。")
-            asyncio.create_task(_announce_stage_later(
-                message.channel, snap["ends_in"] + 1, ("oogiri-voting", snap["prompt"], int(time.time())),
-                _oogiri_answers_text))
-            asyncio.create_task(_announce_stage_later(
-                message.channel, snap["ends_in"] + 32, ("oogiri-result", snap["prompt"], int(time.time())),
-                _oogiri_result_text))
-        elif command == "回答":
-            snap = web_server.stage_state.submit_oogiri(user_key, name, arg, time.time())
-            await _stage_send(message.channel,
-                              f"{name}さんの回答を受け付けましたよ〜（今{len(snap['answers'])}件）。")
-        elif command == "いいね":
-            if not arg.isdigit():
-                raise StageError("回答の番号を入れてくださいね〜（例: !いいね 1）")
-            web_server.stage_state.like_oogiri(user_key, int(arg) - 1, time.time())
-            await _stage_send(message.channel, f"{name}さんの投票を受け付けましたよ〜。")
-        elif command == "大喜利終了":
-            snap = web_server.stage_finish_oogiri()
-            text_out = _oogiri_answers_text({"oogiri": snap}) or _oogiri_result_text({"oogiri": snap})
-            if text_out:
-                await _stage_send(message.channel, text_out)
-            if snap["phase"] == "voting":
-                asyncio.create_task(_announce_stage_later(
-                    message.channel, snap["ends_in"] + 1, ("oogiri-result", snap["prompt"], int(time.time())),
-                    _oogiri_result_text))
+        await (start_quiz if kind == "quiz" else start_oogiri)(message.channel)
     except StageError as e:
-        await _stage_send(message.channel, str(e))
+        await message.channel.send(str(e))
     return True
+
+
+async def _stage_slash(interaction: discord.Interaction, start) -> None:
+    from services.stage import StageError
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await start(interaction.channel)
+        await interaction.followup.send("出しましたよ〜", ephemeral=True)
+    except StageError as e:
+        await interaction.followup.send(str(e), ephemeral=True)
+
+
+@bot.tree.command(name="quiz", description="ITクイズを出しますよ〜（60秒・番号のリアクションで答えてくださいね）")
+async def quiz_command(interaction: discord.Interaction):
+    await _stage_slash(interaction, start_quiz)
+
+
+@bot.tree.command(name="oogiri", description="大喜利のお題を出しますよ〜（2分間、チャンネルに書かれた発言が回答になります）")
+async def oogiri_command(interaction: discord.Interaction):
+    await _stage_slash(interaction, start_oogiri)
 
 
 @bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
-    # 同期チャンネルのリアクションを、サイトの舞台に反映する
+    # クイズの番号リアクションを、答えとして受け取る
     if bot.user and payload.user_id == bot.user.id:
         return
-    channel = bot.get_channel(payload.channel_id)
-    if channel is None or not is_sync_channel(channel):
+    if payload.message_id != stage_quiz_message_id:
         return
-    from services.stage import EMOJI_TO_REACTION, StageError
-    web_server = _stage_server()
+    emoji = str(payload.emoji)
+    if emoji not in NUMBER_EMOJIS:
+        return
     member = None
     if payload.guild_id:
         guild = bot.get_guild(payload.guild_id)
         member = guild.get_member(payload.user_id) if guild else None
     name = (member.display_name if member else "参加者")[:12]
-    emoji = str(payload.emoji)
-    try:
-        web_server.stage_tick_events()
-        if payload.message_id == stage_vote_message_id and emoji in STAGE_NUMBER_EMOJIS:
-            web_server.stage_state.cast_vote(
-                f"discord:{payload.user_id}", STAGE_NUMBER_EMOJIS.index(emoji), time.time())
-            return
-        reaction = EMOJI_TO_REACTION.get(emoji)
-        if not reaction:
-            return
-        result = web_server.stage_react(f"discord:{payload.user_id}", name, reaction)
-        if result["full"]:
-            await _stage_send(channel, "うわぁぁぁああ！狂気ゲージが満タンですよ〜！はい！？")
-    except StageError:
-        pass   # 連打などは静かに無視する（チャンネルを荒らさない）
+    _stage_server().stage_state.answer_quiz(
+        f"discord:{payload.user_id}", name, NUMBER_EMOJIS.index(emoji), time.time())
 
 
 async def sync_channel_reply(message: discord.Message) -> None:
     # Web画面と同じ会話の部屋に入れて、返事を作る（性格は web_persona）。返事はこのチャンネルにも出し、Web画面でも読み上げる
     from prompts import is_crazy
+    from services.stage import StageError, is_emoji_only
     from web_talk import server as web_server   # Web画面と同じプログラムの中にある会話の部屋を使う（ここで読むのは、動いている時だけ）
     # 「-」で始まる発言は、返事もサイトへの共有もしない（独り言など）
     if message.content.strip().startswith(("-", "－")):
@@ -509,21 +441,48 @@ async def sync_channel_reply(message: discord.Message) -> None:
     text = message.clean_content.strip()[:300]
     if not text:
         return
-    # 舞台のコマンド（!投票 など）はAIに回さず、サイトと共有する遊びとして処理する
+    name = (message.author.display_name or "参加者")[:12]
+    user_key = f"discord:{message.author.id}"
+
+    # 大喜利の受付中は、このチャンネルの発言を回答として集める
+    if stage_oogiri_open:
+        web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
+
+    # 絵文字だけの発言は、bot が同じ絵文字を書き直して、元の発言は消す（ゲージも上がる）
+    raw = message.content.strip()
+    if is_emoji_only(raw):
+        try:
+            web_server.stage_react(user_key, name, raw)
+        except StageError:
+            return   # 連打は静かに無視する
+        await message.channel.send(raw, allowed_mentions=discord.AllowedMentions.none())
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass   # 削除権限がないときは、残して終わる
+        return
+
+    # 0〜50000 の数字だけの発言は、疑似スパチャ（サイトで読み上げ、Discord にも書く）
+    if STAGE_SUPERCHAT_RE.fullmatch(text):
+        try:
+            _, sc_text = web_server.stage_superchat(user_key, name, text)
+        except StageError as e:
+            await message.channel.send(str(e))
+            return
+        await message.channel.send(sc_text, allowed_mentions=discord.AllowedMentions.none())
+        return
+
+    # 舞台のコマンド（!クイズ・!大喜利）はAIに回さず、このチャンネルで出題する
     if await handle_stage_command(message, text):
         return
-    # クイズ中は、番号だけの発言を答えとして受け取る
-    if text in ("1", "2", "3", "4"):
-        quiz = web_server.stage_state.quiz
-        if quiz and not quiz["closed"] and time.time() < quiz["ends_at"]:
-            await handle_stage_command(message, f"!答え {text}")
-            return
+
+    # この発言は、サイトの右から左へ流れるコメントにも出す
+    web_server.stage_comment(name, text)
     if not web_server.model_budget.any_available(web_server.WEB_CHAIN):
         return
-    name = (message.author.display_name or "参加者")[:12]
     greeting = web_server.stage_greet(name)   # 新しい発言者なら入室挨拶
     if greeting:
-        await _stage_send(message.channel, greeting)
+        await _stage_post(message.channel, greeting)
     try:
         async with message.channel.typing():
             entry = await web_server.beta_reply(name, text, is_crazy(text))
