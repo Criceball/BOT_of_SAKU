@@ -163,7 +163,7 @@ async def chat(request: web.Request) -> web.Response:
     if not count_use(request):
         return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
 
-    crazy = is_crazy(text)
+    crazy = is_crazy(text) or discord_force_crazy()
     history.append({"role": "user", "content": wrap_user_message(text, "相手")})
     del history[:-HISTORY_LIMIT]
     messages = [{"role": "system", "content": build_system_prompt(web_persona(), extra=await knowledge.lookup(text))}, *history]
@@ -237,8 +237,18 @@ def beta_add(speaker: str, text: str, sentences: list | None = None) -> dict:
     return entry
 
 
+def discord_force_crazy() -> bool:
+    # Discord の /crazy で狂気モードが ON のとき、Web画面（通常・β版・同期）も狂う
+    try:
+        import bot as discord_bot
+        return bool(getattr(discord_bot, "force_crazy", False))
+    except Exception:
+        return False
+
+
 async def beta_reply(name: str | None, text: str | None, crazy: bool = False) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
+    crazy = crazy or discord_force_crazy()
     user_entry = beta_add(name, text) if name else None
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
