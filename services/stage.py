@@ -38,6 +38,9 @@ SUPERCHAT_COOLDOWN_SECONDS = 30
 SUPERCHAT_MAX = 50000
 SUPERCHAT_CARD_SECONDS = 9     # スパチャのカードを出す時間（この間は他のイベントを始めない）
 QUIZ_REVEAL_SECONDS = 12       # 正解を見せている時間（この間は他のイベントを始めない）
+QUIZ_SECONDS = 10              # クイズの制限時間（全員が選んだら、この前でも終わる）
+OOGIRI_SECONDS = 120           # 大喜利の制限時間（全員が答えたら、この前でも終わる）
+PRESENCE_TTL_SECONDS = 20      # この秒数以内にサイトを見ていた人を「舞台にいる人」とみなす
 EVENT_LABELS = {"quiz": "クイズ", "oogiri": "大喜利", "poll": "投票", "superchat": "スパチャ"}
 IDLE_ROTATE_SECONDS = 20       # サーバーが決める待機動画を、この秒数ごとに選び直す
 
@@ -117,6 +120,7 @@ class Stage:
         self.poll = None           # 受付中の投票
         self.idle_name = None      # サーバーが決めた現在の待機動画（全員で同じものを見る）
         self.idle_until = 0.0      # 次に選び直す時刻
+        self.presence = {}         # 利用者キー -> (名前, 最後にサイトを見た時刻)
         self.superchat_until = 0.0  # スパチャのカードが出ている間（イベント排他用）
         self.quiz_reveal_until = 0.0  # クイズの正解を見せている間（イベント排他用）
 
@@ -284,14 +288,43 @@ class Stage:
         return {"name": _clean(name, 12) or "参加者", "amount": amount, "tier": superchat_tier(amount),
                 "gauge": gauge, "full": full}
 
+    # ---- 舞台にいる人（クイズ・大喜利の「全員」の判定用） ----
+    def note_presence(self, user_key, name, now):
+        """サイトを見ている人を記録する。フィード取得・入室・投稿・操作のたびに呼ぶ。"""
+        if not user_key:
+            return
+        self.presence[str(user_key)] = (_clean(name, 12) or "参加者", now)
+        if len(self.presence) > 200:
+            for old in [k for k, (_n, at) in self.presence.items()
+                        if now - at > PRESENCE_TTL_SECONDS]:
+                del self.presence[old]
+
+    def participants(self, now, extra=None):
+        """開始時点で舞台にいる人の利用者キー集合。
+
+        直近 PRESENCE_TTL_SECONDS 秒以内にサイトを見ていた人＋開始した人（extra）。
+        Discord 側だけの人は開始時点では数えず、答えた時点で参加者に入る
+        （答えた人は回答済みなので、全員判定を遅らせることはない）。
+        途中参加でまだ答えていない人も数えない（既に始まっているため）。
+        """
+        keys = {k for k, (_n, at) in self.presence.items()
+                if now - at <= PRESENCE_TTL_SECONDS}
+        for k in extra or ():
+            if k:
+                keys.add(str(k))
+        return keys
+
     # ---- クイズ（出題と答えの判定は bot が行う。ここは出題中の状態だけ） ----
-    def start_quiz(self, now, items, duration=60):
+    def start_quiz(self, now, items, duration=QUIZ_SECONDS, participants=None):
         self.ensure_event_free("quiz", now)
         if (self.quiz and now < self.quiz["ends_at"]) or now < self.quiz_reveal_until:
             raise StageError("今のクイズが終わるまで待ってくださいね〜")
         if not items:
             raise StageError("クイズの問題（quiz.csv）が見つかりませんでした〜")
-        self.quiz = {**random.choice(items), "ends_at": now + duration, "answers": {}}
+        self.quiz = {**random.choice(items), "ends_at": now + duration,
+                     "duration": duration, "answers": {},
+                     "participants": set(participants) if participants is not None
+                     else self.participants(now)}
         return self.quiz
 
     def answer_quiz(self, user_key, name, index, now):
@@ -299,9 +332,30 @@ class Stage:
         if not self.quiz or now >= self.quiz["ends_at"] or not 0 <= index < len(self.quiz["options"]):
             return None
         if str(user_key) in self.quiz["answers"]:
-            return None
+            return None   # 選び直しはできない（1人1回）
         self.quiz["answers"][str(user_key)] = (_clean(name, 12) or "参加者", index)
+        # Discord 側だけの人・途中参加者は、答えた時点で参加者に入る
+        self.quiz.setdefault("participants", set()).add(str(user_key))
         return self.quiz["answers"][str(user_key)]
+
+    def quiz_all_answered(self, now):
+        """舞台にいる全員が選択済みか。参加者が分からないときは False（時間切れで終わる）。"""
+        if not self.quiz or now >= self.quiz["ends_at"]:
+            return False
+        people = self.quiz.get("participants") or set()
+        return bool(people) and people <= set(self.quiz["answers"])
+
+    def quiz_result(self, quiz):
+        """終了したクイズの集計（選択肢ごとの人数・正解者・不正解者）。"""
+        counts = [0] * len(quiz["options"])
+        correct, wrong = [], []
+        for name, index in quiz.get("answers", {}).values():
+            if 0 <= index < len(counts):
+                counts[index] += 1
+            (correct if index == quiz["answer"] else wrong).append(name)
+        return {"counts": counts, "correct_names": correct, "wrong_names": wrong,
+                "answered": len(quiz.get("answers", {})),
+                "total": len(quiz.get("participants") or set())}
 
     def end_quiz(self, now=None):
         quiz, self.quiz = self.quiz, None
@@ -315,33 +369,57 @@ class Stage:
         if not self.quiz or now >= self.quiz["ends_at"]:
             return None
         return {"q": self.quiz["q"], "options": list(self.quiz["options"]),
-                "ends_in": max(0, round(self.quiz["ends_at"] - now))}
+                "ends_in": round(max(0.0, self.quiz["ends_at"] - now), 1),
+                "duration": self.quiz.get("duration", QUIZ_SECONDS),
+                "answered": len(self.quiz["answers"]),
+                "total": len(self.quiz.get("participants") or set())}
 
     def oogiri_view(self, now):
         """サイト表示用の大喜利（受付中だけ）。"""
         if not self.oogiri or now >= self.oogiri["ends_at"]:
             return None
-        return {"prompt": self.oogiri["prompt"],
-                "ends_in": max(0, round(self.oogiri["ends_at"] - now))}
+        view = {"prompt": self.oogiri["prompt"],
+                "ends_in": round(max(0.0, self.oogiri["ends_at"] - now), 1),
+                "duration": self.oogiri.get("duration", OOGIRI_SECONDS),
+                "answered": len(self.oogiri["answers"]),
+                "total": len(self.oogiri.get("participants") or set())}
+        if self.oogiri.get("prompt_chat"):
+            view["prompt_chat"] = self.oogiri["prompt_chat"]
+        return view
 
     # ---- 大喜利（回答の受付と、終わったあとの回答の一覧） ----
-    def start_oogiri(self, now, items, duration=120):
+    def start_oogiri(self, now, items, duration=OOGIRI_SECONDS, participants=None):
         self.ensure_event_free("oogiri", now)
         if self.oogiri and now < self.oogiri["ends_at"]:
             raise StageError("今の大喜利が終わるまで待ってくださいね〜")
         if not items:
             raise StageError("大喜利のお題（oogiri.txt）が見つかりませんでした〜")
-        self.oogiri = {"prompt": random.choice(items), "ends_at": now + duration, "answers": {}}
+        self.oogiri = {"prompt": random.choice(items), "ends_at": now + duration,
+                       "duration": duration, "answers": {},
+                       "participants": set(participants) if participants is not None
+                       else self.participants(now),
+                       "prompt_chat": None}
         return self.oogiri
 
     def submit_oogiri(self, user_key, name, text, now):
-        """回答を受け付ける。受け付けていなければ False。"""
+        """回答を受け付ける。1人1回答で、答え直しはできない。受け付けたら True。"""
         if not self.oogiri or now >= self.oogiri["ends_at"]:
             return False
+        if str(user_key) in self.oogiri["answers"]:
+            return False
         text = _clean(text, 80)
-        if text:
-            self.oogiri["answers"][str(user_key)] = {"name": _clean(name, 12) or "参加者", "text": text}
+        if not text:
+            return False
+        self.oogiri["answers"][str(user_key)] = {"name": _clean(name, 12) or "参加者", "text": text}
+        self.oogiri.setdefault("participants", set()).add(str(user_key))
         return True
+
+    def oogiri_all_answered(self, now):
+        """舞台にいる全員が回答済みか。参加者が分からないときは False（時間切れで終わる）。"""
+        if not self.oogiri or now >= self.oogiri["ends_at"]:
+            return False
+        people = self.oogiri.get("participants") or set()
+        return bool(people) and people <= set(self.oogiri["answers"])
 
     def end_oogiri(self):
         oogiri, self.oogiri = self.oogiri, None

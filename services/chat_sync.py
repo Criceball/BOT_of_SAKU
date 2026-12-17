@@ -187,6 +187,24 @@ def parse_vote_command(text):
     return question, options
 
 
+def clean_reply_to(raw):
+    """返信先の引用（名前・本文・ID）を表示用に整える。無ければ None。"""
+    if not isinstance(raw, dict):
+        return None
+    text = clean_text(raw.get("text"), 200)
+    if not text:
+        return None
+    out = {"name": clean_name(raw.get("name")), "text": text}
+    if raw.get("id") is not None:
+        try:
+            out["id"] = int(raw["id"])
+        except (TypeError, ValueError):
+            pass
+    if str(raw.get("discord_id") or "").isdigit():
+        out["discord_id"] = str(raw["discord_id"])
+    return out
+
+
 class ChatBuffer:
     """直近メッセージのリングバッファ。id は単調増加し、途中参加者は snapshot を受け取る。"""
 
@@ -196,7 +214,7 @@ class ChatBuffer:
         self.next_id = 1
 
     def add(self, name, text, now, avatar=None, app=False, src="web", color=None,
-            discord_id=None):
+            discord_id=None, reply_to=None):
         if discord_id is not None:
             for e in self.entries:
                 if e.get("discord_id") == str(discord_id):
@@ -211,6 +229,7 @@ class ChatBuffer:
             "src": src,
             "at": int(now),
             "discord_id": str(discord_id) if discord_id is not None else None,
+            "reply_to": clean_reply_to(reply_to),
         }
         self.next_id += 1
         self.entries.append(entry)
@@ -252,6 +271,7 @@ class ChatBuffer:
                 "src": raw.get("src") or "discord",
                 "at": int(raw.get("at") or 0),
                 "discord_id": did,
+                "reply_to": clean_reply_to(raw.get("reply_to")),
             }
             added += 1
         merged = sorted(by_key.values(), key=lambda e: (e["at"], e.get("discord_id") or ""))
@@ -261,6 +281,15 @@ class ChatBuffer:
             e["id"] = i
         self.next_id = len(self.entries) + 1
         return added
+
+    def find(self, entry_id=None, discord_id=None):
+        """ID（サイト側）か Discord メッセージIDで1件探す。無ければ None。"""
+        for e in self.entries:
+            if entry_id is not None and e.get("id") == entry_id:
+                return e
+            if discord_id and e.get("discord_id") == str(discord_id):
+                return e
+        return None
 
     @property
     def last_id(self):

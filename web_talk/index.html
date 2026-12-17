@@ -38,6 +38,7 @@
       <div id="oogiriPrompt"></div>
     </div>
     <div id="quizOverlay" hidden>
+      <div id="quizCount" aria-live="polite"></div>
       <div class="quizRow"><div id="quizQuestion" class="quizBar"></div></div>
       <div class="quizOptions">
         <div class="quizBar quizOption"><span class="quizLabel">A:</span><span class="quizText"></span></div>
@@ -65,6 +66,20 @@
       <button data-act="logout"><span class="menuIcon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg></span>ログアウト（ログイン保持を消す）</button>
     </div>
     <div id="chatToast" role="status" aria-live="polite" hidden></div>
+    <button id="oogiriAnswerBar" type="button" hidden>お題に返信して答える</button>
+    <div id="replyBar" hidden>
+      <div class="replyBarBody"><span id="replyBarName"></span><span id="replyBarText"></span></div>
+      <button id="replyBarClose" type="button" aria-label="返信をやめる">×</button>
+    </div>
+    <div id="msgSheetBackdrop" hidden></div>
+    <div id="msgSheet" role="menu" hidden>
+      <div class="msgSheetGrip" aria-hidden="true"></div>
+      <div id="msgSheetEmojis" aria-label="最近使った絵文字"></div>
+      <div class="msgSheetGroup">
+        <button id="msgSheetReply" type="button" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17l-5-5 5-5"/><path d="M4 12h9a7 7 0 0 1 7 7v1"/></svg>返信</button>
+        <button id="msgSheetCopy" type="button" role="menuitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>テキストをコピー</button>
+      </div>
+    </div>
     <div id="typingBar" aria-hidden="true"><span class="typingDots" aria-hidden="true"><i></i><i></i><i></i></span><span id="typingText"></span></div>
     <div id="chatInputBar"><div class="chatPill" id="chatPill">
       <button class="chatPlus" id="chatPlus" aria-label="メニュー"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>

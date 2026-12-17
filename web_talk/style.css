@@ -377,3 +377,61 @@
     transform: translateX(-50%); z-index: 8; max-width: 88%; padding: 8px 14px; border-radius: 999px;
     background: rgba(20,20,24,.92); color: #fff; font-size: 13.5px; text-align: center;
     box-shadow: 0 5px 20px rgba(0,0,0,.4); pointer-events: none; }
+
+  /* クイズ：カウントダウン・自分の選択（黄色）・終了時の不正解（赤） */
+  #quizCount { color: #fff; font-weight: 800; text-align: center; line-height: 1.2;
+    font-size: 20px; font-size: clamp(14px, 2.6cqw, 34px);
+    text-shadow: 0 1px 4px #000, 0 0 10px rgba(60,160,255,.8); font-variant-numeric: tabular-nums; }
+  #quizCount.urgent { color: #ff5a5a; }
+  .quizOption.selected { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%20preserveAspectRatio%3D%27none%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%270%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%23d9a514%27%2F%3E%3Cstop%20offset%3D%270.5%27%20stop-color%3D%27%238a6408%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%235c4304%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpolygon%20points%3D%273.5%2C1.5%2096.5%2C1.5%2099.5%2C50%2096.5%2C98.5%203.5%2C98.5%200.5%2C50%27%20fill%3D%27url%28%23g%29%27%20stroke%3D%27%23ffe27a%27%20stroke-width%3D%272%27%20vector-effect%3D%27non-scaling-stroke%27%2F%3E%3C%2Fsvg%3E");
+    filter: drop-shadow(0 0 8px rgba(255,210,60,.8)); }
+  .quizOption.wrong { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%20preserveAspectRatio%3D%27none%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%270%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%23c62828%27%2F%3E%3Cstop%20offset%3D%270.5%27%20stop-color%3D%27%237f1414%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%234d0a0a%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpolygon%20points%3D%273.5%2C1.5%2096.5%2C1.5%2099.5%2C50%2096.5%2C98.5%203.5%2C98.5%200.5%2C50%27%20fill%3D%27url%28%23g%29%27%20stroke%3D%27%23ff8a80%27%20stroke-width%3D%272%27%20vector-effect%3D%27non-scaling-stroke%27%2F%3E%3C%2Fsvg%3E");
+    filter: drop-shadow(0 0 8px rgba(255,80,80,.7)); }
+  .quizOption .quizVotes { float: right; margin-left: .6em; color: #cfe6ff; font-size: .85em; }
+
+  /* 返信の引用表示 */
+  .chatQuote { display: flex; gap: calc(var(--cu)*6); align-items: baseline; min-width: 0;
+    color: #949ba4; font-size: calc(var(--cu)*13); line-height: 1.35; margin-bottom: calc(var(--cu)*2);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chatQuote::before { content: ""; flex: none; width: calc(var(--cu)*22); height: calc(var(--cu)*10);
+    border-left: 2px solid #4e5058; border-top: 2px solid #4e5058; border-top-left-radius: 6px;
+    align-self: flex-end; margin-left: calc(var(--cu)*-24); }
+  .chatQuoteName { font-weight: 700; color: #b5bac1; flex: none; }
+  .chatQuoteText { overflow: hidden; text-overflow: ellipsis; }
+  .chatMsg { -webkit-touch-callout: none; }
+  .chatMsg.pressing { background: rgba(255,255,255,.06); border-radius: 8px; }
+
+  /* 大喜利の回答導線・返信バー */
+  #oogiriAnswerBar { flex: none; margin: 0 calc(var(--cu)*15) calc(var(--cu)*6); padding: calc(var(--cu)*9);
+    border: 0; border-radius: calc(var(--cu)*10); background: #5865f2; color: #fff;
+    font-family: inherit; font-size: calc(var(--cu)*14.5); font-weight: 700; cursor: pointer; }
+  #replyBar { flex: none; display: flex; align-items: center; gap: calc(var(--cu)*8);
+    margin: 0 calc(var(--cu)*15); padding: calc(var(--cu)*7) calc(var(--cu)*12);
+    background: #2e2d34; border-radius: calc(var(--cu)*10) calc(var(--cu)*10) 0 0;
+    color: #b5bac1; font-size: calc(var(--cu)*13.5); }
+  #replyBar[hidden] { display: none; }
+  .replyBarBody { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #replyBarName { font-weight: 700; color: #fff; margin-right: .5em; }
+  #replyBarClose { flex: none; background: none; border: 0; color: #b5bac1; font-size: calc(var(--cu)*18);
+    line-height: 1; cursor: pointer; padding: calc(var(--cu)*4); }
+
+  /* 長押しメニュー（本家写真を参考にしたボトムシート） */
+  #msgSheetBackdrop { position: absolute; inset: 0; background: rgba(0,0,0,.55); z-index: 9; }
+  #msgSheet { position: absolute; left: 0; right: 0; bottom: 0; z-index: 10;
+    background: #2b2a31; border-radius: 18px 18px 0 0; padding: 8px 14px calc(16px + env(safe-area-inset-bottom));
+    box-shadow: 0 -6px 24px rgba(0,0,0,.45); animation: msgSheetUp .18s ease-out; }
+  @keyframes msgSheetUp { from { transform: translateY(24px); opacity: .4; } to { transform: none; opacity: 1; } }
+  .msgSheetGrip { width: 36px; height: 4px; border-radius: 999px; background: #4e5058; margin: 2px auto 12px; }
+  #msgSheetEmojis { display: flex; gap: 8px; justify-content: space-between; margin-bottom: 14px; }
+  #msgSheetEmojis button { flex: 1; height: 52px; border: 0; border-radius: 12px; background: #3a3942;
+    font-size: 26px; line-height: 1; display: grid; place-items: center; cursor: pointer; padding: 0; }
+  #msgSheetEmojis button img { width: 30px; height: 30px; object-fit: contain; }
+  #msgSheetEmojis button:active { background: #45444f; transform: scale(.94); }
+  .msgSheetGroup { background: #232228; border-radius: 14px; overflow: hidden; }
+  .msgSheetGroup button { display: flex; align-items: center; gap: 14px; width: 100%; text-align: left;
+    padding: 15px 16px; background: none; border: 0; color: #fff; font-family: inherit;
+    font-size: 16px; cursor: pointer; }
+  .msgSheetGroup button + button { border-top: 1px solid rgba(255,255,255,.07); }
+  .msgSheetGroup button:active { background: #2e2d34; }
+  .msgSheetGroup svg { width: 22px; height: 22px; flex: none; color: #dbdee1; }
+  @media (prefers-reduced-motion: reduce) { #msgSheet { animation: none; } }
