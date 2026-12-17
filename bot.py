@@ -348,7 +348,7 @@ def register_web_bridge() -> None:
 async def _stage_post(channel, text: str) -> None:
     """Discord に書き、サイトでも読み上げる。"""
     _stage_server().bot_say(text)
-    sent = await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    sent = await channel.send(text, silent=True, allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
 
 
@@ -367,7 +367,7 @@ async def start_quiz(channel) -> None:
     lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
     sent = await channel.send(
         f"クイズですよ〜！\n{quiz['q']}\n{lines}\n60秒以内に、番号のリアクションで答えてくださいね〜。",
-        allowed_mentions=discord.AllowedMentions.none())
+        silent=True, allowed_mentions=discord.AllowedMentions.none())
     stage_quiz_message_id = sent.id
     for emoji in NUMBER_EMOJIS:
         await sent.add_reaction(emoji)
@@ -402,7 +402,7 @@ async def start_oogiri(channel) -> None:
     stage_oogiri_open = True
     sent = await channel.send(
         f"大喜利ですよ〜！お題は「{oogiri['prompt']}」\n2分以内に、このメッセージに返信して回答してくださいね〜。",
-        allowed_mentions=discord.AllowedMentions.none())
+        silent=True, allowed_mentions=discord.AllowedMentions.none())
     stage_oogiri_message_id = sent.id
     _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri['prompt']}")
     # サイトでは背景画像の中央にお題を出す

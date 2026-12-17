@@ -186,10 +186,10 @@
   /* ===== β版：Discord風画面（試作v8の実測値を移植） =====
      最上部に16:9舞台、下にチャット一覧と入力ピル。通常版の見た目は変えない。 */
   .discord-login { display: block; text-align: center; font-size: 14px; color: var(--primary); }
-  #subtitle { position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); z-index: 9;
-    background: rgba(0,0,0,.72); color: #fff; font-size: 14px; font-weight: 600;
-    padding: 4px 12px; border-radius: 6px; white-space: nowrap; max-width: 94%;
-    overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+  #subtitle { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 9;
+    background: rgba(0,0,0,.75); color: #fff; font-size: 15px; font-weight: 400; line-height: 1.5;
+    padding: 4px 10px; border-radius: 4px; text-align: center; white-space: pre-line;
+    max-width: 92%; pointer-events: none; }
   #pollCard { position: absolute; left: 12px; top: 10px; z-index: 7; width: min(300px, 68%); max-height: calc(100% - 20px); overflow-y: auto;
     background: rgba(35,34,40,.94); border: 1px solid rgba(255,255,255,.12); border-radius: 12px;
     color: #fff; padding: 8px 10px; font-size: 13px; }
@@ -205,6 +205,20 @@
   #room.beta #ui { display: none; }
   #room.beta.show-settings #ui { display: flex; position: absolute; left: 0; right: 0; bottom: 0; z-index: 30;
     max-height: 72%; overflow-y: auto; border-radius: 16px 16px 0 0; box-shadow: 0 -8px 28px rgba(0,0,0,.5); }
+  /* 設定（Discord 風の色）。閉じるボタンは、設定を開いた時だけ出す */
+  .settingsHead { display: none; }
+  #room.beta.show-settings #ui { background: #313338; color: #dbdee1; }
+  #room.beta.show-settings .settingsHead { display: flex; justify-content: space-between; align-items: center; width: 100%; box-sizing: border-box;
+    font-size: 16px; font-weight: 600; color: #f2f3f5; }
+  #room.beta.show-settings #ui button, #room.beta.show-settings #ui .btn { background: #4e5058; color: #f2f3f5;
+    border: 0; border-radius: 4px; padding: 8px 12px; font-family: inherit; }
+  #room.beta.show-settings #ui .hint, #room.beta.show-settings #ui .panel summary { color: #949ba4; }
+  #room.beta.show-settings #ui .panel { background: #2b2d31; border-radius: 8px; padding: 8px 10px; }
+  #room.beta.show-settings #ui .switch .track { background: #80848e; }
+  #room.beta.show-settings #ui .switch input:checked + .track { background: #23a559; }
+  #room.beta.show-settings #ui input[type=text], #room.beta.show-settings #ui input[type=password] {
+    background: #1e1f22; color: #dbdee1; border: 1px solid #1e1f22; border-radius: 4px; }
+  #room.beta.show-settings #ui #settingsClose { background: #5865f2; }
   #chatPanel { display: none; }
   #room.beta #chatPanel { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative;
     background: #1a191e; color: #fff;

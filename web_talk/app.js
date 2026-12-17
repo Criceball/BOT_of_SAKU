@@ -1518,12 +1518,21 @@
     });
     card.hidden = false;
   }
+  // 字幕は、句読点で行を区切り、1行を約28字に収める。長い時は新しい方の3行だけ出す
   function showSubtitle(text) {
     const el = $('subtitle');
     if (!betaOn || !$('subtitleSwitch').checked || !text) { el.hidden = true; return; }
-    el.textContent = text;
+    const lines = [];
+    for (const part of String(text).split(/(?<=[。！？!?])/)) {
+      let s = part.trim();
+      while (s.length > 28) { lines.push(s.slice(0, 28)); s = s.slice(28); }
+      if (s) lines.push(s);
+    }
+    el.textContent = lines.slice(-3).join('\n');
     el.hidden = false;
   }
+  $('settingsClose').onclick = () => $('room').classList.remove('show-settings');
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') $('room').classList.remove('show-settings'); });
   $('subtitleSwitch').onchange = e => { if (!e.target.checked) $('subtitle').hidden = true; };
 
 
