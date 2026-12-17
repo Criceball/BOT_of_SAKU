@@ -355,3 +355,9 @@
   @media (prefers-reduced-motion: reduce) {
     #miniPlayer.speaking .miniWave i { animation: none; height: 12px; }
   }
+
+  /* β版で見えるお知らせ（エラー等）。設定画面の中の status はβ版では見えないため */
+  #chatToast { position: absolute; left: 50%; bottom: calc(84px + var(--below-chat, 0px) + env(safe-area-inset-bottom));
+    transform: translateX(-50%); z-index: 8; max-width: 88%; padding: 8px 14px; border-radius: 999px;
+    background: rgba(20,20,24,.92); color: #fff; font-size: 13.5px; text-align: center;
+    box-shadow: 0 5px 20px rgba(0,0,0,.4); pointer-events: none; }

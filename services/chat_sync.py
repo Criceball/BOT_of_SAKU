@@ -62,9 +62,15 @@ def is_private(text):
 
 
 def safe_avatar_url(url):
-    """アイコン URL は Discord の CDN のものだけ通す（任意URLの読み込みを防ぐ）。"""
+    """アイコン URL は Discord の CDN のものだけ通す（任意URLの読み込みを防ぐ）。
+
+    表示は 39px 程度なので、大きい画像を取りに行かないよう size=64 にそろえる
+    （履歴80件ぶんのアイコン読み込みが重さにつながるため）。
+    """
     url = str(url or "").strip()
-    return url if _AVATAR_RE.match(url) else None
+    if not _AVATAR_RE.match(url):
+        return None
+    return re.sub(r"\?size=\d+$", "", url) + "?size=64"
 
 
 def format_bot_post(name, text):

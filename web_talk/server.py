@@ -217,6 +217,9 @@ async def gzip_middleware(request: web.Request, handler):
     ストリーミング応答（TTS など、すでに prepare 済みのもの）と動画・画像は触らない。
     """
     response = await handler(request)
+    # フィードは小さく頻繁なので、毎回圧縮するCPUの方が高くつく（圧縮しない）
+    if request.path == "/api/beta/feed":
+        return response
     if (request.method not in ("GET", "HEAD") or response.status != 200
             or response.prepared or "Range" in request.headers
             or "Content-Encoding" in response.headers
@@ -490,7 +493,12 @@ STAGE_LOG_LIMIT = 120
 # サイトと同期チャンネルで共有するチャット一覧（直近分だけメモリに持つ）
 chat_buffer = chat_sync.ChatBuffer()
 post_limiter = chat_sync.RateLimiter(limit=5, window=10)    # Web 投稿の連投対策（利用者ごと）
-action_limiter = chat_sync.RateLimiter(limit=10, window=10)  # 舞台の操作（リアクション等）
+action_limiter = chat_sync.RateLimiter(limit=10, window=10)  # 舞台の操作（クイズ開始等）
+# 絵文字リアクションはタップ即送信なので、通常発言とは別枠にする。
+# 通常発言と同じ枠だと連打で429になり「タップしても反応しない」ように見えた。
+# 荒らし対策として上限自体は残す（10秒に30回。超えた分は静かに間引く）。
+reaction_limiter = chat_sync.RateLimiter(limit=30, window=10)
+client_error_limiter = chat_sync.RateLimiter(limit=10, window=60)  # 画面エラーの報告（利用者ごと）
 # bot.py が登録する Discord への橋渡し（同期チャンネルへの投稿・クイズ開始など）。
 # 未登録（Web だけ起動・bot 未接続）のときは、サイト内だけで完結する。
 discord_bridge: dict = {}
@@ -596,6 +604,21 @@ async def announce_to_discord(text: str) -> None:
         print(f"[同期] Discord への書き込みに失敗しました: {e!r}", flush=True)
 
 
+_background_tasks: set = set()
+
+
+def announce_later(text: str) -> None:
+    """Discord への書き込みを待たずに画面へ返すための、後ろでの書き込み。
+
+    Webhook / bot 経由の書き込みは遅いことがあり、応答を待たせると
+    「タップしても反応しない」ように見える。失敗は announce_to_discord
+    側でログに残る。
+    """
+    task = asyncio.create_task(announce_to_discord(text))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
 def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = False) -> dict:
     """舞台の出来事を1件記録する。speak=True のものは、サイトが読み上げる（bot が Discord に書いた文）。"""
     global stage_next_id
@@ -682,8 +705,11 @@ def stage_crazy_word(name: str) -> None:
 
 def stage_react(user_key: str, name: str, emoji: str) -> dict:
     result = stage_state.react(user_key, name, emoji, time.time())
-    stage_event("reaction", f"{result['name']} {emoji}", result)
-    stage_gauge_full(result)
+    # 同じ絵文字の連打（間引き中）は全員へ配信しない。本人の画面では
+    # タップした瞬間に浮かぶので、反応していないようには見えない。
+    if not result.get("throttled"):
+        stage_event("reaction", f"{result['name']} {emoji}", result)
+        stage_gauge_full(result)
     return result
 
 
@@ -731,9 +757,9 @@ def _safe(text: str) -> str:
 def beta_add(speaker: str, text: str, sentences: list | None = None, avatar=None, color=None) -> dict:
     entry = {"id": beta["next_id"], "speaker": speaker, "text": text, "sentences": sentences}
     if speaker == "AI":
-        chat_add(ai_display_name(), text, app=True, src="ai")
+        entry["chat"] = chat_add(ai_display_name(), text, app=True, src="ai")
     elif speaker:
-        chat_add(speaker, text, avatar=avatar, src="chat", color=color)
+        entry["chat"] = chat_add(speaker, text, avatar=avatar, src="chat", color=color)
     beta["next_id"] += 1
     beta["log"].append(entry)
     del beta["log"][:-BETA_LOG_LIMIT]
@@ -808,6 +834,8 @@ async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, a
     raw = sanitize_reply(answer, web_persona())
     entry = beta_add("AI", strip_emotions(raw), parse_emotions(raw))
     entry["crazy"] = crazy   # みんなの画面でも、狂気の動画に切り替えるため
+    if user_entry is not None:
+        entry["user_chat"] = user_entry.get("chat")
     return entry
 
 
@@ -857,7 +885,9 @@ async def beta_feed(request: web.Request) -> web.Response:
                                   "chat_entries": chat_buffer.snapshot(),
                                   "chat_last": chat_buffer.last_id, "typing": typing})
     return web.json_response({
-        "entries": [e for e in beta["log"] if e["id"] > since], "last": last,
+        # chat は投稿者へ即返すためのもの。フィードでは chat_entries と重なるので外す
+        "entries": [{k: v for k, v in e.items() if k != "chat"}
+                    for e in beta["log"] if e["id"] > since], "last": last,
         "stage_entries": [e for e in stage_log if e["id"] > stage_since],
         "stage_last": stage_last, "stage": snapshot,
         "chat_entries": chat_buffer.since(chat_since) if chat_since >= 0 else [],
@@ -970,7 +1000,7 @@ async def start_poll_from_web(question: str, options: list) -> dict:
     stage_event("poll", "", {"on": True, **view})
     text = f"投票ですよ〜。{poll['q']}（{' / '.join(poll['options'])}）"
     bot_say(text)
-    await announce_to_discord(text)
+    announce_later(text)
     asyncio.create_task(_finish_poll_local(poll["ends_at"] - time.time()))
     return view
 
@@ -1003,18 +1033,25 @@ async def beta_post(request: web.Request) -> web.Response:
     name, avatar, user_key = poster_identity(request, data)
     if chat_sync.is_private(text):
         return web.json_response({"ok": True, "shared": False})
-    if not post_limiter.allow(user_key, time.time()):
-        wait = post_limiter.retry_after(user_key, time.time())
-        return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
 
     # 絵文字ちょうど1文字 → リアクションだけ。アプリ側チャットにも
-    # 同期チャンネルにも出さない（絵文字が縦に並んで邪魔なため）
+    # 同期チャンネルにも出さない（絵文字が縦に並んで邪魔なため）。
+    # 通常発言の連投制限とは別枠にし、連打で429にしない（上限を超えた分は
+    # エラーにせず静かに間引く。本人の画面では即座に浮かぶ）。
     if stage_service.is_emoji_only(text):
+        if not reaction_limiter.allow(user_key, time.time()):
+            return web.json_response({"ok": True, "kind": "reaction", "throttled": True,
+                                      "gauge": stage_state.gauge_value(time.time())})
         try:
             result = stage_react(user_key, name, text)
         except stage_service.StageError as e:
             return json_error(str(e), 429)
-        return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"]})
+        return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"],
+                                  "throttled": bool(result.get("throttled"))})
+
+    if not post_limiter.allow(user_key, time.time()):
+        wait = post_limiter.retry_after(user_key, time.time())
+        return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
 
     # 数字だけ → 疑似スパチャ
     if re.fullmatch(r"0|[1-9]\d{0,4}", text):
@@ -1022,15 +1059,17 @@ async def beta_post(request: web.Request) -> web.Response:
             result, sc_text = stage_superchat(user_key, name, text)
         except stage_service.StageError as e:
             return json_error(str(e), 429)
-        chat_add(ai_display_name(), sc_text, app=True, src="web")
-        await announce_to_discord(sc_text)
-        return web.json_response({"ok": True, "kind": "superchat", "gauge": result["gauge"]})
+        chat = chat_add(ai_display_name(), sc_text, app=True, src="web")
+        announce_later(sc_text)
+        return web.json_response({"ok": True, "kind": "superchat", "gauge": result["gauge"],
+                                  "chat": chat, "stage": stage_snapshot(),
+                                  "superchat": result})
 
     # 舞台のコマンド
     vote = chat_sync.parse_vote_command(text)
     if vote or text in ("!クイズ", "！クイズ", "!大喜利", "！大喜利"):
         entry = chat_add(name, text, avatar=avatar, src="web")
-        await post_to_discord(name, text, avatar)
+        post_task = asyncio.create_task(post_to_discord(name, text, avatar))
         try:
             if vote:
                 await start_poll_from_web(*vote)
@@ -1040,14 +1079,21 @@ async def beta_post(request: web.Request) -> web.Response:
                 await start_oogiri_from_web()
         except stage_service.StageError as e:
             return json_error(str(e), 409)
-        return web.json_response({"ok": True, "kind": "command", "chat": entry})
+        finally:
+            _background_tasks.add(post_task)
+            post_task.add_done_callback(_background_tasks.discard)
+        # 舞台の今の様子も返す（次のポーリングを待たずにクイズ等を出せる）
+        return web.json_response({"ok": True, "kind": "command", "chat": entry,
+                                  "stage": stage_snapshot()})
 
     # 大喜利の受付中は、投稿を回答として集める（AI は返事しない）
     if stage_state.oogiri_view(time.time()):
         entry = chat_add(name, text, avatar=avatar, src="web")
         stage_state.submit_oogiri(user_key, name, text, time.time())
         stage_comment(name, text)
-        await post_to_discord(name, text, avatar)
+        task = asyncio.create_task(post_to_discord(name, text, avatar))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
         return web.json_response({"ok": True, "kind": "oogiri_answer", "chat": entry})
 
     # 通常の発言：同期チャンネルへ出し、櫻井が反応して、返事も同期チャンネルへ書く
@@ -1059,8 +1105,10 @@ async def beta_post(request: web.Request) -> web.Response:
         return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
     greeting = stage_greet(name)   # チャット一覧への追加は stage_greet が行う
     if greeting:
-        await announce_to_discord(greeting)
-    await post_to_discord(name, text, avatar)
+        announce_later(greeting)
+    # 同期チャンネルへの投稿は返事の生成と並行に行う（直列に待つと、
+    # Webhook が遅いときに画面の応答まで遅れて無反応に見える）
+    post_task = asyncio.create_task(post_to_discord(name, text, avatar))
     stage_comment(name, text)   # 弾幕にも流す
     try:
         entry = await beta_reply(name, text, is_crazy(text), avatar=avatar)
@@ -1068,11 +1116,16 @@ async def beta_post(request: web.Request) -> web.Response:
         if not request.get("unlimited"):
             web_usage[(client_id(request), today())] -= 1
         return json_error(f"AIとの通信に失敗しました: {e}", 502)
-    await announce_to_discord(entry["text"])
+    finally:
+        _background_tasks.add(post_task)
+        post_task.add_done_callback(_background_tasks.discard)
+    announce_later(entry["text"])
     return web.json_response({
         "ok": True, "kind": "chat", "id": entry["id"], "reply": entry["text"],
         "sentences": entry["sentences"], "crazy": entry["crazy"],
         "remaining": remaining_for(request),
+        # 自分の発言と返事は、次のポーリングを待たずにチャットへ出せるよう返す
+        "chat": entry.get("user_chat"), "reply_chat": entry.get("chat"),
     })
 
 
@@ -1081,23 +1134,30 @@ async def stage_action(request: web.Request) -> web.Response:
     data = await request.json()
     action = str(data.get("action", ""))
     name, avatar, user_key = poster_identity(request, data)
-    if not action_limiter.allow(user_key, time.time()):
+    # リアクションは連打が前提なので別枠（超えた分は429にせず間引く）
+    if action == "react":
+        if not reaction_limiter.allow(user_key, time.time()):
+            return web.json_response({"ok": True, "throttled": True,
+                                      "gauge": stage_state.gauge_value(time.time())})
+    elif not action_limiter.allow(user_key, time.time()):
         return json_error("少し待ってくださいね〜", 429)
     try:
         if action == "react":
             result = stage_react(user_key, name, str(data.get("emoji", "👍")))
-            return web.json_response({"ok": True, "gauge": result["gauge"]})
+            return web.json_response({"ok": True, "gauge": result["gauge"],
+                                      "throttled": bool(result.get("throttled"))})
         if action == "superchat":
             result, sc_text = stage_superchat(user_key, name, str(data.get("amount", "")))
-            chat_add(ai_display_name(), sc_text, app=True, src="web")
-            await announce_to_discord(sc_text)
-            return web.json_response({"ok": True, "gauge": result["gauge"]})
+            chat = chat_add(ai_display_name(), sc_text, app=True, src="web")
+            announce_later(sc_text)
+            return web.json_response({"ok": True, "gauge": result["gauge"], "chat": chat,
+                                      "stage": stage_snapshot(), "superchat": result})
         if action == "quiz":
             await start_quiz_from_web()
-            return web.json_response({"ok": True})
+            return web.json_response({"ok": True, "stage": stage_snapshot()})
         if action == "oogiri":
             await start_oogiri_from_web()
-            return web.json_response({"ok": True})
+            return web.json_response({"ok": True, "stage": stage_snapshot()})
         if action == "poll":
             question = str(data.get("question", "")).strip()
             options = data.get("options") or []
@@ -1118,7 +1178,7 @@ async def stage_action(request: web.Request) -> web.Response:
             ok = int(data["index"]) == stage_state.quiz["answer"]
             text = f"{name}さん、{'正解ですよ〜' if ok else '残念でしたね〜'}。"
             bot_say(text)
-            await announce_to_discord(text)
+            announce_later(text)
             return web.json_response({"ok": True, "correct": ok})
     except stage_service.StageError as e:
         return json_error(str(e), 409)
@@ -1531,6 +1591,26 @@ async def package(request: web.Request) -> web.StreamResponse:
         await session.close()
 
 
+async def client_error(request: web.Request) -> web.Response:
+    """画面側で起きたエラーをログに残す（静かなエラーの切り分け用）。
+
+    個人情報は受け取らない。文面は切り詰め、利用者ごとに回数を制限する。
+    """
+    if not client_error_limiter.allow(client_id(request), time.time()):
+        return web.json_response({"ok": True, "throttled": True})
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    message = re.sub(r"[\x00-\x1f\x7f]", " ", str(data.get("message", "")))[:300]
+    source = re.sub(r"[^\w./:-]", "", str(data.get("source", "")))[:80]
+    if message:
+        print(f"[画面エラー] {source} {message}", flush=True)
+    return web.json_response({"ok": True})
+
+
 async def reset(request: web.Request) -> web.Response:
     history.clear()
     return web.json_response({"ok": True})
@@ -1573,9 +1653,15 @@ async def stop_diagnostics(app: web.Application) -> None:
 
 
 class _SkipHealthzLog(logging.Filter):
-    # Render のヘルスチェック（/healthz）の記録は、ログを見やすくするため省く
+    # Render のヘルスチェックと、正常なフィードのポーリング（数秒ごとに出る）は
+    # ログを埋めてしまうので省く。エラー・429 などは残す。
     def filter(self, record: logging.LogRecord) -> bool:
-        return "/healthz" not in record.getMessage()
+        message = record.getMessage()
+        if "/healthz" in message:
+            return False
+        if '"/api/beta/feed' in message or " /api/beta/feed" in message:
+            return " 200 " not in message and '" 200' not in message
+        return True
 
 
 app = web.Application(middlewares=[gzip_middleware, require_access_key])
@@ -1601,6 +1687,7 @@ app.router.add_post("/api/beta/join", beta_join)
 app.router.add_get("/api/emojis", guild_emojis)
 app.router.add_post("/api/auth/logout", auth_logout)
 app.router.add_post("/api/stage/action", stage_action)
+app.router.add_post("/api/client-error", client_error)
 app.router.add_get("/auth/discord/config", auth_config)
 app.router.add_get("/api/auth/me", auth_me)
 app.router.add_get("/auth/discord/start", auth_discord_start)

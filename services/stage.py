@@ -179,19 +179,28 @@ class Stage:
 
     # ---- 絵文字（−5〜+5 のランダム） ----
     def react(self, user_key, name, emoji, now):
+        """絵文字リアクション。同じ絵文字の連打は、ゲージだけ間引く。
+
+        以前は2秒以内の再送をエラー（429）にしていたため、タップしても
+        何も起きないように見えた。今は受け付けたことにして（throttled=True）、
+        ゲージの増減だけを間引く。呼び出し側は throttled のとき
+        全員への配信を省いてよい（本人の画面では即座に浮かぶ）。
+        """
         if not is_emoji_only(emoji):
             raise StageError("絵文字だけ送ってくださいね〜")
         key = (str(user_key), emoji)
         last = self.reaction_last.get(key)
         if last is not None and now - last < REACTION_COOLDOWN_SECONDS:
-            raise StageError("少し待ってくださいね〜")
+            return {"emoji": emoji, "url": emoji_image_url(emoji),
+                    "name": _clean(name, 12) or "参加者",
+                    "gauge": self.gauge_value(now), "full": False, "throttled": True}
         self.reaction_last[key] = now
         if len(self.reaction_last) > 500:
             for old in [k for k, v in self.reaction_last.items() if now - v > 60]:
                 del self.reaction_last[old]
         gauge, full = self.add_gauge(random.randint(-GAUGE_REACTION_SPAN, GAUGE_REACTION_SPAN), now)
         return {"emoji": emoji, "url": emoji_image_url(emoji), "name": _clean(name, 12) or "参加者",
-                "gauge": gauge, "full": full}
+                "gauge": gauge, "full": full, "throttled": False}
 
     # ---- 待機動画（サーバー側で1つに決めて、全員に配る） ----
     def idle_view(self, now, names):
