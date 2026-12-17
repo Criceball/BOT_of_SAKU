@@ -321,7 +321,7 @@ def set_bot_identity(name: str, avatar: str | None) -> None:
 
 
 def ai_display_name() -> str:
-    return BOT_IDENTITY["name"] or bot_drive.setting("BETA_NAME", BETA_NAME) or "櫻井"
+    return BOT_IDENTITY["name"] or "櫻井"
 
 
 def chat_add(name: str, text: str, avatar=None, app: bool = False, src: str = "web", color=None) -> dict:
