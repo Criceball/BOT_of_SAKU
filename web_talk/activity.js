@@ -7,7 +7,8 @@
 // リダイレクトは使わないので、アクティビティの iframe で止まらない。得た session は
 // X-Discord-Session ヘッダーで送る（別ドメインの Cookie は使えないため）。
 const params = new URLSearchParams(location.search);
-const clientId = params.get('client_id');
+// アクティビティの URL は <応用ID>.discordsays.com。client_id が無ければ、そこから取る
+const clientId = params.get('client_id') || location.hostname.split('.')[0];
 
 let sessionToken = '';
 
