@@ -58,6 +58,7 @@ def webhook_payload(name, text, avatar_url=None):
         "content": clean_text(text, 2000),
         "username": username[:80],
         "allowed_mentions": {"parse": []},
+        "flags": 4096,   # SUPPRESS_NOTIFICATIONS: 通知（プッシュ・デスクトップ）を出さない
     }
     avatar = safe_avatar_url(avatar_url)
     if avatar:

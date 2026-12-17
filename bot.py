@@ -309,7 +309,8 @@ async def _bridge_post(text: str) -> bool:
     channel = find_sync_channel()
     if channel is None:
         return False
-    sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT],
+    # silent: サイトから来た発言は、通知を出さない（Discord のアプリを見ている人に通知が出ないように）
+    sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], silent=True,
                               allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
     return True
