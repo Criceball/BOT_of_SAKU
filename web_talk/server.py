@@ -5,8 +5,10 @@
 
 import asyncio
 import atexit
+import gzip
+import hashlib
 import hmac
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import logging
 import mimetypes
 import os
@@ -135,6 +137,118 @@ def count_use(request: web.Request) -> bool:
     return True
 
 
+# ===== キャッシュと gzip（軽くするため）=====
+# 静的ファイル: vendor は長期キャッシュ、app.js/style.css/index は ETag で再検証して 304。
+# package・quiz・oogiri のファイルは private で1時間、ETag（Drive の版）で再検証する。
+CACHE_NO_CACHE = "no-cache"
+CACHE_VENDOR = "public, max-age=2592000, immutable"
+CACHE_PRIVATE = "private, max-age=3600"
+GZIP_CONTENT_TYPES = {"text/html", "text/css", "text/javascript", "application/javascript",
+                      "application/json", "image/svg+xml"}
+GZIP_MIN_BYTES = 1024
+_gzip_cache: "OrderedDict[tuple[str, str], bytes]" = OrderedDict()   # (パス, ETag) → 圧縮済み
+GZIP_CACHE_SIZE = 16
+
+
+def _etag_header(raw: str) -> str:
+    # gzip したものとしていないもので同じ版として扱えるよう、弱い ETag にする
+    return 'W/"' + raw.replace('"', "") + '"'
+
+
+def _if_none_match(request: web.Request, raw_etag: str) -> bool:
+    header = request.headers.get("If-None-Match", "")
+    for part in header.split(","):
+        tag = part.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:]
+        if tag.strip('"') == raw_etag:
+            return True
+    return False
+
+
+def _not_modified(raw_etag: str, cache_control: str) -> web.Response:
+    return web.Response(status=304, headers={
+        "ETag": _etag_header(raw_etag), "Cache-Control": cache_control,
+        "Vary": "Accept-Encoding",
+    })
+
+
+def _cached_response(request: web.Request, data: bytes, content_type: str,
+                     raw_etag: str, cache_control: str) -> web.Response:
+    """ETag 付きの応答。If-None-Match が合えば中身なしの 304 を返す。"""
+    if _if_none_match(request, raw_etag):
+        return _not_modified(raw_etag, cache_control)
+    return web.Response(body=data, content_type=content_type, headers={
+        "ETag": _etag_header(raw_etag), "Cache-Control": cache_control,
+        "Vary": "Accept-Encoding",
+    })
+
+
+def _accepts_gzip(header: str) -> bool:
+    gzip_q = None
+    star_q = None
+    for part in header.split(","):
+        bits = [b.strip() for b in part.split(";")]
+        if not bits or not bits[0]:
+            continue
+        q = 1.0
+        for param in bits[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if bits[0].lower() == "gzip":
+            gzip_q = q
+        elif bits[0] == "*":
+            star_q = q
+    if gzip_q is not None:
+        return gzip_q > 0
+    return bool(star_q)
+
+
+@web.middleware
+async def gzip_middleware(request: web.Request, handler):
+    """テキスト系（html/css/js/json/svg、1KB超）を gzip する。
+
+    ストリーミング応答（TTS など、すでに prepare 済みのもの）と動画・画像は触らない。
+    """
+    response = await handler(request)
+    if (request.method not in ("GET", "HEAD") or response.status != 200
+            or response.prepared or "Range" in request.headers
+            or "Content-Encoding" in response.headers
+            or (response.content_type or "") not in GZIP_CONTENT_TYPES
+            or not _accepts_gzip(request.headers.get("Accept-Encoding", ""))):
+        return response
+    if not isinstance(response, web.Response) or not response.body:
+        return response   # FileResponse やストリーミングは、そのまま返す
+    body = response.body
+    if len(body) <= GZIP_MIN_BYTES:
+        return response
+    etag = response.headers.get("ETag", "")
+    key = (request.path, etag)
+    compressed = _gzip_cache.get(key) if etag else None
+    if compressed is None:
+        compressed = gzip.compress(body, compresslevel=6)
+        if etag:
+            _gzip_cache[key] = compressed
+            _gzip_cache.move_to_end(key)
+            while len(_gzip_cache) > GZIP_CACHE_SIZE:
+                _gzip_cache.popitem(last=False)
+    else:
+        _gzip_cache.move_to_end(key)
+    if len(compressed) >= len(body):
+        return response
+    response.body = compressed
+    response.headers["Content-Encoding"] = "gzip"
+    vary = response.headers.get("Vary", "")
+    if "accept-encoding" not in vary.lower():
+        response.headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+    return response
+
+
 @web.middleware
 async def require_access_key(request: web.Request, handler):
     # /api/ への呼び出しは、アクセスキーが合っている場合だけ通す
@@ -152,8 +266,26 @@ async def healthz(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
-async def index(request: web.Request) -> web.StreamResponse:
-    return web.FileResponse(ROOT / "index.html")
+async def _static_response(request: web.Request, path: Path, content_type: str,
+                           cache_control: str) -> web.Response:
+    """静的ファイルを ETag 付きで返す。変わっていなければ 304（中身を送らない）。
+
+    FileResponse に圧縮を任せると 304 のときに壊れるため、小さい静的ファイルは
+    ここで読んで返し、gzip はミドルウェアに任せる。
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        raise web.HTTPNotFound()
+    raw_etag = f"{st.st_mtime_ns:x}-{st.st_size:x}"
+    if _if_none_match(request, raw_etag):
+        return _not_modified(raw_etag, cache_control)
+    data = await asyncio.to_thread(path.read_bytes)
+    return _cached_response(request, data, content_type, raw_etag, cache_control)
+
+
+async def index(request: web.Request) -> web.Response:
+    return await _static_response(request, ROOT / "index.html", "text/html", CACHE_NO_CACHE)
 
 
 # 画面の部品（CSS・JS・同梱ライブラリ）。Discordアクティビティでは外部CDNが
@@ -174,18 +306,20 @@ VENDOR_FILES = {
 }
 
 
-async def static_file(request: web.Request) -> web.StreamResponse:
+async def static_file(request: web.Request) -> web.Response:
     name = request.match_info["name"]
     if name not in STATIC_FILES:
         raise web.HTTPNotFound()
-    return web.FileResponse(ROOT / name, headers={"Content-Type": STATIC_FILES[name]})
+    # app.js / style.css はデプロイで変わるので、毎回 ETag で確かめて 304 にする
+    return await _static_response(request, ROOT / name, STATIC_FILES[name], CACHE_NO_CACHE)
 
 
-async def vendor_file(request: web.Request) -> web.StreamResponse:
+async def vendor_file(request: web.Request) -> web.Response:
     name = request.match_info["name"]
     if name not in VENDOR_FILES:
         raise web.HTTPNotFound()
-    return web.FileResponse(ROOT / "vendor" / name, headers={"Content-Type": VENDOR_FILES[name]})
+    # 同梱ライブラリは変わらないので、長くキャッシュさせる
+    return await _static_response(request, ROOT / "vendor" / name, VENDOR_FILES[name], CACHE_VENDOR)
 
 
 async def avatar(request: web.Request) -> web.StreamResponse:
@@ -269,7 +403,36 @@ BETA_IDLE_SECONDS = 60       # 誰も話さない時間が、これ以上続い�
 BETA_AUTO_MIN_SECONDS = 30   # 自分から話す間隔は、この範囲でランダム
 BETA_AUTO_MAX_SECONDS = 300
 BETA_ACTIVE_SECONDS = 120    # 最後に画面が見られてから、この時間が過ぎたら話さない
-beta = {"log": [], "next_id": 1, "at": 0.0, "auto_next": 0.0, "seen": 0.0}
+beta = {"log": [], "next_id": 1, "at": 0.0, "auto_next": 0.0, "seen": 0.0,
+        "typing": None}   # 返事を作っている間だけ {"name": 表示名, "until": 期限, "count": 件数}
+BETA_TYPING_SECONDS = 300   # 万一消し忘れても、この時間が過ぎたら表示しない
+
+
+def beta_typing_view(now: float | None = None) -> dict | None:
+    """入力中インジケーター用。返事を作っている間だけ {"name": 表示名} を返す。"""
+    typing = beta.get("typing")
+    if not typing or typing.get("count", 0) <= 0:
+        return None
+    if typing.get("until", 0) <= (time.time() if now is None else now):
+        return None
+    return {"name": typing["name"]}
+
+
+def _beta_typing_start() -> None:
+    typing = beta.get("typing") or {"name": ai_display_name(), "until": 0.0, "count": 0}
+    typing["name"] = ai_display_name()
+    typing["until"] = time.time() + BETA_TYPING_SECONDS
+    typing["count"] = typing.get("count", 0) + 1
+    beta["typing"] = typing
+
+
+def _beta_typing_stop() -> None:
+    typing = beta.get("typing")
+    if not typing:
+        return
+    typing["count"] = max(0, typing.get("count", 0) - 1)
+    if typing["count"] <= 0:
+        beta["typing"] = None
 
 # ===== 舞台：狂気ゲージ・入室挨拶・リアクション・疑似スパチャ・コメント =====
 # Discord の同期チャンネルとサイト（β版）で同じ状態を共有する。AIは使わないので回数制限は消費しない。
@@ -476,6 +639,15 @@ def discord_force_crazy() -> bool:
 
 
 async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None) -> dict:
+    # 返事を作っている間は、フィードに入力中インジケーターを出す。失敗しても必ず消す
+    _beta_typing_start()
+    try:
+        return await _beta_reply(name, text, crazy, avatar=avatar, color=color)
+    finally:
+        _beta_typing_stop()
+
+
+async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     crazy = crazy or discord_force_crazy()
     now = time.time()
@@ -565,18 +737,19 @@ async def beta_feed(request: web.Request) -> web.Response:
     last = beta["next_id"] - 1
     stage_last = stage_next_id - 1
     snapshot = stage_snapshot()
+    typing = beta_typing_view()   # 「◯◯ が入力中...」用（返事を作っている間だけ）
     if since < 0:
         # 途中参加者には、直近のチャット一覧を渡す（読み上げはしない）
         return web.json_response({"entries": [], "last": last, "stage_entries": [],
                                   "stage_last": stage_last, "stage": snapshot,
                                   "chat_entries": chat_buffer.snapshot(),
-                                  "chat_last": chat_buffer.last_id})
+                                  "chat_last": chat_buffer.last_id, "typing": typing})
     return web.json_response({
         "entries": [e for e in beta["log"] if e["id"] > since], "last": last,
         "stage_entries": [e for e in stage_log if e["id"] > stage_since],
         "stage_last": stage_last, "stage": snapshot,
         "chat_entries": chat_buffer.since(chat_since) if chat_since >= 0 else [],
-        "chat_last": chat_buffer.last_id,
+        "chat_last": chat_buffer.last_id, "typing": typing,
     })
 
 
@@ -988,71 +1161,132 @@ async def start_beta(app: web.Application) -> None:
     app["beta_task"] = asyncio.create_task(beta_loop(app))
 
 
-async def load_drive(app: web.Application) -> None:
-    # Discord が 429 などでログインできなくても、Web画面は Drive の package を使えるように、ここでも読む
-    if not bot_drive.configured():
-        return
-    try:
-        await bot_drive.reload()
-        _diag("Drive の bot フォルダを読みました（Web）")
-    except Exception as e:
-        _diag(f"Drive を読めませんでした（Web）: {e!r}")
+DRIVE_LOAD_RETRY_DELAYS = (5, 15, 45)   # 起動時の読み込みに失敗したら、この間隔で再試行する
 
 
-_drive_lock = asyncio.Lock()
-_drive_at = 0.0
-
-
-async def refresh_drive() -> None:
-    # 画面を読み込むたびに Drive の最新を読む。短時間に続けて来たときは、一度だけ読む
-    global _drive_at
-    if not bot_drive.configured():
-        return
-    async with _drive_lock:
-        if time.monotonic() - _drive_at < 5:
-            return
+async def _load_drive_with_retry() -> None:
+    # パッケージはデプロイ時（起動時）に読む。失敗しても前のキャッシュで動き続け、
+    # 間隔を空けて数回だけ再試行する
+    for attempt in range(len(DRIVE_LOAD_RETRY_DELAYS) + 1):
         try:
             await bot_drive.reload()
-            _drive_at = time.monotonic()
+            _diag("Drive の bot フォルダを読みました（Web）")
+            return
         except Exception as e:
             _diag(f"Drive を読めませんでした（Web）: {e!r}")
+            if attempt < len(DRIVE_LOAD_RETRY_DELAYS):
+                await asyncio.sleep(DRIVE_LOAD_RETRY_DELAYS[attempt])
+
+
+async def load_drive(app: web.Application) -> None:
+    # Discord が 429 などでログインできなくても、Web画面は Drive の package を使えるように、ここでも読む。
+    # ポートを開くのを待たせないよう、後ろで読む（画面のリクエストでは読み直さない）
+    if not bot_drive.configured():
+        return
+    app["drive_task"] = asyncio.create_task(_load_drive_with_retry())
+
+
+# 更新を反映するための読み直し（POST /api/package/reload）。連打で Drive を叩かないよう制限する
+PACKAGE_RELOAD_COOLDOWN = 60
+_package_reload_state = {"at": 0.0, "running": False}
+
+
+async def package_reload(request: web.Request) -> web.Response:
+    """Drive の bot フォルダを読み直す。アクセスキーはミドルウェアで必須。
+
+    普段の更新は再デプロイ（起動時に読む）か Discord の /load で行い、これは手動の逃げ道。
+    """
+    if not bot_drive.configured():
+        return json_error("Google ドライブの設定がありません", 503)
+    if _package_reload_state["running"]:
+        return json_error("いま読み直しているところです", 409)
+    wait = PACKAGE_RELOAD_COOLDOWN - (time.monotonic() - _package_reload_state["at"])
+    if _package_reload_state["at"] and wait > 0:
+        return web.json_response(
+            {"error": f"少し待ってくださいね〜（あと{int(wait) + 1}秒）", "retry_after": int(wait) + 1},
+            status=429)
+    _package_reload_state["running"] = True
+    _package_reload_state["at"] = time.monotonic()
+    try:
+        sizes = await bot_drive.reload()
+    except bot_drive.BotDriveError as e:
+        return json_error(str(e), 502)
+    except Exception as e:
+        return json_error(f"Drive を読めませんでした: {e}", 502)
+    finally:
+        _package_reload_state["running"] = False
+    return web.json_response({"ok": True, "files": sizes, "counts": bot_drive.stats()})
 
 
 async def package_manifest(request: web.Request) -> web.Response:
-    # Google ドライブの bot フォルダの「package」フォルダの manifest.json
-    await refresh_drive()
+    # Google ドライブの bot フォルダの「package」フォルダの manifest.json（起動時に読んだもの）
     data = bot_drive.get_media("manifest.json")
     if data is None:
         return json_error("パッケージは設定されていません", 404)
-    return web.Response(body=data, content_type="application/json")
+    raw_etag = bot_drive.media_etag("manifest.json") or hashlib.sha256(data).hexdigest()
+    return _cached_response(request, data, "application/json", raw_etag, CACHE_PRIVATE)
 
 
 async def quiz_video(request: web.Request) -> web.Response:
-    # Drive のボットフォルダ直下の quiz.mp4（クイズ中に流す）
-    data = bot_drive.get_file("quiz.mp4")
+    # Drive のボットフォルダ直下の quiz.mp4（クイズ中に流す。必要なときに取る）
+    raw_etag = bot_drive.file_etag("quiz.mp4")
+    if raw_etag is None:
+        return json_error("quiz.mp4 がありません", 404)
+    if _if_none_match(request, raw_etag):
+        return _not_modified(raw_etag, CACHE_PRIVATE)
+    try:
+        data = await bot_drive.get_file_async("quiz.mp4")
+    except bot_drive.BotDriveError as e:
+        return json_error(str(e), 502)
     if data is None:
         return json_error("quiz.mp4 がありません", 404)
-    return web.Response(body=data, content_type="video/mp4")
+    return _cached_response(request, data, "video/mp4", raw_etag, CACHE_PRIVATE)
 
 
 async def oogiri_bg(request: web.Request) -> web.Response:
     # Drive のボットフォルダ直下の oogiri-bg.png（大喜利中にサイトへ出す背景）
-    await refresh_drive()
     data = bot_drive.get_file("oogiri-bg.png")
     if data is None:
         return json_error("oogiri-bg.png がありません", 404)
-    return web.Response(body=data, content_type="image/png")
+    raw_etag = bot_drive.file_etag("oogiri-bg.png") or hashlib.sha256(data).hexdigest()
+    return _cached_response(request, data, "image/png", raw_etag, CACHE_PRIVATE)
+
+
+def _sniff_content_type(name: str, data: bytes) -> str:
+    """拡張子の無い package のファイル（talk、crazy など）の中身から種類を当てる。"""
+    guessed = mimetypes.guess_type(name)[0]
+    if guessed:
+        return guessed
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/mp4"
+    if data.startswith(b"\x89PNG"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    return "application/octet-stream"
 
 
 async def package_file(request: web.Request) -> web.Response:
     name = request.match_info["name"]
+    raw_etag = bot_drive.media_etag(name)
+    if raw_etag is None:
+        # 知らないファイルでも Drive は読み直さない（更新は再デプロイ・/load・reload で）
+        return json_error("そのファイルはありません", 404)
+    if _if_none_match(request, raw_etag):
+        return _not_modified(raw_etag, CACHE_PRIVATE)   # Drive から取る前に 304 で済ませる
     try:
         data = await bot_drive.get_media_async(name)
     except bot_drive.BotDriveError as e:
         return json_error(str(e), 502)
     if data is None:
         return json_error("そのファイルはありません", 404)
-    return web.Response(body=data, content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+    return _cached_response(request, data, _sniff_content_type(name, data), raw_etag, CACHE_PRIVATE)
 
 
 async def tts(request: web.Request) -> web.StreamResponse:
@@ -1128,11 +1362,19 @@ async def check(request: web.Request) -> web.Response:
 
 
 async def package(request: web.Request) -> web.StreamResponse:
-    # Google ドライブの bot フォルダの web_package.zip があれば、それを渡す（/load で読み直す）
-    await refresh_drive()
-    drive_zip = bot_drive.get_bytes("web_package.zip")
-    if drive_zip:
-        return web.Response(body=drive_zip, content_type="application/zip")
+    # Google ドライブの bot フォルダの web_package.zip があれば、それを渡す。
+    # package フォルダ（manifest.json）があるときは zip 自体を持っていないので、ここには来ない。
+    # 読み直しは起動時・Discord の /load・POST /api/package/reload のときだけ
+    raw_etag = bot_drive.file_etag("web_package.zip")
+    if raw_etag is not None:
+        if _if_none_match(request, raw_etag):
+            return _not_modified(raw_etag, CACHE_PRIVATE)
+        try:
+            drive_zip = await bot_drive.get_file_async("web_package.zip")
+        except bot_drive.BotDriveError:
+            drive_zip = None   # 取れなければ、下の PACKAGE_URL に落とす
+        if drive_zip:
+            return _cached_response(request, drive_zip, "application/zip", raw_etag, CACHE_PRIVATE)
     # Google ドライブの zip を、サーバー経由で渡す（ブラウザから直接取ると、Google が通信を止めるため）
     if not PACKAGE_URL:
         raise web.HTTPNotFound()
@@ -1207,7 +1449,7 @@ class _SkipHealthzLog(logging.Filter):
         return "/healthz" not in record.getMessage()
 
 
-app = web.Application(middlewares=[require_access_key])
+app = web.Application(middlewares=[gzip_middleware, require_access_key])
 app.on_startup.append(start_diagnostics)
 app.on_startup.append(load_filler)
 app.on_startup.append(start_beta)
@@ -1232,6 +1474,7 @@ app.router.add_get("/api/auth/me", auth_me)
 app.router.add_get("/auth/discord/start", auth_discord_start)
 app.router.add_get("/auth/discord/callback", auth_discord_callback)
 app.router.add_post("/auth/discord/activity", auth_discord_activity)
+app.router.add_post("/api/package/reload", package_reload)
 app.router.add_get("/api/package/manifest", package_manifest)
 app.router.add_get("/api/package/file/{name}", package_file)
 app.router.add_get("/api/quiz/video", quiz_video)
