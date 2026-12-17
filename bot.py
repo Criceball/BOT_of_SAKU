@@ -293,12 +293,11 @@ HISTORY_LIMIT = 80   # サイトのチャットに再現する同期チャンネ
 def history_entry(message) -> dict | None:
     """Discord のメッセージ1件をサイトのチャット表示用にする。出さないものは None。
 
-    「-」始まりは共有しない。他の bot の発言は出さない（自分の bot と
-    サイト投稿の Webhook は出す）。添付は名前だけ添える。
+    「-」始まり（独り言）も除外せず渡す。「-」を外す処理は取り込み側
+    （ChatBuffer.load_history）で一度だけ行い、リアルタイム表示と同じ形に
+    する（櫻井が返事しない点は変わらない）。他の bot の発言は出さない
+    （自分の bot とサイト投稿の Webhook は出す）。添付は名前だけ添える。
     """
-    from services import chat_sync
-    if chat_sync.is_private(message.content):
-        return None
     is_own_bot = bot.user is not None and message.author.id == bot.user.id
     is_webhook = message.webhook_id is not None
     if message.author.bot and not is_own_bot and not is_webhook:
