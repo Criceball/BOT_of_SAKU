@@ -287,6 +287,88 @@ async def on_ready():
         asyncio.create_task(load_sync_history(ch))
 
 
+def member_identity(author, guild=None) -> dict:
+    """発言者のサーバーでの名前・役職色・アイコン。
+
+    message.author はキャッシュ次第で全体名しか持たない User のことが
+    あるため、サーバーの Member を引き直してニックネームと役職色を取る。
+    Webhook の発言者はメンバーではないので、そのままの名前を使う。
+    """
+    from services import chat_sync
+    member = None
+    if guild is not None and getattr(author, "id", None) is not None:
+        try:
+            member = guild.get_member(author.id)
+        except Exception:
+            member = None
+    if member is None and hasattr(author, "roles"):
+        member = author
+    src = member or author
+    name = chat_sync.guild_display_name(
+        getattr(src, "nick", None), getattr(src, "display_name", None),
+        getattr(src, "global_name", None), getattr(src, "name", None))
+    color = chat_sync.top_role_color(getattr(member, "roles", None)) if member else None
+    if color is None:
+        color = color_hex(getattr(src, "color", None))
+    avatar = None
+    try:
+        avatar = str(src.display_avatar.url)
+    except Exception:
+        avatar = None
+    return {"name": name, "color": color, "avatar": avatar}
+
+
+async def resolve_member_identity(author, guild=None) -> dict:
+    """キャッシュに無いメンバーは REST で引き直してから名前・色を取る。"""
+    ident = member_identity(author, guild)
+    member = guild.get_member(author.id) if guild is not None else None
+    if guild is not None and member is None and not getattr(author, "bot", False):
+        try:
+            member = await guild.fetch_member(author.id)
+        except Exception:
+            member = None
+        if member is not None:
+            ident = member_identity(member, guild)
+    return ident
+
+
+_member_identity_cache: dict = {}
+
+
+async def _bridge_resolve_member(user_id) -> dict | None:
+    """サイト投稿者のサーバーでの名前・役職色・アイコンを返す（橋渡し用）。
+
+    Discord ログインの全体名のままでは、サーバーニックネームと役職色が
+    サイトに出ない。同期チャンネルのサーバーでメンバーを引き直す。
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return None
+    now = time.time()
+    cached = _member_identity_cache.get(uid)
+    if cached and now - cached[0] < 300:
+        return dict(cached[1])
+    channel = find_sync_channel()
+    guild = channel.guild if channel is not None else None
+    if guild is None:
+        return None
+    member = guild.get_member(uid)
+    if member is None:
+        try:
+            member = await guild.fetch_member(uid)
+        except Exception:
+            return None
+    ident = member_identity(member, guild)
+    _member_identity_cache[uid] = (now, ident)
+    return dict(ident)
+
+
+def _bridge_sync_guild_id() -> str:
+    channel = find_sync_channel()
+    return str(channel.guild.id) if channel is not None and channel.guild else ""
+
+
 HISTORY_LIMIT = 80   # サイトのチャットに再現する同期チャンネルの直近履歴
 
 
@@ -312,12 +394,22 @@ def history_entry(message) -> dict | None:
         text = f"{text} [添付: {names}]".strip()
     if not text:
         return None
+    ident = member_identity(message.author, getattr(message, "guild", None))
+    # 返信の引用（履歴でも返信先が分かるように）
+    reply_to = None
+    ref = getattr(message, "reference", None)
+    resolved = getattr(ref, "resolved", None) if ref else None
+    if resolved is not None and getattr(resolved, "clean_content", ""):
+        ref_ident = member_identity(resolved.author, getattr(message, "guild", None))
+        reply_to = {"discord_id": str(resolved.id), "name": ref_ident["name"],
+                    "text": resolved.clean_content.strip()[:200]}
     return {
         "discord_id": str(message.id),
-        "name": (message.author.display_name or "参加者")[:32],
+        "reply_to": reply_to,
+        "name": ident["name"],
         "text": text[:1000],
-        "avatar": str(message.author.display_avatar.url),
-        "color": color_hex(getattr(message.author, "color", None)),
+        "avatar": ident["avatar"],
+        "color": ident["color"],
         "app": bool(is_own_bot),
         "src": "discord",
         "at": int(message.created_at.timestamp()),
@@ -383,30 +475,60 @@ async def _bridge_post(text: str) -> bool:
     sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], silent=True,
                               allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
-    return True
+    return sent.id
 
 
-async def _bridge_start_quiz() -> bool:
+async def _bridge_post_reply(name: str, text: str, reply_discord_id: str):
+    """サイトからの返信を、同期チャンネルで本物の返信として出す。"""
+    channel = find_sync_channel()
+    if channel is None or not str(reply_discord_id).isdigit():
+        return None
+    from services import chat_sync
+    reference = channel.get_partial_message(int(reply_discord_id))
+    sent = await channel.send(chat_sync.format_bot_post(name, text)[:DISCORD_MESSAGE_LIMIT],
+                              reference=reference, silent=True,
+                              allowed_mentions=discord.AllowedMentions.none())
+    _stage_server().note_own_post(sent.id)
+    return sent.id
+
+
+async def _bridge_start_quiz(user_key=None) -> bool:
     channel = find_sync_channel()
     if channel is None:
         return False
-    await start_quiz(channel)
+    await start_quiz(channel, starter_key=user_key)
     return True
 
 
-async def _bridge_start_oogiri() -> bool:
+async def _bridge_finish_quiz(reason: str = "time") -> bool:
     channel = find_sync_channel()
     if channel is None:
         return False
-    await start_oogiri(channel)
+    return await _finish_quiz_now(channel, reason)
+
+
+async def _bridge_start_oogiri(user_key=None) -> bool:
+    channel = find_sync_channel()
+    if channel is None:
+        return False
+    await start_oogiri(channel, starter_key=user_key)
     return True
+
+
+async def _bridge_finish_oogiri(reason: str = "time") -> bool:
+    channel = find_sync_channel()
+    if channel is None:
+        return False
+    return await _finish_oogiri_now(channel, reason)
 
 
 def register_web_bridge() -> None:
     """サイト側に Discord への橋渡しを登録する（サイトの書き込みを同期チャンネルへ出すため）。"""
     _stage_server().register_discord_bridge(
-        post_user=_bridge_post, post_bot=_bridge_post,
-        start_quiz=_bridge_start_quiz, start_oogiri=_bridge_start_oogiri)
+        post_user=_bridge_post, post_bot=_bridge_post, post_reply=_bridge_post_reply,
+        start_quiz=_bridge_start_quiz, start_oogiri=_bridge_start_oogiri,
+        finish_quiz=_bridge_finish_quiz, finish_oogiri=_bridge_finish_oogiri,
+        resolve_member=_bridge_resolve_member, sync_guild_id=_bridge_sync_guild_id)
 
 
 async def _stage_post(channel, text: str, already_in_chat: bool = False) -> None:
@@ -423,15 +545,17 @@ def _stage_later(coro) -> None:
     task.add_done_callback(stage_tasks.discard)
 
 
-async def start_quiz(channel) -> None:
+async def start_quiz(channel, starter_key=None) -> None:
     global stage_quiz_message_id
     from services.stage import parse_quiz_csv
     web_server = _stage_server()
     items = parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
-    quiz = web_server.stage_state.start_quiz(time.time(), items)   # 出題中・お題なしなら StageError
+    now = time.time()
+    quiz = web_server.stage_state.start_quiz(
+        now, items, participants=web_server.stage_state.participants(now, [starter_key]))
     lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
     sent = await channel.send(
-        f"クイズですよ〜！\n{quiz['q']}\n{lines}\n60秒以内に、番号のリアクションで答えてくださいね〜。",
+        f"クイズですよ〜！\n{quiz['q']}\n{lines}\n10秒以内に、番号のリアクションで答えてくださいね〜。全員が選んだらそこで終わりますよ〜。",
         silent=True, allowed_mentions=discord.AllowedMentions.none())
     stage_quiz_message_id = sent.id
     for emoji in NUMBER_EMOJIS:
@@ -439,66 +563,66 @@ async def start_quiz(channel) -> None:
     spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
     web_server.bot_say(f"クイズですよ〜。{quiz['q']} {spoken}")
     # サイトで quiz.mp4 を流し、問題と4択を重ねて出す（正解は送らない）
-    web_server.stage_event("quiz", "", {"on": True, "q": quiz["q"], "options": quiz["options"],
-                                        "ends_in": max(0, round(quiz["ends_at"] - time.time()))})
+    web_server.stage_event("quiz", "", {"on": True, **web_server.stage_state.quiz_view(time.time())})
     _stage_later(_finish_quiz_later(channel, quiz["ends_at"] - time.time()))
 
 
-async def _finish_quiz_later(channel, delay: float) -> None:
+async def _finish_quiz_now(channel, reason: str = "time") -> bool:
+    """クイズを終わらせて、結果を Discord とサイトの両方に出す（二重発表はしない）。"""
     global stage_quiz_message_id
-    await asyncio.sleep(max(delay, 0))
     web_server = _stage_server()
     quiz = web_server.stage_state.end_quiz(time.time())
     stage_quiz_message_id = None
     if not quiz:
-        return
-    right = quiz["answer"]
-    # サイトでは正解をしばらく光らせてから消す
-    web_server.stage_event("quiz", "", {"on": False, "q": quiz["q"], "options": quiz["options"],
-                                        "answer": right, "why": quiz["why"]})
-    await _stage_post(channel, f"時間切れですよ〜。正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}")
+        return False
+    web_server.stage_event("quiz", "", web_server.quiz_finish_meta(quiz, reason))
+    await _stage_post(channel, web_server.quiz_result_text(quiz, reason))
+    return True
 
 
-async def start_oogiri(channel) -> None:
+async def _finish_quiz_later(channel, delay: float) -> None:
+    await asyncio.sleep(max(delay, 0))
+    if _stage_server().stage_state.quiz:   # 全員選択で既に終わっていたら何もしない
+        await _finish_quiz_now(channel, "time")
+
+
+async def start_oogiri(channel, starter_key=None) -> None:
     global stage_oogiri_open, stage_oogiri_message_id
-    from services.stage import parse_oogiri
+    from services.stage import oogiri_plain, parse_oogiri
     items = parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
-    oogiri = _stage_server().stage_state.start_oogiri(time.time(), items)   # 受付中・お題なしなら StageError
+    now = time.time()
+    oogiri = _stage_server().stage_state.start_oogiri(
+        now, items, participants=_stage_server().stage_state.participants(now, [starter_key]))
     stage_oogiri_open = True
     sent = await channel.send(
-        f"大喜利ですよ〜！お題は「{oogiri['prompt']}」\n2分以内に、このメッセージに返信して回答してくださいね〜。",
+        f"大喜利ですよ〜！お題は「{oogiri_plain(oogiri['prompt'])}」\n2分以内に、このメッセージに返信して回答してくださいね〜。",
         silent=True, allowed_mentions=discord.AllowedMentions.none())
     stage_oogiri_message_id = sent.id
-    _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri['prompt']}")
+    said = _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri_plain(oogiri['prompt'])}")
+    _stage_server().set_oogiri_prompt_chat(said.get("chat"), discord_id=sent.id)
     # サイトでは背景画像の中央にお題を出す
-    _stage_server().stage_event("oogiri", "", {"on": True, "prompt": oogiri["prompt"],
-                                               "ends_in": max(0, round(oogiri["ends_at"] - time.time()))})
+    _stage_server().stage_event("oogiri", "", {"on": True, **_stage_server().stage_state.oogiri_view(time.time())})
     _stage_later(_finish_oogiri_later(channel, oogiri["ends_at"] - time.time()))
 
 
-async def _finish_oogiri_later(channel, delay: float) -> None:
-    global stage_oogiri_open
-    await asyncio.sleep(max(delay, 0))
+async def _finish_oogiri_now(channel, reason: str = "time") -> bool:
+    """大喜利を終わらせて採点・発表する（二重発表はしない）。"""
+    global stage_oogiri_open, stage_oogiri_message_id
     web_server = _stage_server()
     oogiri = web_server.stage_state.end_oogiri()
     stage_oogiri_open = False
+    stage_oogiri_message_id = None
     if not oogiri:
-        return
-    web_server.stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"]})
-    answers = list(oogiri["answers"].values())
-    if not answers:
-        await _stage_post(channel, "回答はありませんでしたね〜。")
-        return
-    best = None
-    if len(answers) > 1:
-        try:
-            best = await web_server.stage_judge_oogiri(oogiri["prompt"], answers)
-        except Exception as e:
-            print(f"[大喜利] 採点できませんでした: {e!r}", flush=True)
-    if best is None:
-        best = random.randrange(len(answers))   # 採点できなければ、どれか1つを選ぶ
-    a = answers[best]
-    await _stage_post(channel, f"一番良かった回答は、{a['name']}さんの「{a['text']}」ですよ〜！")
+        return False
+    web_server.stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"], "reason": reason})
+    await _stage_post(channel, await web_server.oogiri_result_text(oogiri))
+    return True
+
+
+async def _finish_oogiri_later(channel, delay: float) -> None:
+    await asyncio.sleep(max(delay, 0))
+    if _stage_server().stage_state.oogiri:   # 全員回答で既に終わっていたら何もしない
+        await _finish_oogiri_now(channel, "time")
 
 
 def stage_intent(text: str) -> str | None:
@@ -515,7 +639,9 @@ async def handle_stage_command(message: discord.Message, text: str) -> bool:
     if vote:
         from services.stage import StageError
         web_server = _stage_server()
-        web_server.chat_add(message.author.display_name, text, src="discord", discord_id=message.id)
+        ident = await resolve_member_identity(message.author, getattr(message, "guild", None))
+        web_server.chat_add(ident["name"], text, avatar=ident["avatar"], color=ident["color"],
+                            src="discord", discord_id=message.id)
         try:
             await web_server.start_poll_from_web(*vote)
         except StageError as e:
@@ -526,7 +652,7 @@ async def handle_stage_command(message: discord.Message, text: str) -> bool:
         return False
     from services.stage import StageError
     try:
-        await (start_quiz if kind == "quiz" else start_oogiri)(message.channel)
+        await (start_quiz if kind == "quiz" else start_oogiri)(message.channel, starter_key=f"discord:{message.author.id}")
     except StageError as e:
         await message.channel.send(str(e))
     return True
@@ -536,13 +662,13 @@ async def _stage_slash(interaction: discord.Interaction, start) -> None:
     from services.stage import StageError
     await interaction.response.defer(ephemeral=True)
     try:
-        await start(interaction.channel)
+        await start(interaction.channel, starter_key=f"discord:{interaction.user.id}")
         await interaction.followup.send("出しましたよ〜", ephemeral=True)
     except StageError as e:
         await interaction.followup.send(str(e), ephemeral=True)
 
 
-@bot.tree.command(name="quiz", description="ITクイズを出しますよ〜（60秒・番号のリアクションで答えてくださいね）")
+@bot.tree.command(name="quiz", description="ITクイズを出しますよ〜（10秒・番号のリアクションで答えてくださいね）")
 async def quiz_command(interaction: discord.Interaction):
     await _stage_slash(interaction, start_quiz)
 
@@ -563,7 +689,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if channel is None:
         return
     member = payload.member
-    name = (member.display_name if member else "参加者")[:12]
+    name = member_identity(member, getattr(channel, "guild", None))["name"] if member else "参加者"
     web_server = _stage_server()
     idx = NUMBER_EMOJIS.index(str(payload.emoji))
     accepted = web_server.stage_state.answer_quiz(f"discord:{payload.user_id}", name, idx, time.time())
@@ -573,10 +699,9 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         print(f"[クイズ] リアクションを消せませんでした: {e!r}", flush=True)
     if not accepted:
         return   # 2回目以降の答えと、時間切れのあとは数えない
-    ok = idx == web_server.stage_state.quiz["answer"]
-    mark = "⭕️正解！" if ok else "❌️不正解！"
-    await channel.send(f"<@{payload.user_id}> {mark}", allowed_mentions=discord.AllowedMentions(users=True))
-    web_server.bot_say(f"{name}さん、{'正解ですよ〜' if ok else '残念でしたね〜'}。")
+    # 正解かどうかは終了後にだけ出す。全員が選んだらそこで終わる。
+    if web_server.stage_state.quiz_all_answered(time.time()):
+        await _finish_quiz_now(channel, "all")
 
 
 def color_hex(colour) -> str | None:
@@ -591,13 +716,12 @@ async def sync_channel_reply(message: discord.Message) -> None:
     from services.stage import StageError, is_emoji_only
     from web_talk import server as web_server   # Web画面と同じプログラムの中にある会話の部屋を使う（ここで読むのは、動いている時だけ）
     from services import chat_sync
-    name = (message.author.display_name or "参加者")[:12]
-    color = color_hex(message.author.color)
+    ident = await resolve_member_identity(message.author, getattr(message, "guild", None))
+    name, color, avatar = ident["name"], ident["color"], ident["avatar"]
     # 「-」（独り言）と「#」（見出し）は、AI は返事せず、サイトのチャットとコメントに出すだけ（「-」は外して出す）
     if chat_sync.is_silent(message.content):
         body = chat_sync.strip_dash(message.clean_content)[:300]
         if body:
-            avatar = str(message.author.display_avatar.url)
             web_server.chat_add(name, body, avatar=avatar, src="discord", color=color, discord_id=message.id)
             web_server.stage_comment(name, body)
         return
@@ -619,7 +743,14 @@ async def sync_channel_reply(message: discord.Message) -> None:
 
     # 大喜利の受付中は、bot のお題に返信した発言を回答として集める
     if stage_oogiri_open and message.reference and message.reference.message_id == stage_oogiri_message_id:
-        web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
+        accepted = web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
+        # 回答をチャットにも引用付きで出し、全員回答ならそこで終了する
+        prompt_chat = (web_server.stage_state.oogiri or {}).get("prompt_chat")
+        web_server.chat_add(name, text, avatar=avatar, src="discord", color=color,
+                            discord_id=message.id, reply_to=prompt_chat)
+        if accepted and web_server.stage_state.oogiri_all_answered(time.time()):
+            await _finish_oogiri_now(message.channel, "all")
+            return
 
     # 0〜50000 の数字だけの発言は、スパチャ（サイトで読み上げ、Discord にも書く）
     if STAGE_SUPERCHAT_RE.fullmatch(text):
@@ -628,7 +759,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
         except StageError as e:
             await message.channel.send(str(e))
             return
-        web_server.chat_add(name, text, avatar=str(message.author.display_avatar.url), src="discord", discord_id=message.id)
+        web_server.chat_add(name, text, avatar=avatar, color=color, src="discord", discord_id=message.id)
         web_server.chat_add(web_server.ai_display_name(), sc_text, app=True, src="discord")
         sent = await message.channel.send(sc_text, allowed_mentions=discord.AllowedMentions.none())
         web_server.note_own_post(sent.id)
@@ -647,7 +778,15 @@ async def sync_channel_reply(message: discord.Message) -> None:
         await _stage_post(message.channel, greeting, already_in_chat=True)
     try:
         async with message.channel.typing():
-            entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=str(message.author.display_avatar.url), color=color)
+            reply_to = None
+            ref = getattr(message, "reference", None)
+            resolved = getattr(ref, "resolved", None) if ref else None
+            if resolved is not None and getattr(resolved, "clean_content", ""):
+                reply_to = {"discord_id": str(resolved.id),
+                            "name": member_identity(resolved.author, getattr(message, "guild", None))["name"],
+                            "text": resolved.clean_content.strip()[:200]}
+            entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=avatar,
+                                                color=color, reply_to=reply_to)
     except Exception as e:
         print(f"[同期] 返事を作れませんでした: {e!r}", flush=True)
         return

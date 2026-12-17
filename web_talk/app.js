@@ -1351,7 +1351,7 @@
     if (betaPollInFlight) { betaPollQueued = true; return; }    // 重ねて取りに行かない（終わったらすぐもう一度）
     betaPollInFlight = true;
     try {
-      const r = await fetchTimeout(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}&chat_epoch=${encodeURIComponent(chatEpoch || '')}`, { headers: authHeaders() }, 10000);
+      const r = await fetchTimeout(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}&chat_epoch=${encodeURIComponent(chatEpoch || '')}&name=${encodeURIComponent(betaName || '')}`, { headers: authHeaders() }, 10000);
       if (!r.ok) { betaPollFailures++; return; }
       betaPollFailures = 0;
       const j = await r.json();
@@ -1471,7 +1471,10 @@
     }
     // 途中から入った人にも、いま出ているクイズ・大喜利を出す（同じものは出し直さない）
     if (stage.quiz && stage.quiz.q !== quizShownQ) showQuiz(stage.quiz);
+    else if (stage.quiz) syncQuiz(stage.quiz);   // カウントダウンと回答人数をサーバーに合わせる
     if (stage.oogiri && stage.oogiri.prompt !== oogiriShownPrompt) showOogiri(stage.oogiri);
+    else if (stage.oogiri) syncOogiri(stage.oogiri);
+    updateOogiriAnswerBar(stage.oogiri || null);
     renderPoll(stage.poll || null);
     const ph = stage.oogiri ? '大喜利の回答を入力...' : '#櫻井と仲良くなろうへメ...';
     if (ph !== lastChatPlaceholder) { lastChatPlaceholder = ph; $('chatText').placeholder = ph; }
@@ -1552,12 +1555,33 @@
   // ---- クイズ表示：映像の下部に問題と4択の青いバーを重ねる ----
   let quizShownQ = null, quizHideTimer = null;
   let quizView = null;   // Canvas合成PiP用に、いまのクイズ表示を覚えておく
+  let myQuizChoice = null;   // 自分が選んだ選択肢（黄色く光らせる。本人の画面だけ）
+  let quizEndsAt = 0, quizCountTimer = null, quizAnswered = 0, quizTotal = 0;
+  function quizCountText() {
+    const left = Math.max(0, Math.ceil((quizEndsAt - Date.now()) / 1000));
+    const people = quizTotal ? `　${quizAnswered}/${quizTotal}人選択` : '';
+    return `あと${left}秒${people}`;
+  }
+  function tickQuizCount() {
+    const el = $('quizCount');
+    if (!quizOn) { el.textContent = ''; return; }
+    el.textContent = quizCountText();
+    el.classList.toggle('urgent', quizEndsAt - Date.now() <= 3000);
+  }
   function renderQuiz(meta, answer) {
     quizView = { meta, answer };
     $('quizQuestion').textContent = meta.q || '';
     [...document.querySelectorAll('.quizOption')].forEach((el, i) => {
       el.querySelector('.quizText').textContent = (meta.options || [])[i] || '';
+      // 終了時：正解は緑、間違えている選択肢は赤。回答中は自分の選択だけ黄色
       el.classList.toggle('correct', answer === i);
+      el.classList.toggle('wrong', answer != null && answer !== i);
+      el.classList.toggle('selected', answer == null && myQuizChoice === i);
+      let votes = el.querySelector('.quizVotes');
+      if (answer != null && Array.isArray(meta.counts)) {
+        if (!votes) { votes = document.createElement('span'); votes.className = 'quizVotes'; el.appendChild(votes); }
+        votes.textContent = `${meta.counts[i] || 0}人`;
+      } else if (votes) votes.remove();
     });
     const why = $('quizWhy');
     why.hidden = !(answer != null && meta.why);
@@ -1565,34 +1589,62 @@
     $('quizOverlay').hidden = false;
     setStageRatio(1280, 720);
   }
+  function syncQuiz(meta) {
+    // サーバーの残り時間に合わせ直す（全員のカウントダウンがそろう）
+    if (typeof meta.ends_in === 'number') quizEndsAt = Date.now() + meta.ends_in * 1000;
+    quizAnswered = meta.answered || 0;
+    quizTotal = meta.total || 0;
+    tickQuizCount();
+  }
   function showQuiz(meta) {
     quizOn = true;
     quizShownQ = meta.q || null;
+    myQuizChoice = null;
     clearTimeout(quizHideTimer);
     renderQuiz(meta, null);
+    syncQuiz(meta);
+    clearInterval(quizCountTimer);
+    quizCountTimer = setInterval(tickQuizCount, 200);
     clearTimeout(quizTimer);
     // 終わりの知らせが届かなくても、制限時間のあとには止める
-    const wait = (typeof meta.ends_in === 'number' ? meta.ends_in + 15 : 75) * 1000;
+    const wait = (typeof meta.ends_in === 'number' ? meta.ends_in + 15 : 25) * 1000;
     quizTimer = setTimeout(() => finishQuiz({}), wait);
     showQuizVideo();   // 読み上げ中でも待たずに司会者姿へ（idle の切り替え待ちにしない）
   }
   function finishQuiz(meta) {
     quizOn = false;
     clearTimeout(quizTimer);
+    clearInterval(quizCountTimer);
+    $('quizCount').textContent = '';
     if (meta && typeof meta.answer === 'number' && meta.q) {
       quizShownQ = meta.q;
-      renderQuiz(meta, meta.answer);   // 正解を光らせて、しばらく見せてから消す
+      renderQuiz(meta, meta.answer);   // 正解は緑・間違いは赤で、しばらく見せてから消す
       clearTimeout(quizHideTimer);
-      quizHideTimer = setTimeout(() => { $('quizOverlay').hidden = true; quizShownQ = null; }, 12000);
+      quizHideTimer = setTimeout(() => { $('quizOverlay').hidden = true; quizShownQ = null; myQuizChoice = null; }, 12000);
     } else {
       $('quizOverlay').hidden = true;
       quizShownQ = null;
+      myQuizChoice = null;
     }
     if (!speaking) showIdle();
   }
-
   // ---- 大喜利表示：背景画像を全面に出し、中央の画面にお題を重ねる ----
   let oogiriOn = false, oogiriShownPrompt = null, oogiriBgUrl = null, oogiriTimer = null;
+  let oogiriPromptChat = null;   // お題メッセージ（返信先）
+  function syncOogiri(meta) {
+    if (meta.prompt_chat) oogiriPromptChat = meta.prompt_chat;
+  }
+  function updateOogiriAnswerBar(oogiri) {
+    const bar = $('oogiriAnswerBar');
+    if (!bar) return;
+    if (oogiri) syncOogiri(oogiri);
+    bar.hidden = !oogiri;
+    if (oogiri && oogiri.total) {
+      bar.textContent = `お題に返信して答える（${oogiri.answered || 0}/${oogiri.total}人回答）`;
+    } else if (oogiri) {
+      bar.textContent = 'お題に返信して答える';
+    }
+  }
   function loadOogiriBg() {
     if (oogiriBgUrl) return Promise.resolve(oogiriBgUrl);
     return fetch('api/oogiri/bg', { headers: authHeaders() })
@@ -1602,8 +1654,10 @@
   function showOogiri(meta) {
     oogiriOn = true;
     oogiriShownPrompt = meta.prompt || null;
-    // 「状況の提示。問いかけ？」の2文構成なので、句点で改行して自然に読めるようにする
-    $('oogiriPrompt').textContent = String(meta.prompt || '').replace(/。(?=.)/g, '。\n');
+    syncOogiri(meta);
+    // お題の改行位置は oogiri.txt 側で決めてある（\n）。無い古いお題だけ句点で改行する
+    const promptText = String(meta.prompt || '').replace(/\\n/g, '\n');
+    $('oogiriPrompt').textContent = promptText.includes('\n') ? promptText : promptText.replace(/。(?=.)/g, '。\n');
     $('oogiriOverlay').hidden = false;
     setStageRatio(1280, 720);
     loadOogiriBg().then(url => { if (url) $('oogiriBg').src = url; });
@@ -1614,6 +1668,8 @@
   function finishOogiri() {
     oogiriOn = false;
     oogiriShownPrompt = null;
+    oogiriPromptChat = null;
+    updateOogiriAnswerBar(null);
     clearTimeout(oogiriTimer);
     $('oogiriOverlay').hidden = true;
     if (!speaking) showIdle();
@@ -1790,12 +1846,13 @@
     chatCacheEntries.push({
       id: entry.id, discord_id: entry.discord_id || null, name: entry.name,
       text: entry.text, avatar: entry.avatar || null, color: entry.color || null,
-      app: !!entry.app, at: entry.at,
+      app: !!entry.app, at: entry.at, reply_to: entry.reply_to || null,
     });
     if (chatCacheEntries.length > 120) chatCacheEntries.splice(0, chatCacheEntries.length - 120);
     const near = batch ? false : chatNearBottom();
     const wrap = document.createElement('div');
     wrap.className = 'chatMsg';
+    wrap._entry = entry;   // 長押しメニュー（返信・コピー）用
     const av = document.createElement('div');
     av.className = 'chatAv';
     if (entry.avatar && /^https:\/\/cdn\.discordapp\.com\//.test(entry.avatar)) {
@@ -1830,7 +1887,20 @@
     const textEl = document.createElement('div');
     textEl.className = 'chatText';
     appendChatText(textEl, entry.text || '');
-    body.append(nameRow, textEl);
+    if (entry.reply_to && entry.reply_to.text) {
+      const quote = document.createElement('div');
+      quote.className = 'chatQuote';
+      const qName = document.createElement('span');
+      qName.className = 'chatQuoteName';
+      qName.textContent = `@${entry.reply_to.name || '参加者'}`;
+      const qText = document.createElement('span');
+      qText.className = 'chatQuoteText';
+      appendChatText(qText, entry.reply_to.text);
+      quote.append(qName, qText);
+      body.append(quote, nameRow, textEl);
+    } else {
+      body.append(nameRow, textEl);
+    }
     wrap.append(av, body);
     const list = $('chatMsgs');
     (frag || list).appendChild(wrap);
@@ -1897,8 +1967,12 @@
       setLocalTyping(true);   // 返事が来るまで「櫻井 が入力中...」を出す
     }
     noteBetaActivity();
+    if (override) noteRecentEmoji(text);
+    const replyTarget = override ? null : replyToEntry;
     try {
-      const r = await post('api/beta/post', { text, name: betaName });
+      const r = await post('api/beta/post', { text, name: betaName,
+        reply_to_id: replyTarget ? replyTarget.id : null,
+        reply_to_discord_id: replyTarget ? (replyTarget.discord_id || null) : null });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
         statusEl.textContent = j.error || '送れませんでした';
@@ -1907,6 +1981,7 @@
         return;
       }
       if (j.shared === false) showToast('「-」始まりは共有しませんでした');
+      if (!override) setReplyTo(null);   // 送れたら返信バーは閉じる
       if (!j.id) setLocalTyping(false);   // 返事が無い送信（共有しない分など）は入力中表示を残さない
       if (j.chat) renderChatEntry(j.chat);
       if (j.reply_chat) renderChatEntry(j.reply_chat);
@@ -1945,6 +2020,116 @@
   // タップで入力欄のフォーカスを奪わない（キーボードを下げない）
   $('chatSend').addEventListener('pointerdown', e => e.preventDefault());
   $('chatDown').onclick = () => scrollChatBottom(true);
+
+  // ---- 返信と長押しメニュー（返信・テキストをコピー・最近使った絵文字） ----
+  let replyToEntry = null;
+  function setReplyTo(entry) {
+    replyToEntry = entry || null;
+    const bar = $('replyBar');
+    bar.hidden = !replyToEntry;
+    if (replyToEntry) {
+      $('replyBarName').textContent = `${replyToEntry.name || '参加者'}に返信`;
+      $('replyBarText').textContent = String(replyToEntry.text || '').slice(0, 80);
+      $('chatText').focus();
+    }
+    syncBelowChat();
+  }
+  $('replyBarClose').onclick = () => setReplyTo(null);
+  $('oogiriAnswerBar').onclick = () => {
+    // お題メッセージへの返信として答える（お題がチャットに無いときは通常投稿でも回答になる）
+    if (oogiriPromptChat) setReplyTo(oogiriPromptChat);
+    else $('chatText').focus();
+  };
+  const RECENT_EMOJI_KEY = 'recentEmojisV1';
+  const RECENT_EMOJI_DEFAULT = ['👍', '👏', '😂', '❤️', '🎉', '🤔', '👀'];
+  function recentEmojis() {
+    try {
+      const list = JSON.parse(localStorage.getItem(RECENT_EMOJI_KEY) || '[]');
+      if (Array.isArray(list) && list.length) return list.slice(0, 7);
+    } catch (_) {}
+    return [...RECENT_EMOJI_DEFAULT];
+  }
+  function noteRecentEmoji(emoji) {
+    if (!emoji) return;
+    const list = [emoji, ...recentEmojis().filter(e => e !== emoji)].slice(0, 7);
+    try { localStorage.setItem(RECENT_EMOJI_KEY, JSON.stringify(list)); } catch (_) {}
+  }
+  let msgSheetEntry = null;
+  function closeMsgSheet() {
+    $('msgSheet').hidden = true;
+    $('msgSheetBackdrop').hidden = true;
+    msgSheetEntry = null;
+  }
+  function openMsgSheet(entry) {
+    msgSheetEntry = entry;
+    const row = $('msgSheetEmojis');
+    row.textContent = '';
+    for (const emoji of recentEmojis()) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      const m = /^<(a?):\w{2,32}:(\d{5,25})>$/.exec(emoji);
+      if (m) {
+        const img = document.createElement('img');
+        img.src = `https://cdn.discordapp.com/emojis/${m[2]}.${m[1] ? 'gif' : 'png'}?size=64`;
+        img.alt = emoji;
+        b.appendChild(img);
+      } else {
+        b.textContent = emoji;
+      }
+      b.setAttribute('aria-label', emoji);
+      b.onclick = () => { closeMsgSheet(); sendChat(emoji); };
+      row.appendChild(b);
+    }
+    $('msgSheetBackdrop').hidden = false;
+    $('msgSheet').hidden = false;
+  }
+  $('msgSheetBackdrop').onclick = closeMsgSheet;
+  $('msgSheetReply').onclick = () => {
+    const entry = msgSheetEntry;
+    closeMsgSheet();
+    if (entry) setReplyTo(entry);
+  };
+  $('msgSheetCopy').onclick = async () => {
+    const text = msgSheetEntry ? String(msgSheetEntry.text || '') : '';
+    closeMsgSheet();
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('コピーしました');
+    } catch (_) {
+      showToast('コピーできませんでした');
+    }
+  };
+  // 長押しでメニューを出す。スクロールし始めたら取り消す
+  let pressTimer = null, pressStart = null, pressEl = null;
+  function cancelPress() {
+    clearTimeout(pressTimer);
+    pressTimer = null; pressStart = null;
+    if (pressEl) pressEl.classList.remove('pressing');
+    pressEl = null;
+  }
+  $('chatMsgs').addEventListener('pointerdown', e => {
+    const wrap = e.target.closest ? e.target.closest('.chatMsg') : null;
+    if (!wrap || !wrap._entry) return;
+    cancelPress();
+    pressEl = wrap;
+    pressStart = { x: e.clientX, y: e.clientY };
+    pressTimer = setTimeout(() => {
+      wrap.classList.add('pressing');
+      if (navigator.vibrate) navigator.vibrate(10);
+      openMsgSheet(wrap._entry);
+      setTimeout(() => wrap.classList.remove('pressing'), 200);
+    }, 450);
+  });
+  $('chatMsgs').addEventListener('pointermove', e => {
+    if (!pressStart) return;
+    if (Math.abs(e.clientX - pressStart.x) > 10 || Math.abs(e.clientY - pressStart.y) > 10) cancelPress();
+  }, { passive: true });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
+    $('chatMsgs').addEventListener(ev, cancelPress);
+  }
+  $('chatMsgs').addEventListener('contextmenu', e => {
+    if (e.target.closest && e.target.closest('.chatMsg')) e.preventDefault();
+  });
 
   // ---- 絵文字パネル：入力バーの下からスライドアップするボトムシート ----
   // タップした絵文字をそのまま送信する（絵文字1文字なのでリアクションとして数える）
@@ -2140,7 +2325,16 @@
   });
   // クイズの選択肢を押して答える（β版のみ）
   document.querySelectorAll('.quizOption').forEach((el, i) => {
-    el.addEventListener('click', () => { if (betaOn) stageAction({ action: 'quiz_answer', index: i }); });
+    el.addEventListener('click', async () => {
+      if (!betaOn || !quizOn || myQuizChoice !== null) return;
+      myQuizChoice = i;   // 自分の選択はすぐ黄色く光らせる（選び直しはできない）
+      if (quizView) renderQuiz(quizView.meta, null);
+      const j = await stageAction({ action: 'quiz_answer', index: i });
+      if (!j || j.selected !== i) {   // 受け付けられなかったら戻す
+        myQuizChoice = null;
+        if (quizView && quizOn) renderQuiz(quizView.meta, null);
+      }
+    });
   });
   let pollShownKey = null;
   function renderPoll(poll) {
@@ -2278,18 +2472,19 @@
     return lines;
   }
   // ミリオネア風の青いバー（六角形＋グラデーション＋水色の枠と横線）
-  function drawQuizBar(x, y, w, h, correct) {
+  function drawQuizBar(x, y, w, h, state) {   // state: 'correct' 緑 / 'wrong' 赤 / 'selected' 黄 / null 青
     const cut = h * 0.55;
     const grad = cpCtx.createLinearGradient(0, y, 0, y + h);
-    if (correct) { grad.addColorStop(0, '#2fae4e'); grad.addColorStop(.5, '#14702e'); grad.addColorStop(1, '#0a4a1e'); }
-    else { grad.addColorStop(0, '#1a3fae'); grad.addColorStop(.45, '#0a1e6e'); grad.addColorStop(1, '#06124a'); }
+    const stops = { correct: ['#2fae4e', '#14702e', '#0a4a1e'], wrong: ['#c62828', '#7f1414', '#4d0a0a'],
+      selected: ['#d9a514', '#8a6408', '#5c4304'] }[state] || ['#1a3fae', '#0a1e6e', '#06124a'];
+    grad.addColorStop(0, stops[0]); grad.addColorStop(.5, stops[1]); grad.addColorStop(1, stops[2]);
     cpCtx.beginPath();
     cpCtx.moveTo(x + cut, y); cpCtx.lineTo(x + w - cut, y); cpCtx.lineTo(x + w, y + h / 2);
     cpCtx.lineTo(x + w - cut, y + h); cpCtx.lineTo(x + cut, y + h); cpCtx.lineTo(x, y + h / 2);
     cpCtx.closePath();
     cpCtx.fillStyle = grad; cpCtx.fill();
-    cpCtx.strokeStyle = correct ? '#8dffab' : '#5db9ff'; cpCtx.lineWidth = 2; cpCtx.stroke();
-    cpCtx.strokeStyle = '#5db9ff'; cpCtx.lineWidth = 2;
+    cpCtx.strokeStyle = { correct: '#8dffab', wrong: '#ff8a80', selected: '#ffe27a' }[state] || '#5db9ff'; cpCtx.lineWidth = 3; cpCtx.stroke();
+    cpCtx.strokeStyle = '#5db9ff'; cpCtx.lineWidth = 3;
     cpCtx.beginPath();
     cpCtx.moveTo(Math.max(0, x - 46), y + h / 2); cpCtx.lineTo(x, y + h / 2);
     cpCtx.moveTo(x + w, y + h / 2); cpCtx.lineTo(Math.min(CP_W, x + w + 46), y + h / 2);
@@ -2314,14 +2509,14 @@
     const whyLines = why ? wrapLines(why, bw * 0.9) : [];
     const whyH = whyLines.length ? whyLines.length * 24 + 6 : 0;
     let y = CP_H - CP_H * 0.035 - (qH + 10 + oH * 2 + 8 + whyH);
-    drawQuizBar(bx, y, bw, qH, false);
+    drawQuizBar(bx, y, bw, qH, null);
     cpCtx.fillStyle = '#fff'; cpCtx.textAlign = 'center'; cpCtx.font = '700 25px sans-serif';
     qLines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, y + qH / 2 + (i - (qLines.length - 1) / 2) * 32));
     y += qH + 10;
     const labels = ['A:', 'B:', 'C:', 'D:'];
     for (let i = 0; i < 4; i++) {
       const ox = bx + (i % 2) * (ow + 22), oy = y + Math.floor(i / 2) * (oH + 8);
-      drawQuizBar(ox, oy, ow, oH, answer === i);
+      drawQuizBar(ox, oy, ow, oH, answer != null ? (answer === i ? 'correct' : 'wrong') : (myQuizChoice === i ? 'selected' : null));
       cpCtx.textAlign = 'left'; cpCtx.font = '700 20px sans-serif';
       cpCtx.fillStyle = '#ffb84d';
       cpCtx.fillText(labels[i], ox + ow * 0.14, oy + oH / 2);
@@ -2344,9 +2539,9 @@
     cpCtx.textAlign = 'center'; cpCtx.textBaseline = 'middle';
     cpCtx.fillStyle = '#5a4614'; cpCtx.font = '700 26px sans-serif';
     cpCtx.fillText('お題', CP_W / 2, CP_H * 0.178);
-    cpCtx.fillStyle = '#1a1a1a'; cpCtx.font = '700 27px sans-serif';
-    const lines = wrapLines($('oogiriPrompt').textContent || '', CP_W * 0.58);
-    lines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, CP_H * 0.27 + 20 + i * 40));
+    cpCtx.fillStyle = '#1a1a1a'; cpCtx.font = '700 32px sans-serif';
+    const lines = wrapLines($('oogiriPrompt').textContent || '', CP_W * 0.54);
+    lines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, CP_H * 0.255 + 24 + i * 46));
   }
   function drawCanvasFrame() {
     cpCtx.fillStyle = '#000'; cpCtx.fillRect(0, 0, CP_W, CP_H);

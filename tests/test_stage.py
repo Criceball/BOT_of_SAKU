@@ -2,7 +2,7 @@ import random
 import unittest
 
 from services import stage
-from services.stage import Stage, StageError, parse_oogiri, parse_quiz_csv
+from services.stage import Stage, StageError, oogiri_plain, parse_oogiri, parse_quiz_csv
 
 ITEMS = [{"q": "Q", "options": ["a", "b", "c", "d"], "answer": 1, "why": "why"}]
 
@@ -112,6 +112,14 @@ class PromptTest(unittest.TestCase):
     def test_parse_oogiri_lines(self):
         self.assertEqual(parse_oogiri("お題A\n\n お題B \n"), ["お題A", "お題B"])
 
+    def test_parse_oogiri_newline_marker(self):
+        # oogiri.txt の \n は表示用の改行。読み上げ・投稿では取り除く
+        items = parse_oogiri(r"櫻井が図書室で本を探す\n案内ロボットを作りました。\n最初に案内した本とは何？" + "\n")
+        self.assertEqual(items, ["櫻井が図書室で本を探す\n案内ロボットを作りました。\n最初に案内した本とは何？"])
+        self.assertEqual(oogiri_plain(items[0]),
+                         "櫻井が図書室で本を探す案内ロボットを作りました。最初に案内した本とは何？")
+        self.assertEqual(oogiri_plain(r"改行\n記号"), "改行記号")
+
     def test_quiz_needs_items(self):
         with self.assertRaises(StageError):
             Stage().start_quiz(0, [])
@@ -131,11 +139,12 @@ class ViewTest(unittest.TestCase):
     def test_quiz_view_hides_answer(self):
         s = Stage()
         self.assertIsNone(s.quiz_view(0))
-        s.start_quiz(0, ITEMS)
-        view = s.quiz_view(10)
+        s.start_quiz(0, ITEMS)   # 制限時間は10秒
+        view = s.quiz_view(4)
         self.assertEqual(view["q"], "Q")
         self.assertEqual(view["options"], ["a", "b", "c", "d"])
-        self.assertEqual(view["ends_in"], 50)
+        self.assertEqual(view["ends_in"], 6)
+        self.assertEqual(view["duration"], 10)
         self.assertNotIn("answer", view)
         self.assertNotIn("why", view)
         self.assertIsNone(s.quiz_view(999))   # 時間切れ後は出さない
@@ -144,7 +153,10 @@ class ViewTest(unittest.TestCase):
         s = Stage()
         self.assertIsNone(s.oogiri_view(0))
         s.start_oogiri(0, ["お題"])
-        self.assertEqual(s.oogiri_view(20), {"prompt": "お題", "ends_in": 100})
+        view = s.oogiri_view(20)
+        self.assertEqual(view["prompt"], "お題")
+        self.assertEqual(view["ends_in"], 100)
+        self.assertEqual(view["answered"], 0)
         self.assertIsNone(s.oogiri_view(999))
 
 

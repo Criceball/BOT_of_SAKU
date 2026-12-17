@@ -345,6 +345,7 @@ STATIC_FILES = {
     "activity.js": "text/javascript",
 }
 VENDOR_FILES = {
+    "figtree.css": "text/css",
     "comment-core-library.css": "text/css",
     "CommentCoreLibrary.min.js": "text/javascript",
     "danmaku.canvas.min.js": "text/javascript",
@@ -547,12 +548,32 @@ def ai_display_name() -> str:
 
 
 def chat_add(name: str, text: str, avatar=None, app: bool = False, src: str = "web",
-             color=None, discord_id=None, at: float | None = None) -> dict:
+             color=None, discord_id=None, at: float | None = None, reply_to=None) -> dict:
     if app and avatar is None:
         avatar = BOT_IDENTITY["avatar"]   # bot の発言は、bot と同じアイコンで出す
     return chat_buffer.add(name, text, time.time() if at is None else at,
                            avatar=avatar, app=app, src=src, color=color,
-                           discord_id=discord_id)
+                           discord_id=discord_id, reply_to=reply_to)
+
+
+def reply_quote(entry: dict | None) -> dict | None:
+    """チャット1件を、返信の引用表示用にする。"""
+    if not entry:
+        return None
+    return {"id": entry.get("id"), "discord_id": entry.get("discord_id"),
+            "name": entry.get("name"), "text": entry.get("text")}
+
+
+def find_reply_target(data: dict) -> dict | None:
+    """投稿データの返信先（サイト側IDか Discord ID）を、実在する発言だけに絞る。"""
+    try:
+        entry_id = int(data.get("reply_to_id")) if data.get("reply_to_id") is not None else None
+    except (TypeError, ValueError):
+        entry_id = None
+    discord_id = str(data.get("reply_to_discord_id") or "")
+    if entry_id is None and not discord_id.isdigit():
+        return None
+    return chat_buffer.find(entry_id, discord_id if discord_id.isdigit() else None)
 
 
 # Discord サーバーのカスタム絵文字（起動時に bot が入れる。リクエストごとに API は叩かない）
@@ -587,17 +608,34 @@ async def guild_emojis(request: web.Request) -> web.Response:
     return web.json_response({"emojis": GUILD_EMOJIS})
 
 
-async def post_to_discord(name: str, text: str, avatar=None) -> str:
-    """Web 投稿を同期チャンネルへ出す。戻り値は使った経路（webhook / bot / none）。"""
+async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=None):
+    """Web 投稿を同期チャンネルへ出す。戻り値は Discord メッセージID（無ければ None）。
+
+    返信のときは bot 経由で本物の返信として出す（Webhook では返信にできない）。
+    bot がいない環境では、引用を付けた通常投稿に落とす。
+    """
+    if reply_discord_id:
+        send_reply = discord_bridge.get("post_reply")
+        if send_reply:
+            try:
+                sent_id = await send_reply(name, text, str(reply_discord_id))
+                if sent_id:
+                    return sent_id
+            except Exception as e:
+                print(f"[同期] 返信の投稿に失敗しました: {e!r}", flush=True)
+        target = chat_buffer.find(discord_id=str(reply_discord_id))
+        if target:
+            text = f"> {target['name']}：{target['text'][:80]}\n{text}"
     if DISCORD_WEBHOOK_URL:
         payload = chat_sync.webhook_payload(name, text, avatar)
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.post(DISCORD_WEBHOOK_URL, params={"wait": "true"}, json=payload) as resp:
                     if resp.status in (200, 204):
-                        if resp.status == 200:
-                            note_own_post((await resp.json()).get("id"))
-                        return "webhook"
+                        sent_id = (await resp.json()).get("id") if resp.status == 200 else None
+                        if sent_id:
+                            note_own_post(sent_id)
+                        return sent_id
                     print(f"[同期] Webhook 投稿に失敗しました: {resp.status}", flush=True)
         except Exception as e:
             print(f"[同期] Webhook 投稿に失敗しました: {e!r}", flush=True)
@@ -605,11 +643,29 @@ async def post_to_discord(name: str, text: str, avatar=None) -> str:
     send = discord_bridge.get("post_user")
     if send:
         try:
-            if await send(chat_sync.format_bot_post(name, text)):
-                return "bot"
+            sent_id = await send(chat_sync.format_bot_post(name, text))
+            if sent_id:
+                return sent_id if isinstance(sent_id, (int, str)) else True
         except Exception as e:
             print(f"[同期] bot 経由の投稿に失敗しました: {e!r}", flush=True)
-    return "none"
+    return None
+
+
+def post_to_discord_later(name: str, text: str, avatar=None, entry: dict | None = None,
+                          reply_discord_id=None) -> asyncio.Task:
+    """同期チャンネルへの投稿を後ろで進め、終わったら発言に Discord ID を付ける。
+
+    ID が付くと、その発言への返信を Discord 側でも本物の返信にできる。
+    """
+    async def run():
+        sent_id = await post_to_discord(name, text, avatar, reply_discord_id)
+        if entry is not None and sent_id and str(sent_id).isdigit():
+            entry["discord_id"] = str(sent_id)
+        return sent_id
+    task = asyncio.create_task(run())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
 
 
 async def announce_to_discord(text: str) -> None:
@@ -704,7 +760,8 @@ async def beta_join(request: web.Request) -> web.Response:
         data = {}
     if not isinstance(data, dict):
         data = {}
-    name, _avatar, _key = poster_identity(request, data)
+    name, _avatar, _key, _color = await poster_identity_async(request, data)
+    stage_state.note_presence(_key, name, time.time())
     greeting = stage_greet(name)
     chat = chat_buffer.snapshot()[-1] if greeting else None
     return web.json_response({"ok": True, "greeting": greeting, "chat": chat})
@@ -747,8 +804,20 @@ def stage_comment(name: str, text: str) -> None:
 
 def bot_say(text: str, kind: str = "bot", meta: dict | None = None) -> dict:
     """Discord に bot が書いた文を、サイトでも読み上げ、チャット一覧にも出す。"""
-    chat_add(ai_display_name(), text, app=True, src="discord")
-    return stage_event(kind, text, meta, speak=True)
+    chat = chat_add(ai_display_name(), text, app=True, src="discord")
+    entry = stage_event(kind, text, meta, speak=True)
+    entry["chat"] = chat   # 大喜利のお題など、返信先にしたい発言を呼び出し側が使えるように
+    return entry
+
+
+def set_oogiri_prompt_chat(chat: dict | None, discord_id=None) -> None:
+    """大喜利のお題メッセージを覚える（アプリ側の「お題に返信」導線用）。"""
+    if not stage_state.oogiri:
+        return
+    if chat:
+        if discord_id:
+            chat["discord_id"] = str(discord_id)
+        stage_state.oogiri["prompt_chat"] = reply_quote(chat)
 
 
 async def stage_judge_oogiri(prompt: str, answers: list[dict]) -> int | None:
@@ -756,7 +825,7 @@ async def stage_judge_oogiri(prompt: str, answers: list[dict]) -> int | None:
     lines = "\n".join(f"{i}: {a['text']}" for i, a in enumerate(answers))
     messages = [
         {"role": "system", "content": "大喜利の採点係です。お題に対して一番面白い回答を選び、その番号だけを半角数字で答えてください。"},
-        {"role": "user", "content": f"お題：{prompt}\n回答：\n{lines}"},
+        {"role": "user", "content": f"お題：{stage_service.oogiri_plain(prompt)}\n回答：\n{lines}"},
     ]
     model = model_budget.pick(WEB_CHAIN)
     completion = await asyncio.to_thread(lambda: groq_client.chat.completions.create(
@@ -773,12 +842,12 @@ def _safe(text: str) -> str:
     return text.replace("<", "＜").replace(">", "＞")
 
 
-def beta_add(speaker: str, text: str, sentences: list | None = None, avatar=None, color=None) -> dict:
+def beta_add(speaker: str, text: str, sentences: list | None = None, avatar=None, color=None, reply_to=None) -> dict:
     entry = {"id": beta["next_id"], "speaker": speaker, "text": text, "sentences": sentences}
     if speaker == "AI":
         entry["chat"] = chat_add(ai_display_name(), text, app=True, src="ai")
     elif speaker:
-        entry["chat"] = chat_add(speaker, text, avatar=avatar, src="chat", color=color)
+        entry["chat"] = chat_add(speaker, text, avatar=avatar, src="chat", color=color, reply_to=reply_to)
     beta["next_id"] += 1
     beta["log"].append(entry)
     del beta["log"][:-BETA_LOG_LIMIT]
@@ -795,16 +864,16 @@ def discord_force_crazy() -> bool:
         return False
 
 
-async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None) -> dict:
+async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None) -> dict:
     # 返事を作っている間は、フィードに入力中インジケーターを出す。失敗しても必ず消す
     _beta_typing_start()
     try:
-        return await _beta_reply(name, text, crazy, avatar=avatar, color=color)
+        return await _beta_reply(name, text, crazy, avatar=avatar, color=color, reply_to=reply_to)
     finally:
         _beta_typing_stop()
 
 
-async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None) -> dict:
+async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     crazy = crazy or discord_force_crazy()
     now = time.time()
@@ -814,7 +883,7 @@ async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, a
         stage_state.calm(text, now)   # 「落ち着いて」「本物」などで、ゲージが下がる
     crazy = crazy or stage_state.is_crazy(now)   # 狂気状態の間は、ずっと狂って話す
     rough = stage_state.rough(now)
-    user_entry = beta_add(name, text, avatar=avatar, color=color) if name else None
+    user_entry = beta_add(name, text, avatar=avatar, color=color, reply_to=reply_to) if name else None
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
     ask = "次の発言に、AI として返事をしてください。" if user_entry else "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
@@ -887,6 +956,14 @@ async def beta_feed(request: web.Request) -> web.Response:
     # 新しい発言を返す。since が -1 のときは、今までの分は読まずに、いまの番号だけを返す
     # 舞台の出来事（リアクション・投票など）も一緒に返す。stage_since がその番号
     beta["seen"] = time.time()
+    # 舞台にいる人の記録（クイズ・大喜利の「全員」判定用）。
+    # ログイン時は Discord ID、未ログイン時は接続元で数える。
+    _ident = identity_from_request(request)
+    if _ident:
+        stage_state.note_presence(f"discord:{_ident['id']}", _ident["name"], time.time())
+    else:
+        stage_state.note_presence(f"web:{client_id(request)}",
+                                  request.query.get("name", ""), time.time())
     try:
         since = int(request.query.get("since", "-1"))
         stage_since = int(request.query.get("stage_since", "-1"))
@@ -947,79 +1024,180 @@ def identity_from_request(request: web.Request) -> dict | None:
     if not body:
         return None
     return {"id": str(body.get("id", "")), "name": chat_sync.clean_name(body.get("name")),
-            "avatar": chat_sync.safe_avatar_url(body.get("avatar"))}
+            "avatar": chat_sync.safe_avatar_url(body.get("avatar")),
+            "color": chat_sync.safe_color(body.get("color"))}
 
 
-def poster_identity(request: web.Request, data: dict) -> tuple[str, str | None, str]:
-    """投稿者の (表示名, アイコンURL, 利用者キー)。ログイン時はクライアントの名前を使わない。"""
+def poster_identity(request: web.Request, data: dict) -> tuple[str, str | None, str, str | None]:
+    """投稿者の (表示名, アイコンURL, 利用者キー, 役職色)。ログイン時はクライアントの名前を使わない。"""
     identity = identity_from_request(request)
     if identity:
-        return identity["name"], identity["avatar"], f"discord:{identity['id']}"
+        return identity["name"], identity["avatar"], f"discord:{identity['id']}", identity.get("color")
     name = chat_sync.clean_name(data.get("name"))
-    return name, None, f"web:{client_id(request)}"
+    return name, None, f"web:{client_id(request)}", None
 
 
-async def start_quiz_from_web() -> None:
+async def enrich_identity(identity: dict | None) -> dict | None:
+    """ログイン情報へ、同期サーバーでの名前・役職色・アイコンを反映する。
+
+    Discord ログインだけでは全体名しか分からず、サーバーニックネームと
+    役職色がサイトに出ない。bot が登録した橋渡しでメンバーを引き直す。
+    引けない環境（bot 未接続・メンバーでない）では元のまま返す。
+    """
+    if not identity:
+        return identity
+    resolve = discord_bridge.get("resolve_member")
+    if not resolve or not identity.get("id"):
+        return identity
+    try:
+        resolved = await resolve(identity["id"])
+    except Exception:
+        resolved = None
+    if not resolved:
+        return identity
+    merged = chat_sync.merge_identity(identity, resolved)
+    merged["id"] = identity["id"]
+    return merged
+
+
+async def poster_identity_async(request: web.Request, data: dict):
+    """poster_identity のサーバー名・役職色つき版。"""
+    identity = await enrich_identity(identity_from_request(request))
+    if identity:
+        return identity["name"], identity["avatar"], f"discord:{identity['id']}", identity.get("color")
+    name = chat_sync.clean_name(data.get("name"))
+    return name, None, f"web:{client_id(request)}", None
+
+
+def quiz_result_text(quiz: dict, reason: str) -> str:
+    """クイズ終了後の櫻井のメッセージ（正解・解説・正解者は終了後にだけ出す）。"""
+    right = quiz["answer"]
+    result = stage_state.quiz_result(quiz)
+    head = "全員選択しましたね〜。" if reason == "all" else "時間切れですよ〜。"
+    text = f"{head}正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}"
+    if result["correct_names"]:
+        text += f" 正解は{'、'.join(result['correct_names'])}さんですよ〜！"
+    elif result["answered"]:
+        text += " 正解者はいませんでしたね〜。"
+    return text
+
+
+def quiz_finish_meta(quiz: dict, reason: str) -> dict:
+    result = stage_state.quiz_result(quiz)
+    return {"on": False, "q": quiz["q"], "options": quiz["options"],
+            "answer": quiz["answer"], "why": quiz["why"], "reason": reason, **result}
+
+
+async def start_quiz_from_web(user_key: str | None = None) -> None:
     """クイズ開始。bot がいれば同期チャンネルで、無ければサイト内だけで出題する。"""
     start = discord_bridge.get("start_quiz")
-    if start and await start():
+    if start and await start(user_key):
         return
     items = stage_service.parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
-    quiz = stage_state.start_quiz(time.time(), items)
+    now = time.time()
+    quiz = stage_state.start_quiz(now, items,
+                                  participants=stage_state.participants(now, [user_key]))
     spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
     bot_say(f"クイズですよ〜。{quiz['q']} {spoken}")
-    stage_event("quiz", "", {"on": True, "q": quiz["q"], "options": quiz["options"],
-                             "ends_in": max(0, round(quiz["ends_at"] - time.time()))})
+    stage_event("quiz", "", {"on": True, **stage_state.quiz_view(time.time())})
     asyncio.create_task(_finish_quiz_local(quiz["ends_at"] - time.time()))
+
+
+async def finish_quiz_now(reason: str = "time") -> bool:
+    """クイズを終わらせて結果を出す。bot 経由で始めた分は bot 側に任せる（二重発表防止）。"""
+    finish = discord_bridge.get("finish_quiz")
+    if finish:
+        return bool(await finish(reason))
+    return await _finish_quiz_now_local(reason)
+
+
+async def _finish_quiz_now_local(reason: str = "time") -> bool:
+    quiz = stage_state.end_quiz(time.time())
+    if not quiz:
+        return False
+    stage_event("quiz", "", quiz_finish_meta(quiz, reason))
+    text = quiz_result_text(quiz, reason)
+    bot_say(text)
+    await announce_to_discord(text)
+    return True
 
 
 async def _finish_quiz_local(delay: float) -> None:
     await asyncio.sleep(max(delay, 0))
-    quiz = stage_state.end_quiz(time.time())
-    if not quiz:
-        return
-    right = quiz["answer"]
-    stage_event("quiz", "", {"on": False, "q": quiz["q"], "options": quiz["options"],
-                             "answer": right, "why": quiz["why"]})
-    text = f"時間切れですよ〜。正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}"
-    bot_say(text)
-    await announce_to_discord(text)
+    # 全員選択で既に終わっていたら、end_quiz が None を返して何もしない
+    if stage_state.quiz:
+        await _finish_quiz_now_local("time")
 
 
-async def start_oogiri_from_web() -> None:
+def maybe_finish_quiz_early() -> None:
+    """全員が選択済みなら、制限時間を待たずに終了させる。"""
+    if stage_state.quiz_all_answered(time.time()):
+        task = asyncio.create_task(finish_quiz_now("all"))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+
+async def start_oogiri_from_web(user_key: str | None = None) -> None:
     start = discord_bridge.get("start_oogiri")
-    if start and await start():
+    if start and await start(user_key):
         return
     items = stage_service.parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
-    oogiri = stage_state.start_oogiri(time.time(), items)
-    bot_say(f"大喜利ですよ〜。お題は、{oogiri['prompt']}")
-    stage_event("oogiri", "", {"on": True, "prompt": oogiri["prompt"],
-                               "ends_in": max(0, round(oogiri["ends_at"] - time.time()))})
+    now = time.time()
+    oogiri = stage_state.start_oogiri(now, items,
+                                      participants=stage_state.participants(now, [user_key]))
+    said = bot_say(f"大喜利ですよ〜。お題は、{stage_service.oogiri_plain(oogiri['prompt'])}")
+    set_oogiri_prompt_chat(said.get("chat"))
+    stage_event("oogiri", "", {"on": True, **stage_state.oogiri_view(time.time())})
     asyncio.create_task(_finish_oogiri_local(oogiri["ends_at"] - time.time()))
+
+
+async def finish_oogiri_now(reason: str = "time") -> bool:
+    """大喜利を終わらせて採点・発表する。bot 経由で始めた分は bot 側に任せる。"""
+    finish = discord_bridge.get("finish_oogiri")
+    if finish:
+        return bool(await finish(reason))
+    return await _finish_oogiri_now_local(reason)
+
+
+async def oogiri_result_text(oogiri: dict) -> str:
+    answers = list(oogiri["answers"].values())
+    if not answers:
+        return "回答はありませんでしたね〜。"
+    best = None
+    if len(answers) > 1:
+        try:
+            best = await stage_judge_oogiri(oogiri["prompt"], answers)
+        except Exception as e:
+            print(f"[大喜利] 採点できませんでした: {e!r}", flush=True)
+    if best is None:
+        best = random.randrange(len(answers))
+    a = answers[best]
+    return f"一番良かった回答は、{a['name']}さんの「{a['text']}」ですよ〜！"
+
+
+async def _finish_oogiri_now_local(reason: str = "time") -> bool:
+    oogiri = stage_state.end_oogiri()
+    if not oogiri:
+        return False
+    stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"], "reason": reason})
+    text = await oogiri_result_text(oogiri)
+    bot_say(text)
+    await announce_to_discord(text)
+    return True
 
 
 async def _finish_oogiri_local(delay: float) -> None:
     await asyncio.sleep(max(delay, 0))
-    oogiri = stage_state.end_oogiri()
-    if not oogiri:
-        return
-    stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"]})
-    answers = list(oogiri["answers"].values())
-    if not answers:
-        text = "回答はありませんでしたね〜。"
-    else:
-        best = None
-        if len(answers) > 1:
-            try:
-                best = await stage_judge_oogiri(oogiri["prompt"], answers)
-            except Exception as e:
-                print(f"[大喜利] 採点できませんでした: {e!r}", flush=True)
-        if best is None:
-            best = random.randrange(len(answers))
-        a = answers[best]
-        text = f"一番良かった回答は、{a['name']}さんの「{a['text']}」ですよ〜！"
-    bot_say(text)
-    await announce_to_discord(text)
+    if stage_state.oogiri:
+        await _finish_oogiri_now_local("time")
+
+
+def maybe_finish_oogiri_early() -> None:
+    """全員が回答済みなら、制限時間を待たずに終了させる。"""
+    if stage_state.oogiri_all_answered(time.time()):
+        task = asyncio.create_task(finish_oogiri_now("all"))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
 
 
 async def start_poll_from_web(question: str, options: list) -> dict:
@@ -1058,7 +1236,10 @@ async def beta_post(request: web.Request) -> web.Response:
     text = chat_sync.clean_text(data.get("text"), chat_sync.TEXT_LIMIT)
     if not text:
         return json_error("入力が空です", 400)
-    name, avatar, user_key = poster_identity(request, data)
+    name, avatar, user_key, color = await poster_identity_async(request, data)
+    stage_state.note_presence(user_key, name, time.time())
+    reply_target = find_reply_target(data)
+    reply_to = reply_quote(reply_target)
     if chat_sync.is_private(text):
         return web.json_response({"ok": True, "shared": False})
 
@@ -1096,33 +1277,37 @@ async def beta_post(request: web.Request) -> web.Response:
     # 舞台のコマンド
     vote = chat_sync.parse_vote_command(text)
     if vote or text in ("!クイズ", "！クイズ", "!大喜利", "！大喜利"):
-        entry = chat_add(name, text, avatar=avatar, src="web")
-        post_task = asyncio.create_task(post_to_discord(name, text, avatar))
+        entry = chat_add(name, text, avatar=avatar, color=color, src="web")
+        post_to_discord_later(name, text, avatar, entry=entry)
         try:
             if vote:
                 await start_poll_from_web(*vote)
             elif "クイズ" in text:
-                await start_quiz_from_web()
+                await start_quiz_from_web(user_key)
             else:
-                await start_oogiri_from_web()
+                await start_oogiri_from_web(user_key)
         except stage_service.StageError as e:
             return json_error(str(e), 409)
-        finally:
-            _background_tasks.add(post_task)
-            post_task.add_done_callback(_background_tasks.discard)
         # 舞台の今の様子も返す（次のポーリングを待たずにクイズ等を出せる）
         return web.json_response({"ok": True, "kind": "command", "chat": entry,
                                   "stage": stage_snapshot()})
 
-    # 大喜利の受付中は、投稿を回答として集める（AI は返事しない）
+    # 大喜利の受付中は、投稿を回答として集める（AI は返事しない）。
+    # お題への返信の形にし、Discord 側でもお題メッセージへの返信として出す。
+    # 返信先が指定されていなくても、お題に付けた回答として扱う。
     if stage_state.oogiri_view(time.time()):
-        entry = chat_add(name, text, avatar=avatar, src="web")
-        stage_state.submit_oogiri(user_key, name, text, time.time())
+        prompt_chat = (stage_state.oogiri or {}).get("prompt_chat")
+        if not reply_to and prompt_chat:
+            reply_to = prompt_chat
+        entry = chat_add(name, text, avatar=avatar, color=color, src="web", reply_to=reply_to)
+        accepted = stage_state.submit_oogiri(user_key, name, text, time.time())
         stage_comment(name, text)
-        task = asyncio.create_task(post_to_discord(name, text, avatar))
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
-        return web.json_response({"ok": True, "kind": "oogiri_answer", "chat": entry})
+        post_to_discord_later(name, text, avatar, entry=entry,
+                              reply_discord_id=(reply_to or {}).get("discord_id"))
+        if accepted:
+            maybe_finish_oogiri_early()   # 全員回答なら制限時間を待たずに終了
+        return web.json_response({"ok": True, "kind": "oogiri_answer", "chat": entry,
+                                  "accepted": accepted, "stage": stage_snapshot()})
 
     # 通常の発言：同期チャンネルへ出し、櫻井が反応して、返事も同期チャンネルへ書く
     if len(text) > MAX_CHAT_CHARS:
@@ -1136,17 +1321,24 @@ async def beta_post(request: web.Request) -> web.Response:
         announce_later(greeting)
     # 同期チャンネルへの投稿は返事の生成と並行に行う（直列に待つと、
     # Webhook が遅いときに画面の応答まで遅れて無反応に見える）
-    post_task = asyncio.create_task(post_to_discord(name, text, avatar))
+    post_task = post_to_discord_later(name, text, avatar,
+                                      reply_discord_id=(reply_to or {}).get("discord_id"))
     stage_comment(name, text)   # 弾幕にも流す
     try:
-        entry = await beta_reply(name, text, is_crazy(text), avatar=avatar)
+        entry = await beta_reply(name, text, is_crazy(text), avatar=avatar, color=color,
+                                 reply_to=reply_to)
     except Exception as e:
         if not request.get("unlimited"):
             web_usage[(client_id(request), today())] -= 1
         return json_error(f"AIとの通信に失敗しました: {e}", 502)
     finally:
-        _background_tasks.add(post_task)
-        post_task.add_done_callback(_background_tasks.discard)
+        pass   # post_task は post_to_discord_later が管理する
+    # Discord へ出した自分の発言のIDを、チャット側にも付ける（返信先にできるように）
+    user_chat = entry.get("user_chat")
+    if user_chat and post_task.done() and not post_task.cancelled():
+        sent_id = post_task.result()
+        if sent_id and str(sent_id).isdigit():
+            user_chat["discord_id"] = str(sent_id)
     announce_later(entry["text"])
     return web.json_response({
         "ok": True, "kind": "chat", "id": entry["id"], "reply": entry["text"],
@@ -1161,7 +1353,8 @@ async def stage_action(request: web.Request) -> web.Response:
     """＋メニューと絵文字ボタンからの舞台操作。"""
     data = await request.json()
     action = str(data.get("action", ""))
-    name, avatar, user_key = poster_identity(request, data)
+    name, avatar, user_key, color = await poster_identity_async(request, data)
+    stage_state.note_presence(user_key, name, time.time())
     # リアクションは連打が前提なので別枠（超えた分は429にせず間引く）
     if action == "react":
         if not reaction_limiter.allow(user_key, time.time()):
@@ -1181,10 +1374,10 @@ async def stage_action(request: web.Request) -> web.Response:
             return web.json_response({"ok": True, "gauge": result["gauge"], "chat": chat,
                                       "stage": stage_snapshot(), "superchat": result})
         if action == "quiz":
-            await start_quiz_from_web()
+            await start_quiz_from_web(user_key)
             return web.json_response({"ok": True, "stage": stage_snapshot()})
         if action == "oogiri":
-            await start_oogiri_from_web()
+            await start_oogiri_from_web(user_key)
             return web.json_response({"ok": True, "stage": stage_snapshot()})
         if action == "poll":
             question = str(data.get("question", "")).strip()
@@ -1200,14 +1393,14 @@ async def stage_action(request: web.Request) -> web.Response:
             stage_event("poll", "", {"on": True, **view})
             return web.json_response({"ok": True, "poll": view})
         if action == "quiz_answer":
-            accepted = stage_state.answer_quiz(user_key, name, int(data.get("index", -1)), time.time())
+            index = int(data.get("index", -1))
+            accepted = stage_state.answer_quiz(user_key, name, index, time.time())
             if not accepted:
                 return json_error("答えは受け付けていませんね〜", 409)
-            ok = int(data["index"]) == stage_state.quiz["answer"]
-            text = f"{name}さん、{'正解ですよ〜' if ok else '残念でしたね〜'}。"
-            bot_say(text)
-            announce_later(text)
-            return web.json_response({"ok": True, "correct": ok})
+            # 正解かどうかは終了後にだけ出す（回答中に漏らさない）
+            maybe_finish_quiz_early()   # 全員選択なら制限時間を待たずに終了
+            return web.json_response({"ok": True, "selected": index,
+                                      "stage": stage_snapshot()})
     except stage_service.StageError as e:
         return json_error(str(e), 409)
     except (TypeError, ValueError):
@@ -1218,11 +1411,18 @@ async def stage_action(request: web.Request) -> web.Response:
 # ===== Discord ログイン（OAuth2、任意。アクセスキーは今まで通り必須） =====
 
 async def auth_config(request: web.Request) -> web.Response:
-    return web.json_response({"discord_login": oauth_enabled(), "guild": bool(DISCORD_GUILD_ID)})
+    guild_known = bool(DISCORD_GUILD_ID)
+    if not guild_known:
+        sync_guild_id = discord_bridge.get("sync_guild_id")
+        try:
+            guild_known = bool(sync_guild_id and sync_guild_id())
+        except Exception:
+            guild_known = False
+    return web.json_response({"discord_login": oauth_enabled(), "guild": guild_known})
 
 
 async def auth_me(request: web.Request) -> web.Response:
-    identity = identity_from_request(request)
+    identity = await enrich_identity(identity_from_request(request))
     return web.json_response({"identity": identity})
 
 
@@ -1230,7 +1430,7 @@ async def auth_discord_start(request: web.Request) -> web.Response:
     if not oauth_enabled():
         return json_error("Discordログインは設定されていません", 404)
     state = secrets.token_urlsafe(24)
-    scopes = "identify guilds.members.read" if DISCORD_GUILD_ID else "identify"
+    scopes = "identify guilds.members.read"   # サーバーでの名前を読むため
     params = {
         "client_id": DISCORD_CLIENT_ID,
         "redirect_uri": DISCORD_REDIRECT_URI,
@@ -1250,23 +1450,40 @@ async def _discord_profile(session, headers):
         if resp.status != 200:
             return None, json_error("Discordとの通信に失敗しました", 502)
         me = await resp.json()
-    if DISCORD_GUILD_ID:
-        url = f"https://discord.com/api/users/@me/guilds/{DISCORD_GUILD_ID}/member"
+    guild_id = DISCORD_GUILD_ID
+    if not guild_id:
+        sync_guild_id = discord_bridge.get("sync_guild_id")
+        try:
+            guild_id = str(sync_guild_id() or "") if sync_guild_id else ""
+        except Exception:
+            guild_id = ""
+    if guild_id:
+        url = f"https://discord.com/api/users/@me/guilds/{guild_id}/member"
         async with session.get(url, headers=headers) as resp:
             if resp.status != 200:
-                return None, json_error("部活サーバーのメンバーだけログインできます", 403)
-            member = await resp.json()
-            me["global_name"] = member.get("nick") or me.get("global_name")
+                # 環境変数で制限しているときだけ弾く。同期サーバーから
+                # 推測した場合は、引けなければ全体名のまま進める
+                if DISCORD_GUILD_ID:
+                    return None, json_error("部活サーバーのメンバーだけログインできます", 403)
+            else:
+                member = await resp.json()
+                # サーバーでの名前（ニックネーム）を全体名より優先する
+                me["global_name"] = member.get("nick") or me.get("global_name")
+                guild_avatar = chat_sync.guild_avatar_url(guild_id, me.get("id"), member.get("avatar"))
+                if guild_avatar:
+                    me["_avatar_url"] = guild_avatar
     return me, None
 
 
 def _discord_payload(me):
-    avatar = None
-    if me.get("avatar"):
+    avatar = me.get("_avatar_url")
+    if not avatar and me.get("avatar"):
         avatar = f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=128"
     return {"id": str(me.get("id", "")),
-            "name": chat_sync.clean_name(me.get("global_name") or me.get("username")),
-            "avatar": avatar}
+            "name": chat_sync.guild_display_name(
+                me.get("nick"), None, me.get("global_name"), me.get("username")),
+            "avatar": chat_sync.safe_avatar_url(avatar),
+            "color": chat_sync.safe_color(me.get("color"))}
 
 
 async def auth_discord_activity(request: web.Request) -> web.Response:
@@ -1296,7 +1513,7 @@ async def auth_discord_activity(request: web.Request) -> web.Response:
                 return err
     except aiohttp.ClientError:
         return json_error("Discordとの通信に失敗しました", 502)
-    payload = _discord_payload(me)
+    payload = await enrich_identity(_discord_payload(me))
     return web.json_response({
         "access_token": access_token,   # SDK の authenticate に渡す（アクティビティ内だけで使う）
         "session": chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time(), ttl=REMEMBER_TTL_SECONDS),
@@ -1330,7 +1547,7 @@ async def auth_discord_callback(request: web.Request) -> web.Response:
                 return err
     except aiohttp.ClientError:
         return json_error("Discordとの通信に失敗しました", 502)
-    payload = _discord_payload(me)
+    payload = await enrich_identity(_discord_payload(me))
     response = web.HTTPFound("/?discord=1")
     response.set_cookie("discord_session",
                         chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time(), ttl=REMEMBER_TTL_SECONDS),
