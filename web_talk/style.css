@@ -252,8 +252,8 @@
     height: calc(var(--cu)*18.8); padding: 0 calc(var(--cu)*5); box-sizing: border-box;
     border-radius: calc(var(--cu)*4.5); line-height: 1; margin-right: calc(var(--cu)*2); }
   .chatTime { color: #949399; font-family: "gg sans", "Figtree", Roboto, "Helvetica Neue", Arial, "Noto Sans JP", "Noto Sans CJK JP", sans-serif;
-    font-size: calc(var(--cu)*12.6); font-weight: 500; letter-spacing: -.02em; font-variant-numeric: proportional-nums;
-    display: inline-block; transform: translateY(calc(var(--cu)*2)) scaleX(.92); transform-origin: left center; }
+    font-size: calc(var(--cu)*11.8); font-weight: 500; letter-spacing: -.02em; font-variant-numeric: proportional-nums;
+    display: inline-block; transform: translateY(calc(var(--cu)*2.5)) scaleX(.88); transform-origin: left center; }
   .chatName.user .chatTime { margin-left: calc(var(--cu)*4); }
   .chatText { font-size: calc(var(--cu)*15.8); letter-spacing: -.03em; line-height: calc(var(--cu)*23.3); margin-top: calc(var(--cu)*1.5);
     word-break: break-word; color: #fff; white-space: pre-wrap; }
