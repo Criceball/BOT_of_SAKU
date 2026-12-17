@@ -853,9 +853,10 @@
       }
       // 再生の位置を細かく見て（約0.03秒ごと）、言葉の動画に切り替える
       // 言葉の動画は、言葉に反応した時から終わりまで一回だけ流し、終わったら基本の動画に戻る
+      show(base);   // 文の始めから、話している時の動画を流す
       const fired = new Set();
       let moodOn = false;
-      const back = () => { moodOn = false; shown = base; };
+      const back = () => { moodOn = false; shown = base; show(base); };
       const timer = setInterval(() => {
         const d = replyEl.duration;
         if (!isFinite(d) || d <= 0) return;
@@ -866,7 +867,7 @@
         if (hit && !fired.has(hit) && !moodOn) {
           fired.add(hit); moodOn = true; shown = hit.url;
           playVideo(hit.url, { once: true, speed: d, onEnd: back });
-        } else if (!hit && !moodOn && shown !== base) { shown = base; }
+        } else if (!hit && !moodOn && shown !== base) { shown = base; show(base); }
       }, 30);
       await new Promise(resolve => {
         resolvePlay = resolve;
@@ -999,7 +1000,7 @@
     $('betaSwitch').checked = on;
     $('room').classList.toggle('beta', on);
     $('chatPanel').hidden = !on;
-    $('gauge').hidden = !on;
+    $('gauge').hidden = true;   // バーは出さない（狂気の状態は内部で続ける）
     $('plusNormal').hidden = inActivity;
     if (!on) { $('room').classList.remove('show-settings'); $('subtitle').hidden = true; }
     if (on) { fitVisualViewport(); setTimeout(() => scrollChatBottom(false), 50); }
