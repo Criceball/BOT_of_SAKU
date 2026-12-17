@@ -53,7 +53,11 @@ def strip_dash(text):
 
 
 def is_private(text):
-    """「-」始まりは共有しない（同期チャンネルの既存ルールを Web 投稿にも適用する）。"""
+    """サイト入力欄の「-」始まりはどこにも共有しない。
+
+    Discord 側の「-」始まりは独り言として「-」を外してサイトに出す
+    （リアルタイムも履歴も同じ）ので、こちらは Web 投稿専用の判定。
+    """
     return str(text or "").strip().startswith(("-", "－"))
 
 
@@ -139,8 +143,8 @@ class ChatBuffer:
     def load_history(self, raw_entries):
         """Discord の履歴（古い順）を既存分と合わせて時刻順に並べ直す。
 
-        discord_id で重複排除し、「-」始まりと絵文字ちょうど1文字は
-        入れない。途中参加者の
+        discord_id で重複排除し、「-」始まり（独り言）はリアルタイム表示と
+        同じく「-」を外して残し、絵文字ちょうど1文字は入れない。途中参加者の
         スナップショットが履歴→新着の順になるよう id も振り直す
         （クライアント側は discord_id でも重複排除する）。
         戻り値は実際に入った履歴の件数。
@@ -156,8 +160,8 @@ class ChatBuffer:
         for raw in raw_entries or []:
             if not isinstance(raw, dict):
                 continue
-            text = clean_text(raw.get("text"), 1000)
-            if not text or is_private(text) or is_emoji_only(text):
+            text = clean_text(strip_dash(raw.get("text")), 1000)
+            if not text or is_emoji_only(text):
                 continue
             did = str(raw.get("discord_id") or "") or None
             key = ("discord", did) if did else ("hist", raw.get("at"), raw.get("name"), text)

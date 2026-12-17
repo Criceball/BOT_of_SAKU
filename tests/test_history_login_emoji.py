@@ -10,18 +10,22 @@ from services.chat_sync import ChatBuffer
 
 
 class HistoryTest(unittest.TestCase):
-    def test_load_history_orders_and_excludes_private(self):
+    def test_load_history_orders_and_keeps_dash_stripped(self):
+        # 「-」始まり（独り言）は除外せず、リアルタイム表示と同じく
+        # 「-」を外した本文で履歴に残す
         buf = ChatBuffer()
         added = buf.load_history([
             {"discord_id": "2", "name": "B", "text": "2番目", "at": 200},
             {"discord_id": "1", "name": "A", "text": "1番目", "at": 100},
-            {"discord_id": "3", "name": "C", "text": "- 共有しない", "at": 300},
+            {"discord_id": "3", "name": "C", "text": "- 独り言", "at": 300},
             {"discord_id": "4", "name": "櫻井", "text": "返事", "at": 400, "app": True},
+            {"discord_id": "5", "name": "D", "text": "－全角の独り言", "at": 500},
+            {"discord_id": "6", "name": "E", "text": "-", "at": 600},
         ])
-        self.assertEqual(added, 3)
+        self.assertEqual(added, 5)
         texts = [e["text"] for e in buf.snapshot()]
-        self.assertEqual(texts, ["1番目", "2番目", "返事"])
-        self.assertTrue(buf.snapshot()[-1]["app"])
+        self.assertEqual(texts, ["1番目", "2番目", "独り言", "返事", "全角の独り言"])
+        self.assertTrue(buf.snapshot()[3]["app"])
 
     def test_load_history_excludes_single_emoji(self):
         # 絵文字ちょうど1文字はリアクション扱いで、履歴のチャットには並ばない。
@@ -33,6 +37,7 @@ class HistoryTest(unittest.TestCase):
             {"discord_id": "2", "name": "B", "text": "<:cat:123456789>", "at": 200},
             {"discord_id": "3", "name": "C", "text": "👏👏", "at": 300},
             {"discord_id": "4", "name": "D", "text": "すごい👏", "at": 400},
+            {"discord_id": "5", "name": "E", "text": "- 🎉", "at": 500},
         ])
         self.assertEqual(added, 2)
         self.assertEqual([e["text"] for e in buf.snapshot()], ["👏👏", "すごい👏"])
