@@ -144,13 +144,16 @@ class ChatBuffer:
         """Discord の履歴（古い順）を既存分と合わせて時刻順に並べ直す。
 
         discord_id で重複排除し、「-」始まり（独り言）はリアルタイム表示と
-        同じく「-」を外して残す。途中参加者の
+        同じく「-」を外して残し、絵文字ちょうど1文字は入れない。途中参加者の
         スナップショットが履歴→新着の順になるよう id も振り直す
         （クライアント側は discord_id でも重複排除する）。
         戻り値は実際に入った履歴の件数。
         """
+        from services.stage import is_emoji_only
         by_key = {}
         for e in self.entries:
+            if is_emoji_only(e.get("text", "")):
+                continue   # 既に入っている絵文字1文字も履歴表示から外す
             key = ("discord", e["discord_id"]) if e.get("discord_id") else ("local", e["id"])
             by_key[key] = dict(e)
         added = 0
@@ -158,7 +161,7 @@ class ChatBuffer:
             if not isinstance(raw, dict):
                 continue
             text = clean_text(strip_dash(raw.get("text")), 1000)
-            if not text:
+            if not text or is_emoji_only(text):
                 continue
             did = str(raw.get("discord_id") or "") or None
             key = ("discord", did) if did else ("hist", raw.get("at"), raw.get("name"), text)

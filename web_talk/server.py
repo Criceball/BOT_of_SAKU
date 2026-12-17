@@ -1007,17 +1007,14 @@ async def beta_post(request: web.Request) -> web.Response:
         wait = post_limiter.retry_after(user_key, time.time())
         return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
 
-    # 絵文字ちょうど1文字 → リアクション。チャットにも出し、同期チャンネルへも書く
-    # （サーバー絵文字 <:name:id> もそのまま書けば Discord 側で絵文字として表示される）
+    # 絵文字ちょうど1文字 → リアクションだけ。アプリ側チャットにも
+    # 同期チャンネルにも出さない（絵文字が縦に並んで邪魔なため）
     if stage_service.is_emoji_only(text):
         try:
             result = stage_react(user_key, name, text)
         except stage_service.StageError as e:
             return json_error(str(e), 429)
-        entry = chat_add(name, text, avatar=avatar, src="web")
-        await post_to_discord(name, text, avatar)
-        return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"],
-                                  "chat": entry})
+        return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"]})
 
     # 数字だけ → 疑似スパチャ
     if re.fullmatch(r"0|[1-9]\d{0,4}", text):

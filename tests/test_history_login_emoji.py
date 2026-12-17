@@ -27,6 +27,21 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(texts, ["1番目", "2番目", "独り言", "返事", "全角の独り言"])
         self.assertTrue(buf.snapshot()[3]["app"])
 
+    def test_load_history_excludes_single_emoji(self):
+        # 絵文字ちょうど1文字はリアクション扱いで、履歴のチャットには並ばない。
+        # 絵文字2文字・文字混じりは通常の発言として残る
+        buf = ChatBuffer()
+        buf.add("今", "🎉", 50, src="discord", discord_id="0")
+        added = buf.load_history([
+            {"discord_id": "1", "name": "A", "text": "👏", "at": 100},
+            {"discord_id": "2", "name": "B", "text": "<:cat:123456789>", "at": 200},
+            {"discord_id": "3", "name": "C", "text": "👏👏", "at": 300},
+            {"discord_id": "4", "name": "D", "text": "すごい👏", "at": 400},
+            {"discord_id": "5", "name": "E", "text": "- 🎉", "at": 500},
+        ])
+        self.assertEqual(added, 2)
+        self.assertEqual([e["text"] for e in buf.snapshot()], ["👏👏", "すごい👏"])
+
     def test_history_and_realtime_dedupe_by_discord_id(self):
         buf = ChatBuffer()
         buf.load_history([{"discord_id": "10", "name": "A", "text": "履歴", "at": 100}])
