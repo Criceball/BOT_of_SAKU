@@ -45,6 +45,7 @@ from prompts import (
 # 環境変数の読み込み
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
+DISCORD_GUILD_ID = os.getenv("DISCORD_GUILD_ID", "")   # 設定すると、コマンドはそのサーバーだけに登録する
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 FISH_API_KEY = os.getenv("FISH_API_KEY")
 # Fish Audioで取得した音声モデルのID（.env に設定してください）
@@ -1225,7 +1226,12 @@ async def setup_hook() -> None:
     # 全体上書きは、Activity のエントリーポイント（自動のコマンド）を消せずに失敗することがある（50240）
     # 失敗してもボットは起動し続ける（登録済みのコマンドはそのまま使える）
     try:
-        await bot.tree.sync()
+        if DISCORD_GUILD_ID:
+            guild = discord.Object(id=int(DISCORD_GUILD_ID))
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)   # サーバー単位なら、Activity のエントリーポイントに触れない
+        else:
+            await bot.tree.sync()
     except discord.HTTPException as e:
         print(f"[同期] スラッシュコマンドを登録できませんでした: {e!r}", flush=True)
     bot.loop.create_task(auto_talk_loop())   # 話すチャンネルが無ければ、何もしない
