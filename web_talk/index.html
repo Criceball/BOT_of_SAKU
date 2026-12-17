@@ -61,17 +61,22 @@
       <button data-act="settings">設定</button>
       <button data-act="normal" id="plusNormal">通常版に戻る</button>
     </div>
-    <div id="emojiMenu" role="menu" hidden>
-      <button data-emoji="👍">👍</button><button data-emoji="👏">👏</button>
-      <button data-emoji="🎉">🎉</button><button data-emoji="😂">😂</button>
-      <button data-emoji="❤️">❤️</button>
-    </div>
+    <div id="typingBar" aria-hidden="true"><span class="typingDots" aria-hidden="true"><i></i><i></i><i></i></span><span id="typingText"></span></div>
     <div id="chatInputBar"><div class="chatPill" id="chatPill">
       <button class="chatPlus" id="chatPlus" aria-label="メニュー"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
       <input id="chatText" type="text" placeholder="#櫻井と仲良くなろうへメ..." autocomplete="off" maxlength="500" enterkeyhint="send">
-      <button class="chatIcon" id="chatReact" aria-label="リアクションを送る"><img src="vendor/icon-emoji.svg" alt="" width="17" height="17"></button>
-      <button id="chatSend" aria-label="送信"><img src="vendor/icon-send.svg" alt="" width="20" height="20"></button>
+      <span class="chatActions">
+        <button class="chatIcon" id="chatReact" aria-label="絵文字を開く" aria-expanded="false" aria-controls="emojiPanel"><img src="vendor/icon-emoji.svg" alt="" width="17" height="17"></button>
+        <button id="chatSend" aria-label="送信"><img src="vendor/icon-send.svg" alt="" width="20" height="20"></button>
+      </span>
     </div></div>
+    <div id="emojiPanel" aria-label="絵文字" aria-hidden="true">
+      <div class="emojiPanelInner">
+        <div id="emojiHandle" aria-hidden="true"><span class="emojiGrip"></span></div>
+        <div class="emojiTabs"><button class="emojiTab active" type="button" aria-current="true">絵文字</button></div>
+        <div id="emojiGrid" aria-label="絵文字一覧"></div>
+      </div>
+    </div>
   </section>
   <div id="ui">
     <div class="settingsHead"><span>設定</span><button id="settingsClose" type="button">閉じる</button></div>
@@ -132,10 +137,8 @@
   </div>
 </section>
 
-<script src="vendor/jszip.min.js"></script>
+<!-- JSZip（パッケージ保存/読み込み時）と Danmaku（Canvas合成PiP時）は、必要になったときに app.js が動的に読み込む -->
 <script src="vendor/CommentCoreLibrary.min.js"></script>
-<!-- Danmaku (//github.com/weizhenye/Danmaku) - Licensed under the MIT license -->
-<script src="vendor/danmaku.canvas.min.js"></script>
 <audio id="player"></audio>
 <audio id="filler"></audio>
 <script type="module" src="activity.js"></script>

@@ -30,13 +30,38 @@
   const fillerEl = $('filler');
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 
+  // 滅多に使わないライブラリ（JSZip＝パッケージ保存/読み込み、Danmaku＝Canvas合成PiP）は
+  // 初期ロードせず、必要になったときに一度だけ読み込む
+  const scriptLoads = new Map();
+  function loadScript(src) {
+    if (!scriptLoads.has(src)) {
+      scriptLoads.set(src, new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = () => resolve();
+        s.onerror = () => { scriptLoads.delete(src); s.remove(); reject(new Error(`読み込めませんでした: ${src}`)); };
+        document.head.appendChild(s);
+      }));
+    }
+    return scriptLoads.get(src);
+  }
+  async function ensureJSZip() {
+    if (!window.JSZip) await loadScript('vendor/jszip.min.js');
+    return window.JSZip;
+  }
+  async function ensureDanmakuLib() {
+    if (!window.Danmaku) await loadScript('vendor/danmaku.canvas.min.js');
+    return window.Danmaku;
+  }
+
   let recognition = null;
   let listening = false;  // 話しかけを受け付けている
   let speaking = false;   // AIが返事をしている間は true（音声認識を止める）
   let busy = false;       // 返事を待っている
   let fillerUrl = null;   // 相づちの音声
   let talkUrl = null;     // 話している時の動画
-  let moods = [];         // [{ kw, name, blob, url }] 言葉ごとの動画
+  let moods = [];         // [{ kw, name, file?, blob?, url?, loading? }] 言葉ごとの動画。サーバーのパッケージ分は使うときまで中身を取らない
+  let moodFetcher = null; // 遅延取得用：ファイル名 → 中身（Blob/ArrayBuffer）。applyPackage(lazy) で入る
   let imageEntry = null;  // 選んだ画像 { blob, name }（保存用）
   let talkEntry = null;   // 選んだ話している時の動画 { blob, name }（保存用）
   let talkImgUrl = null;  // 話している時の画像
@@ -67,7 +92,8 @@
           image: imageEntry,
           talk: talkEntry,
           talkImage: talkImgEntry,
-          moods: moods.map(({ kw, name, blob }) => ({ kw, name, blob })),
+          // 中身をまだ取っていない言葉の動画（blob なし）は保存しない（復元時に壊れるため）
+          moods: moods.filter(m => m.blob).map(({ kw, name, blob }) => ({ kw, name, blob })),
           idle: idleVids.filter(v => v.blob).map(({ name, blob }) => ({ name, blob })),
         }, KEY);
         tx.oncomplete = resolve;
@@ -99,9 +125,9 @@
         talkUrl = URL.createObjectURL(saved.talk.blob);
         $('talkName').textContent = saved.talk.name;
       }
-      moods = (saved.moods || []).map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
+      moods = (saved.moods || []).filter(m => m.blob).map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
       renderMoods();
-      idleVids = (saved.idle || []).map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
+      idleVids = (saved.idle || []).filter(m => m.blob).map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
       updateIdleName();
     } catch (_) { /* 保存がなくても動く */ }
   }
@@ -389,7 +415,7 @@
     if (!speaking) showIdle();
   });
   $('idleClear').onclick = () => {
-    idleVids.forEach(v => URL.revokeObjectURL(v.url));
+    idleVids.forEach(v => { if (v.url) URL.revokeObjectURL(v.url); });
     idleVids = [];
     stopIdle();
     updateIdleName();
@@ -484,7 +510,12 @@
              png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }[ext] || '';
   }
   $('pkgExport').onclick = async () => {
-    if (typeof JSZip === 'undefined') {
+    let JSZip;
+    try {
+      JSZip = await ensureJSZip();
+      // まだ取っていない言葉の動画は、保存のときにまとめて取る
+      await Promise.all(moods.filter(m => !m.blob).map(m => ensureMood(m)));
+    } catch (_) {
       statusEl.textContent = "パッケージの機能を読み込めませんでした（通信を確かめてください）";
       return;
     }
@@ -502,9 +533,12 @@
       zip.file('talkImage', talkImgEntry.blob);
       manifest.talkImage = { name: talkImgEntry.name, file: 'talkImage' };
     }
-    moods.forEach((m, i) => {
-      zip.file(`mood${i}`, m.blob);
-      manifest.moods.push({ kw: m.kw, name: m.name, file: `mood${i}` });
+    let moodCount = 0;
+    moods.forEach(m => {
+      if (!m.blob) return;   // 取れなかったものは入れない
+      zip.file(`mood${moodCount}`, m.blob);
+      manifest.moods.push({ kw: m.kw, name: m.name, file: `mood${moodCount}` });
+      moodCount++;
     });
     zip.file('manifest.json', JSON.stringify(manifest, null, 2));
     const blob = await zip.generateAsync({ type: 'blob' });
@@ -513,33 +547,68 @@
     a.download = 'web-talk-package.zip';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    statusEl.textContent = `パッケージを保存しました（言葉 ${moods.length} 件）`;
+    statusEl.textContent = `パッケージを保存しました（言葉 ${moodCount} 件）`;
   };
   // パッケージ（zip）を読み込み、画面に反映する。途中で失敗したら、今の内容はそのまま残す
   // zip の中身を取り出して、読み込む（保存した zip を読むとき）
   async function applyZip(file) {
-    if (typeof JSZip === 'undefined') throw new Error('パッケージの機能を読み込めませんでした（通信を確かめてください）');
+    let JSZip;
+    try { JSZip = await ensureJSZip(); }
+    catch (_) { throw new Error('パッケージの機能を読み込めませんでした（通信を確かめてください）'); }
     const zip = await JSZip.loadAsync(file);
     const manifest = JSON.parse(await zip.file('manifest.json').async('string'));
     return applyPackage(manifest, async name => { const f = zip.file(name); return f ? f.async('arraybuffer') : null; });
   }
+  // 言葉の動画の中身を、初めて必要になったときに取る。取れたら blob URL を覚えて次回から使う。
+  // 間に合わない・取れないときは null（呼び出し側は話している時の動画で代用する）
+  function ensureMood(m) {
+    if (!m) return Promise.resolve(null);
+    if (m.url) return Promise.resolve(m.url);
+    if (m.loading) return m.loading;
+    if (!m.file || !moodFetcher) return Promise.resolve(null);
+    m.loading = (async () => {
+      try {
+        const b = await moodFetcher(m.file);
+        if (!b) return null;
+        const blob = b instanceof Blob ? b : new Blob([b], { type: guessType(m.name) });
+        if (!moods.includes(m)) return null;   // 取っている間に消されたら捨てる
+        m.blob = blob;
+        m.url = URL.createObjectURL(blob);
+        return m.url;
+      } catch (_) {
+        return null;
+      } finally {
+        m.loading = null;   // 失敗したら、次に必要になったときにまた試す
+      }
+    })();
+    return m.loading;
+  }
   // manifest と、中身を取り出す関数から読み込む（zip でも、Drive のフォルダでも同じ）
+  // lazy のとき（サーバーのパッケージ）は、待機の動画と同じく言葉の動画も中身を取らず、
+  // {kw, name, file} だけ持って、初めて必要になったときに ensureMood で取る
   async function applyPackage(manifest, getFile, lazy = false) {
     const load = async entry => {
       const b = await getFile(entry.file);
       if (!b) throw new Error(`中身がありません: ${entry.file}`);
       return new Blob([b], { type: guessType(entry.name) });
     };
-    const talkBlob = manifest.talk ? await load(manifest.talk) : null;
-    const imageBlob = manifest.image ? await load(manifest.image) : null;
-    const talkImgBlob = manifest.talkImage ? await load(manifest.talkImage) : null;
-    const moodBlobs = [];
-    for (const m of manifest.moods || []) moodBlobs.push({ kw: m.kw, name: m.name, blob: await load(m) });
-    const idleBlobs = [];   // 待機の動画（manifest の idle に、ファイル名の一覧）。lazy のときは、取るのを使うときまで待つ
-    if (!lazy) for (const f of manifest.idle || []) idleBlobs.push({ blob: await load({ file: f, name: f }), name: f });
+    // 中身は並べて取る（1つずつ待つと、その分だけ準備が遅くなる）
+    const [talkBlob, imageBlob, talkImgBlob] = await Promise.all([
+      manifest.talk ? load(manifest.talk) : null,
+      manifest.image ? load(manifest.image) : null,
+      manifest.talkImage ? load(manifest.talkImage) : null,
+    ]);
+    const moodEntries = lazy
+      ? (manifest.moods || []).map(m => ({ kw: m.kw, name: m.name, file: m.file }))
+      : await Promise.all((manifest.moods || []).map(async m =>
+          ({ kw: m.kw, name: m.name, file: m.file, blob: await load(m) })));
+    // 待機の動画（manifest の idle に、ファイル名の一覧）。lazy のときは、取るのを使うときまで待つ
+    const idleBlobs = lazy ? [] : await Promise.all((manifest.idle || []).map(async f =>
+      ({ blob: await load({ file: f, name: f }), name: f })));
 
-    moods.forEach(m => URL.revokeObjectURL(m.url));
-    moods = moodBlobs.map(m => ({ ...m, url: URL.createObjectURL(m.blob) }));
+    moods.forEach(m => { if (m.url) URL.revokeObjectURL(m.url); });
+    moodFetcher = lazy ? getFile : null;
+    moods = moodEntries.map(m => (m.blob ? { ...m, url: URL.createObjectURL(m.blob) } : m));
     if (talkBlob) {
       if (talkUrl) URL.revokeObjectURL(talkUrl);
       talkUrl = URL.createObjectURL(talkBlob);
@@ -558,7 +627,9 @@
       updateIdleName();
     }
     renderMoods();
-    saveState();
+    // lazy のときは保存しない（中身のない言葉の動画で、保存済みの内容を上書きしない。
+    // サーバーのパッケージは参加のたびに読み直すので、保存しなくても次回また入る）
+    if (!lazy) saveState();
     showIdle();
     return moods.length;
   }
@@ -608,7 +679,7 @@
       del.className = 'secondary';
       del.textContent = '削除';
       del.onclick = () => {
-        URL.revokeObjectURL(m.url);
+        if (m.url) URL.revokeObjectURL(m.url);
         moods.splice(i, 1);
         renderMoods();
         saveState();
@@ -618,17 +689,35 @@
     });
   }
   // 文の中に言葉があれば、その動画を選ぶ（最初に当てはまったもの）
+  // 中身をまだ取っていない動画は、取得を始めておいて今回は話している時の動画で代用する（次回から使える）
   function pickVideo(emotion, sentence) {
     // 1. 言葉（または感情のタグ）に反応したら、その動画（狂気時でも優先）
     const hit = moods.find(m => m.kw !== '狂気' && (m.kw === emotion || sentence.includes(m.kw)));
-    if (hit) return hit.url;
+    if (hit) {
+      if (hit.url) return hit.url;
+      ensureMood(hit);
+      return talkUrl;
+    }
     // 2. 狂気時の返事で、言葉に反応しなかった文は「狂気」の動画
     if (replyCrazy) {
       const crazy = moods.find(m => m.kw === '狂気');
-      if (crazy) return crazy.url;
+      if (crazy) {
+        if (crazy.url) return crazy.url;
+        ensureMood(crazy);
+        return talkUrl;
+      }
     }
     // 3. それ以外は「話している時の動画」
     return talkUrl;
+  }
+  // 返事の文に出てくる言葉の動画を、音声を作っている間に先に取っておく（間に合えば今回から使える）
+  function prefetchMoods(sentences) {
+    for (const s of sentences || []) {
+      for (const m of moods) {
+        if (m.url) continue;
+        if (m.kw === s.emotion || (s.text && s.text.includes(m.kw)) || (replyCrazy && m.kw === '狂気')) ensureMood(m);
+      }
+    }
   }
 
   // 全画面の切り替え（ブラウザごと全画面にして、タブを消す）
@@ -812,6 +901,7 @@
     for (const m of moods) {
       if (m.kw === '狂気' || m.kw === emotion) continue;
       let idx = sentence.indexOf(m.kw);
+      if (idx >= 0 && !m.url) { ensureMood(m); continue; }   // まだ取れていない分は次回から（今回は基本の動画のまま）
       while (idx >= 0) {
         cues.push({ url: m.url, from: Math.max(0, timeAt(cum[idx]) - CUE_LEAD), to: timeAt(cum[idx + m.kw.length]) });
         idx = sentence.indexOf(m.kw, idx + m.kw.length);
@@ -830,11 +920,13 @@
       if (m.kw === '狂気' || m.kw === emotion) continue;
       const idx = sentence.indexOf(m.kw);
       if (idx < 0) continue;
+      if (!m.url) { ensureMood(m); continue; }   // まだ取れていない分は次回から（今回は基本の動画のまま）
       cues.push({ url: m.url, start: idx / len, end: (idx + m.kw.length) / len });
     }
     return cues;
   }
   async function speakReply(sentences, myGen, signal) {
+    prefetchMoods(sentences);   // 音声を作る間に、必要な言葉の動画を取っておく
     const jobs = sentences.map(s => fetchSentence(s.text, signal, s.emotion));
     for (let i = 0; i < jobs.length; i++) {
       showSubtitle(sentences[i].text);
@@ -901,6 +993,7 @@
     busy = true;
     speaking = true;   // 相づちと返事の間は、音声認識を止める
     stopRec();
+    if (betaOn) { noteBetaActivity(); setLocalTyping(true); }   // 返事待ちの間、入力中表示を出す
     const myGen = ++gen;
     if (talkUrl) playVideo(talkUrl); else showTalkBase();   // 待っている間も、話している時の動画（か画像）を出す
     abortCtl = new AbortController();
@@ -937,6 +1030,7 @@
           : `通信エラー：${e}`;
       }
     } finally {
+      if (betaOn) setLocalTyping(false);
       if (myGen === gen) {
         stopFiller();
         busy = false;
@@ -994,6 +1088,45 @@
   let betaOn = false, betaName = '参加者', lastSeen = -1, betaTimer = null;
   const betaQueue = [];   // 読み上げを待っている AI の返事（文ごとの配列）
   const heard = new Set(); // 聞いた（読み上げに入れた）AI の返事の番号。二重に読まないため
+  // 入力中表示：サーバーの typing と、自分の送信直後（返事待ち）のローカル表示
+  let serverTypingName = null, localTyping = false, localTypingTimer = null, typingShownName = null;
+  function updateTypingIndicator() {
+    const name = serverTypingName || (localTyping ? '櫻井' : null);
+    if (name === typingShownName) return;
+    const near = name ? chatNearBottom() : false;   // 押し上がる前に、一番下の近くにいるか見る
+    typingShownName = name;
+    const bar = $('typingBar');
+    bar.classList.toggle('on', !!name);
+    bar.setAttribute('aria-hidden', name ? 'false' : 'true');
+    $('typingText').textContent = name ? `${name} が入力中...` : '';
+    syncBelowChat();
+    if (name && near) requestAnimationFrame(() => scrollChatBottom(true));
+  }
+  function setLocalTyping(on) {
+    localTyping = on;
+    clearTimeout(localTypingTimer);
+    if (on) localTypingTimer = setTimeout(() => { localTyping = false; updateTypingIndicator(); }, 90000);
+    updateTypingIndicator();
+  }
+  // ポーリングは適応間隔：入力中・直近に動きがあったら約1.5秒、通常は約4秒、隠れている間は取らない
+  let betaLastActivity = 0, betaPollInFlight = false, betaPollQueued = false;
+  function noteBetaActivity() { betaLastActivity = Date.now(); }
+  function betaPollDelay() {
+    if (document.hidden) return 30000;
+    if (serverTypingName || localTyping || Date.now() - betaLastActivity < 10000) return 1500;
+    return 4000;
+  }
+  function scheduleBetaPoll(delay = betaPollDelay()) {
+    clearTimeout(betaTimer);
+    betaTimer = null;
+    if (!betaOn) return;
+    betaTimer = setTimeout(betaPoll, delay);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!betaOn) return;
+    if (document.hidden) scheduleBetaPoll(30000);   // 隠れている間は取得しない
+    else betaPoll();                                 // 戻ったらすぐ取る
+  });
   function setBeta(on, nameOverride) {
     if (on) {
       let name = nameOverride || '';
@@ -1010,39 +1143,57 @@
     $('chatPanel').hidden = !on;
     $('gauge').hidden = true;   // バーは出さない（狂気の状態は内部で続ける）
     $('plusNormal').hidden = inActivity;
-    if (!on) { $('room').classList.remove('show-settings'); $('subtitle').hidden = true; }
+    if (!on) {
+      $('room').classList.remove('show-settings'); $('subtitle').hidden = true;
+      $('plusMenu').hidden = true;
+      closeEmojiPanel(false);
+      serverTypingName = null;
+      setLocalTyping(false);
+    }
     if (on) { fitVisualViewport(); setTimeout(() => scrollChatBottom(false), 50); }
     // β版では「話し始める」「話すのをやめる」「リセット」は出さない（通常版では今まで通り）
     for (const id of ['talk', 'stop', 'reset']) $(id).hidden = on;
-    clearInterval(betaTimer);
+    clearTimeout(betaTimer);
     betaTimer = null;
     betaQueue.length = 0;
     if (!speaking) showIdle();   // 待機の動画は、β版のときだけ
-    if (on) { lastSeen = -1; stageSince = -1; chatSince = -1; betaTimer = setInterval(betaPoll, 3000); betaPoll(); }
+    if (on) { lastSeen = -1; stageSince = -1; chatSince = -1; noteBetaActivity(); betaPoll(); }
   }
   $('betaSwitch').onchange = e => setBeta(e.target.checked);
   async function betaPoll() {
+    if (!betaOn) return;
+    clearTimeout(betaTimer);
+    betaTimer = null;
+    if (document.hidden) { scheduleBetaPoll(30000); return; }   // 隠れている間は取得しない
+    if (betaPollInFlight) { betaPollQueued = true; return; }    // 重ねて取りに行かない（終わったらすぐもう一度）
+    betaPollInFlight = true;
     try {
       const r = await fetch(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}`, { headers: authHeaders() });
       if (!r.ok) return;
       const j = await r.json();
+      const typingName = j.typing && j.typing.name ? String(j.typing.name) : null;
+      if (typingName !== serverTypingName) { serverTypingName = typingName; noteBetaActivity(); }
+      updateTypingIndicator();
       if (lastSeen < 0) {   // 入ったときは、今までの分は読み上げない（チャット一覧と舞台の今の様子だけ出す）
         lastSeen = j.last; stageSince = j.stage_last;
-        for (const e of j.chat_entries || []) renderChatEntry(e);
+        renderChatEntries(j.chat_entries || [], false);   // まとめて描いて、スクロールは最後に1回だけ
         chatSince = j.chat_last ?? chatSince;
         updateStage(j.stage);
         scrollChatBottom(false);
         return;
       }
-      for (const e of j.chat_entries || []) renderChatEntry(e);
+      if ((j.chat_entries || []).length || (j.stage_entries || []).length || (j.entries || []).length) noteBetaActivity();
+      renderChatEntries(j.chat_entries || [], true);   // 新着は、近くにいるときだけ滑らかに追う
+      if ((j.chat_entries || []).some(e => e.app)) setLocalTyping(false);   // 櫻井の返事が来たら入力中を消す
       for (const e of j.stage_entries || []) {
         stageSince = Math.max(stageSince, e.id);
         handleStageEvent(e);
       }
       updateStage(j.stage);
-      for (const e of j.entries) {
+      for (const e of j.entries || []) {
         lastSeen = Math.max(lastSeen, e.id);
         if (e.speaker === 'AI') {
+          setLocalTyping(false);
           if (heard.has(e.id)) continue;
           heard.add(e.id);
           replyCrazy = !!e.crazy;
@@ -1051,6 +1202,13 @@
       }
       drainBeta();
     } catch (_) { /* 次の回に、また取りに行く */ }
+    finally {
+      betaPollInFlight = false;
+      if (betaOn) {
+        if (betaPollQueued) { betaPollQueued = false; betaPoll(); }
+        else scheduleBetaPoll();
+      }
+    }
   }
   async function drainBeta() {
     if (busy || !betaQueue.length) return;
@@ -1093,16 +1251,23 @@
     $('commentLayer').hidden = !commentOn;
     if (commentManager) { if (commentOn) commentManager.start(); else commentManager.stop(); }
   };
+  const gaugeTextEl = $('gaugeText');
+  let lastGaugeLit = -1, lastGaugeText = '';
   function updateGauge(value) {
     if (typeof value !== 'number') return;
     const v = Math.max(0, Math.min(100, value));
     const lit = Math.round(v / 10);   // 0〜10段
-    [...gaugeBars.children].forEach((bar, i) => {
-      const level = 10 - i;
-      bar.className = level <= lit ? `lit ${level <= 4 ? 'y' : level <= 7 ? 'o' : 'r'}` : '';
-    });
-    $('gaugeText').textContent = Math.round(v);
+    if (lit !== lastGaugeLit) {   // 変わったときだけ書き換える（毎ポーリングでDOMを触らない）
+      lastGaugeLit = lit;
+      [...gaugeBars.children].forEach((bar, i) => {
+        const level = 10 - i;
+        bar.className = level <= lit ? `lit ${level <= 4 ? 'y' : level <= 7 ? 'o' : 'r'}` : '';
+      });
+    }
+    const text = String(Math.round(v));
+    if (text !== lastGaugeText) { lastGaugeText = text; gaugeTextEl.textContent = text; }
   }
+  let lastChatPlaceholder = '';
   function updateStage(stage) {
     if (!stage) return;
     updateGauge(stage.gauge);
@@ -1110,9 +1275,8 @@
     if (stage.quiz && stage.quiz.q !== quizShownQ) showQuiz(stage.quiz);
     if (stage.oogiri && stage.oogiri.prompt !== oogiriShownPrompt) showOogiri(stage.oogiri);
     renderPoll(stage.poll || null);
-    $('chatText').placeholder = stage.oogiri
-      ? '大喜利の回答を入力...'
-      : '#櫻井と仲良くなろうへメ...';
+    const ph = stage.oogiri ? '大喜利の回答を入力...' : '#櫻井と仲良くなろうへメ...';
+    if (ph !== lastChatPlaceholder) { lastChatPlaceholder = ph; $('chatText').placeholder = ph; }
   }
   function queueSpeak(sentences, crazy) {
     if (!sentences || !sentences.length) return;
@@ -1301,10 +1465,19 @@
   let discordIdentity = null;
   // キーボード表示時に表示高さへ追従する（Android Chrome / アクティビティ内WebView）。
   // visualViewport の高さを CSS 変数に入れ、入力欄がキーボードに隠れず舞台が見えたままにする。
+  let lastAppHeight = 0, fitQueued = false;
   function fitVisualViewport() {
     const vv = window.visualViewport;
-    if (!vv) return;
-    document.documentElement.style.setProperty('--app-height', `${Math.round(vv.height)}px`);
+    if (!vv || fitQueued) return;
+    fitQueued = true;
+    // キーボードの開閉で resize/scroll が連続するので、描画のタイミングにまとめて高さを入れる
+    requestAnimationFrame(() => {
+      fitQueued = false;
+      const h = Math.round(vv.height);
+      if (h === lastAppHeight) return;   // 変わっていないときは style を触らない
+      lastAppHeight = h;
+      document.documentElement.style.setProperty('--app-height', `${h}px`);
+    });
   }
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', fitVisualViewport);
@@ -1325,7 +1498,10 @@
     return el.scrollHeight - el.scrollTop - el.clientHeight < 60;
   }
   // ↓ ボタンは、一番下から離れているときだけ出す
-  function updateChatDown() { $('chatDown').hidden = chatNearBottom(); }
+  function updateChatDown() {
+    const hide = chatNearBottom();
+    if ($('chatDown').hidden !== hide) $('chatDown').hidden = hide;
+  }
   $('chatMsgs').addEventListener('scroll', updateChatDown, { passive: true });
   // 句読点・括弧類の送り幅を詰めて、Discordアプリの折り返し位置に寄せる（試作v8と同じ）
   function appendChatText(el, text) {
@@ -1341,17 +1517,20 @@
       }
     }
   }
-  function renderChatEntry(entry) {
+  // batch のときはスクロール判定をしない（まとめて描く側が最後に1回だけ判定する）
+  function renderChatEntry(entry, batch = false) {
     if (!entry || chatSeen.has(entry.id)) return;
     chatSeen.add(entry.id);
     chatSince = Math.max(chatSince, entry.id);
-    const near = chatNearBottom();
+    const near = batch ? false : chatNearBottom();
     const wrap = document.createElement('div');
     wrap.className = 'chatMsg';
     const av = document.createElement('div');
     av.className = 'chatAv';
     if (entry.avatar && /^https:\/\/cdn\.discordapp\.com\//.test(entry.avatar)) {
       const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.decoding = 'async';
       img.src = entry.avatar;
       img.alt = '';
       av.appendChild(img);
@@ -1385,7 +1564,16 @@
     const list = $('chatMsgs');
     list.appendChild(wrap);
     while (list.children.length > 120) list.firstChild.remove();
-    if (near) scrollChatBottom(false);
+    if (batch) return;
+    if (near) scrollChatBottom(true);   // 新着は滑らかに追う
+    updateChatDown();
+  }
+  // 複数件をまとめて描く。スクロール判定は描く前に1回、スクロールは描いた後に1回だけ
+  function renderChatEntries(entries, smooth) {
+    if (!entries || !entries.length) return;
+    const near = chatNearBottom();
+    for (const e of entries) renderChatEntry(e, true);
+    if (near) scrollChatBottom(smooth);
     updateChatDown();
   }
   async function stageAction(body) {
@@ -1399,6 +1587,10 @@
       return {};
     }
   }
+  // 入力がある間だけ青い送信ボタン、なければ絵文字アイコン（入れ替えは CSS のアニメーション）
+  function updateChatTyping() {
+    $('chatPill').classList.toggle('typing', !!$('chatText').value.trim());
+  }
   let chatSending = false;
   async function sendChat() {
     const input = $('chatText');
@@ -1406,17 +1598,21 @@
     if (!text || chatSending) return;
     chatSending = true;
     input.value = '';
-    $('chatPill').classList.remove('typing');
+    updateChatTyping();
+    noteBetaActivity();
+    setLocalTyping(true);   // 返事が来るまで「櫻井 が入力中...」を出す
     try {
       const r = await post('api/beta/post', { text, name: betaName });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
         statusEl.textContent = j.error || '送れませんでした';
         input.value = text;
-        $('chatPill').classList.add('typing');
+        updateChatTyping();
+        setLocalTyping(false);
         return;
       }
       if (j.shared === false) statusEl.textContent = '「-」始まりは共有しませんでした';
+      if (!j.id) setLocalTyping(false);   // 返事が無い送信（共有しない分など）は入力中表示を残さない
       if (j.chat) renderChatEntry(j.chat);
       if (j.id && !heard.has(j.id)) {
         heard.add(j.id);
@@ -1424,47 +1620,147 @@
         drainBeta();
       }
       showQuota(j);
-      scrollChatBottom(false);
-      betaPoll();   // 自分の発言と返事をチャット一覧にすぐ反映する
+      scrollChatBottom(true);
+      betaPoll();   // 自分の発言と返事をチャット一覧にすぐ反映する（返事が来たら入力中表示も消える）
     } catch (_) {
       statusEl.textContent = '通信できませんでした';
       input.value = text;
+      updateChatTyping();
+      setLocalTyping(false);
     } finally {
       chatSending = false;
-      input.focus();
+      if (!emojiOpen) input.focus();   // 絵文字パネル表示中はキーボードを出さない（続けて送れるように）
     }
   }
-  $('chatText').addEventListener('input', e =>
-    $('chatPill').classList.toggle('typing', !!e.target.value.trim()));
+  $('chatText').addEventListener('input', updateChatTyping);
   $('chatText').addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); sendChat(); }
   });
-  $('chatText').addEventListener('focus', () => setTimeout(() => {
-    fitVisualViewport();
-    scrollChatBottom(false);
-  }, 350));
+  $('chatText').addEventListener('focus', () => {
+    closeEmojiPanel(false);   // 入力欄をタップしたらパネルを閉じてキーボードに戻る
+    setTimeout(() => {
+      fitVisualViewport();
+      scrollChatBottom(true);
+    }, 350);
+  });
   $('chatSend').onclick = sendChat;
   $('chatDown').onclick = () => scrollChatBottom(true);
+
+  // ---- 絵文字パネル：入力バーの下からスライドアップするボトムシート ----
+  // タップで入力欄のカーソル位置に入る。絵文字だけ送れば、今まで通りリアクションになる
+  const EMOJIS = ['👍', '👏', '🎉', '😂', '❤️', '😀', '😁', '🤣', '😊', '😍', '😎', '🤔',
+    '😴', '😭', '😡', '🥳', '🤯', '👀', '🙏', '💪', '🔥', '✨', '⭐', '💯',
+    '🎵', '🍺', '🍣', '🍜', '🐱', '🐶', '🌸', '☀️', '🌙', '⚡', '💡', '📌',
+    '✅', '❌', '💤', '💢', '💦', '🎤', '🎮', '📱', '💻', '🐛', '🚀', '🎂'];
+  let emojiOpen = false, emojiHeight = 300, emojiBuilt = false;
+  // 入力中表示と絵文字パネルの分だけ、↓ボタンと＋メニューを上へずらす
+  function syncBelowChat() {
+    // パネルは max-height:70% で頭打ちになるので、実際に見える高さで合わせる
+    const panelH = emojiOpen ? Math.min(emojiHeight, $('chatPanel').clientHeight * 0.7) : 0;
+    $('chatPanel').style.setProperty('--below-chat', `${panelH + (typingShownName ? 24 : 0)}px`);
+  }
+  function buildEmojiGrid() {
+    if (emojiBuilt) return;
+    emojiBuilt = true;
+    const grid = $('emojiGrid');
+    const frag = document.createDocumentFragment();
+    for (const emoji of EMOJIS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = emoji;
+      b.dataset.emoji = emoji;
+      b.setAttribute('aria-label', emoji);
+      frag.appendChild(b);
+    }
+    grid.appendChild(frag);
+  }
+  function openEmojiPanel() {
+    buildEmojiGrid();
+    $('plusMenu').hidden = true;   // ＋メニューとは排他
+    const near = chatNearBottom();
+    emojiOpen = true;
+    const panel = $('emojiPanel');
+    panel.classList.add('open');
+    panel.style.height = `${emojiHeight}px`;
+    panel.setAttribute('aria-hidden', 'false');
+    $('chatReact').setAttribute('aria-expanded', 'true');
+    $('chatText').blur();   // キーボードを閉じて、その場所にパネルを出す
+    syncBelowChat();
+    if (near) setTimeout(() => scrollChatBottom(true), 300);   // 押し上がったあとも一番下を見せる
+  }
+  function closeEmojiPanel(refocus) {
+    if (!emojiOpen) return;
+    emojiOpen = false;
+    const panel = $('emojiPanel');
+    panel.classList.remove('open');
+    panel.style.height = '0px';
+    panel.setAttribute('aria-hidden', 'true');
+    $('chatReact').setAttribute('aria-expanded', 'false');
+    syncBelowChat();
+    if (refocus) $('chatText').focus();   // 閉じたらキーボードに戻る
+  }
   $('chatPlus').onclick = e => {
     e.stopPropagation();
-    $('emojiMenu').hidden = true;
+    closeEmojiPanel(false);   // ＋メニューとは排他
     $('plusMenu').hidden = !$('plusMenu').hidden;
   };
   $('chatReact').onclick = e => {
     e.stopPropagation();
-    $('plusMenu').hidden = true;
-    $('emojiMenu').hidden = !$('emojiMenu').hidden;
+    if (emojiOpen) closeEmojiPanel(true);
+    else openEmojiPanel();
   };
   document.addEventListener('click', e => {
     if (!$('plusMenu').contains(e.target)) $('plusMenu').hidden = true;
-    if (!$('emojiMenu').contains(e.target)) $('emojiMenu').hidden = true;
+    // パネルの外（チャットなど）をタップしたら閉じる。入力欄・絵文字ボタン・＋ボタンはそれぞれの処理に任せる
+    if (emojiOpen && !$('emojiPanel').contains(e.target) && !$('chatInputBar').contains(e.target)) closeEmojiPanel(false);
   });
-  $('emojiMenu').addEventListener('click', e => {
+  $('emojiGrid').addEventListener('click', e => {
     const emoji = e.target.dataset && e.target.dataset.emoji;
     if (!emoji) return;
-    $('emojiMenu').hidden = true;
-    stageAction({ action: 'react', emoji });
+    const input = $('chatText');
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    if (input.value.length - (end - start) + emoji.length > input.maxLength) return;
+    input.value = input.value.slice(0, start) + emoji + input.value.slice(end);
+    const pos = start + emoji.length;
+    try { input.setSelectionRange(pos, pos); } catch (_) {}
+    updateChatTyping();   // 送信ボタンを出す（パネルは開いたまま、続けて選べる）
   });
+  // ドラッグハンドルで高さを変える（180〜420px）。小さく引いたら閉じてキーボードに戻る
+  (() => {
+    const handle = $('emojiHandle');
+    const panel = $('emojiPanel');
+    let startY = 0, startH = 0, curH = 0, dragging = false;
+    handle.addEventListener('pointerdown', e => {
+      if (!emojiOpen) return;
+      dragging = true;
+      startY = e.clientY;
+      startH = emojiHeight;
+      curH = emojiHeight;
+      panel.classList.add('dragging');
+      $('chatDown').style.transition = 'none';   // ↓ボタンもドラッグに遅れず付いてくるように
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+      e.preventDefault();
+    });
+    handle.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      curH = Math.max(0, Math.min(460, startH + (startY - e.clientY)));
+      panel.style.height = `${curH}px`;
+      $('chatPanel').style.setProperty('--below-chat', `${curH + (typingShownName ? 24 : 0)}px`);
+    });
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      panel.classList.remove('dragging');
+      $('chatDown').style.transition = '';
+      if (curH < 140) { closeEmojiPanel(true); return; }
+      emojiHeight = Math.max(180, Math.min(420, Math.round(curH)));
+      panel.style.height = `${emojiHeight}px`;
+      syncBelowChat();
+    };
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+  })();
   $('plusMenu').addEventListener('click', async e => {
     const act = e.target.dataset && e.target.dataset.act;
     if (!act) return;
@@ -1494,7 +1790,10 @@
   let pollShownKey = null;
   function renderPoll(poll) {
     const card = $('pollCard');
-    if (!poll) { card.hidden = true; pollShownKey = null; return; }
+    if (!poll) {
+      if (pollShownKey !== null || !card.hidden) { card.hidden = true; pollShownKey = null; }
+      return;
+    }
     const key = `${poll.q}|${(poll.counts || []).join(',')}`;
     if (key === pollShownKey && !card.hidden) return;
     pollShownKey = key;
@@ -1532,7 +1831,11 @@
     el.hidden = false;
   }
   $('settingsClose').onclick = () => $('room').classList.remove('show-settings');
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') $('room').classList.remove('show-settings'); });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    $('room').classList.remove('show-settings');
+    closeEmojiPanel(true);
+  });
   $('subtitleSwitch').onchange = e => { if (!e.target.checked) $('subtitle').hidden = true; };
 
 
@@ -1577,9 +1880,9 @@
     cpVideo.addEventListener('leavepictureinpicture', stopCanvasPip);
   }
   function ensureCanvasDanmaku() {
-    if (cpDanmaku || typeof Danmaku === 'undefined') return cpDanmaku;
+    if (cpDanmaku || !window.Danmaku) return cpDanmaku;
     try {
-      cpDanmaku = new Danmaku({ container: cpDanmakuBox, engine: 'canvas', speed: 110 });   // 約9秒で流れる速さ
+      cpDanmaku = new window.Danmaku({ container: cpDanmakuBox, engine: 'canvas', speed: 110 });   // 約9秒で流れる速さ
     } catch (_) { cpDanmaku = null; }   // 読めなければ弾幕なしで合成を続ける
     return cpDanmaku;
   }
@@ -1704,6 +2007,7 @@
     if (cpOn) { statusEl.textContent = "映像は小窓に出しています"; return true; }
     ensureCanvasPipParts();
     if (!cpCanvas.captureStream || !cpVideo.requestPictureInPicture) return false;
+    try { await ensureDanmakuLib(); } catch (_) { /* 読めなければ弾幕なしで合成を続ける */ }
     try {
       ensureCanvasDanmaku();
       if (cpDanmaku) { try { cpDanmaku.show(); } catch (_) {} }
