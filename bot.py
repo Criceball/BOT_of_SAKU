@@ -1222,7 +1222,12 @@ async def setup_hook() -> None:
         except Exception as e:
             print(f"[Drive] 読めませんでした: {e!r}", flush=True)
     # スラッシュコマンドを Discord に登録する（反映まで数分〜1時間かかることがある）
-    await bot.tree.sync()
+    # 全体上書きは、Activity のエントリーポイント（自動のコマンド）を消せずに失敗することがある（50240）
+    # 失敗してもボットは起動し続ける（登録済みのコマンドはそのまま使える）
+    try:
+        await bot.tree.sync()
+    except discord.HTTPException as e:
+        print(f"[同期] スラッシュコマンドを登録できませんでした: {e!r}", flush=True)
     bot.loop.create_task(auto_talk_loop())   # 話すチャンネルが無ければ、何もしない
 
 
