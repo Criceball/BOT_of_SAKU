@@ -2,13 +2,38 @@
 // アクティビティ内（frame_id 付き）でだけ SDK を読み込んで ready を送る。
 // 通常のブラウザでは何もしない。SDK の読み込みに失敗しても画面はそのまま使える。
 //
-// 認証について: 舞台の閲覧・発言は今まで通りアクセスキーで守る（Discord認証で
-// 自動的に通すことはしない）。そのため OAuth の authorize/authenticate と
-// サーバー側のトークン交換は使っていない。将来「Discordの表示名をそのまま
-// 使う」等が必要になったら、identify スコープで authorize → サーバーで
-// トークン交換（client secret は環境変数）→ authenticate の順に足すこと。
+// Discordログイン（アクティビティ内）: SDK の authorize で code を得て、サーバーで
+// トークン交換し（/auth/discord/activity）、authenticate で Discord に紐づける。
+// リダイレクトは使わないので、アクティビティの iframe で止まらない。得た session は
+// X-Discord-Session ヘッダーで送る（別ドメインの Cookie は使えないため）。
 const params = new URLSearchParams(location.search);
 const clientId = params.get('client_id');
+
+let sessionToken = '';
+
+// 書き込みなどのAPI呼び出しに、ログイン済みならセッションを付ける
+const nativeFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+  if (!sessionToken) return nativeFetch(input, init);
+  const headers = new Headers(init.headers || {});
+  headers.set('X-Discord-Session', sessionToken);
+  return nativeFetch(input, { ...init, headers });
+};
+
+async function loginInActivity(sdk, needGuild) {
+  const scope = needGuild ? ['identify', 'guilds.members.read'] : ['identify'];
+  const { code } = await sdk.commands.authorize({
+    client_id: clientId, response_type: 'code', state: '', prompt: 'none', scope,
+  });
+  const r = await nativeFetch('auth/discord/activity', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }),
+  });
+  if (!r.ok) throw new Error('サーバーでログインを確認できませんでした');
+  const j = await r.json();
+  await sdk.commands.authenticate({ access_token: j.access_token });
+  sessionToken = j.session;
+  window.discordIdentity = j.identity;
+}
 
 if (params.has('frame_id') && clientId) {
   try {
@@ -16,6 +41,15 @@ if (params.has('frame_id') && clientId) {
     const sdk = new DiscordSDK(clientId);
     await sdk.ready();
     window.discordSdk = sdk;
+    const cfg = await nativeFetch('auth/discord/config').then(r => r.ok ? r.json() : null);
+    if (cfg && cfg.discord_login) {
+      try {
+        await loginInActivity(sdk, cfg.guild);
+      } catch (e) {
+        // ログインできなくても、舞台は使える（名前は入力した名前になる）
+        console.warn('[Discord] アクティビティ内のログインに失敗しました', e);
+      }
+    }
   } catch (_) {
     // SDK が使えなくても、舞台の表示自体は続ける
   }

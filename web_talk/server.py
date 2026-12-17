@@ -580,8 +580,8 @@ def identity_from_request(request: web.Request) -> dict | None:
     """Discord ログイン済みなら、その人の表示名・アイコンを返す（未ログインは None）。"""
     if not oauth_enabled():
         return None
-    body = chat_sync.verify_session(request.cookies.get("discord_session", ""),
-                                    OAUTH_STATE_SECRET, time.time())
+    token = request.headers.get("X-Discord-Session") or request.cookies.get("discord_session", "")
+    body = chat_sync.verify_session(token, OAUTH_STATE_SECRET, time.time())
     if not body:
         return None
     return {"id": str(body.get("id", "")), "name": chat_sync.clean_name(body.get("name")),
@@ -825,7 +825,7 @@ async def stage_action(request: web.Request) -> web.Response:
 # ===== Discord ログイン（OAuth2、任意。アクセスキーは今まで通り必須） =====
 
 async def auth_config(request: web.Request) -> web.Response:
-    return web.json_response({"discord_login": oauth_enabled()})
+    return web.json_response({"discord_login": oauth_enabled(), "guild": bool(DISCORD_GUILD_ID)})
 
 
 async def auth_me(request: web.Request) -> web.Response:
@@ -851,6 +851,66 @@ async def auth_discord_start(request: web.Request) -> web.Response:
     return response
 
 
+async def _discord_profile(session, headers):
+    """Discord の本人情報を返す。部活サーバーの設定があれば、そのサーバーでの名前も使う。失敗時は (None, 応答)。"""
+    async with session.get("https://discord.com/api/users/@me", headers=headers) as resp:
+        if resp.status != 200:
+            return None, json_error("Discordとの通信に失敗しました", 502)
+        me = await resp.json()
+    if DISCORD_GUILD_ID:
+        url = f"https://discord.com/api/users/@me/guilds/{DISCORD_GUILD_ID}/member"
+        async with session.get(url, headers=headers) as resp:
+            if resp.status != 200:
+                return None, json_error("部活サーバーのメンバーだけログインできます", 403)
+            member = await resp.json()
+            me["global_name"] = member.get("nick") or me.get("global_name")
+    return me, None
+
+
+def _discord_payload(me):
+    avatar = None
+    if me.get("avatar"):
+        avatar = f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=128"
+    return {"id": str(me.get("id", "")),
+            "name": chat_sync.clean_name(me.get("global_name") or me.get("username")),
+            "avatar": avatar}
+
+
+async def auth_discord_activity(request: web.Request) -> web.Response:
+    # アクティビティ内のログイン。SDK の authorize で得た code を、ここでトークンに交換する（リダイレクトは使わない）
+    if not oauth_enabled():
+        return json_error("Discordログインは設定されていません", 404)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    code = str(data.get("code", "")) if isinstance(data, dict) else ""
+    if not code:
+        return json_error("認可コードがありません", 400)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.post("https://discord.com/api/oauth2/token", data={
+                "client_id": DISCORD_CLIENT_ID,
+                "client_secret": DISCORD_CLIENT_SECRET,
+                "grant_type": "authorization_code",
+                "code": code,
+            }) as resp:
+                if resp.status != 200:
+                    return json_error("Discordとの通信に失敗しました", 502)
+                access_token = (await resp.json()).get("access_token", "")
+            me, err = await _discord_profile(session, {"Authorization": f"Bearer {access_token}"})
+            if err:
+                return err
+    except aiohttp.ClientError:
+        return json_error("Discordとの通信に失敗しました", 502)
+    payload = _discord_payload(me)
+    return web.json_response({
+        "access_token": access_token,   # SDK の authenticate に渡す（アクティビティ内だけで使う）
+        "session": chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time()),
+        "identity": payload,
+    })
+
+
 async def auth_discord_callback(request: web.Request) -> web.Response:
     if not oauth_enabled():
         return json_error("Discordログインは設定されていません", 404)
@@ -872,26 +932,12 @@ async def auth_discord_callback(request: web.Request) -> web.Response:
                 if resp.status != 200:
                     return json_error("Discordとの通信に失敗しました", 502)
                 token = (await resp.json()).get("access_token", "")
-            headers = {"Authorization": f"Bearer {token}"}
-            async with session.get("https://discord.com/api/users/@me", headers=headers) as resp:
-                if resp.status != 200:
-                    return json_error("Discordとの通信に失敗しました", 502)
-                me = await resp.json()
-            if DISCORD_GUILD_ID:
-                url = f"https://discord.com/api/users/@me/guilds/{DISCORD_GUILD_ID}/member"
-                async with session.get(url, headers=headers) as resp:
-                    if resp.status != 200:
-                        return json_error("部活サーバーのメンバーだけログインできます", 403)
-                    member = await resp.json()
-                    me["global_name"] = member.get("nick") or me.get("global_name")
+            me, err = await _discord_profile(session, {"Authorization": f"Bearer {token}"})
+            if err:
+                return err
     except aiohttp.ClientError:
         return json_error("Discordとの通信に失敗しました", 502)
-    avatar = None
-    if me.get("avatar"):
-        avatar = f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=128"
-    payload = {"id": str(me.get("id", "")),
-               "name": chat_sync.clean_name(me.get("global_name") or me.get("username")),
-               "avatar": avatar}
+    payload = _discord_payload(me)
     response = web.HTTPFound("/?discord=1")
     response.set_cookie("discord_session",
                         chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time()),
@@ -1166,6 +1212,7 @@ app.router.add_get("/auth/discord/config", auth_config)
 app.router.add_get("/api/auth/me", auth_me)
 app.router.add_get("/auth/discord/start", auth_discord_start)
 app.router.add_get("/auth/discord/callback", auth_discord_callback)
+app.router.add_post("/auth/discord/activity", auth_discord_activity)
 app.router.add_get("/api/package/manifest", package_manifest)
 app.router.add_get("/api/package/file/{name}", package_file)
 app.router.add_get("/api/quiz/video", quiz_video)
