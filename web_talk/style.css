@@ -242,7 +242,7 @@
     background: #3a3d46; display: grid; place-items: center; font-size: calc(var(--cu)*17); font-weight: 700; color: #fff; }
   .chatAv img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .chatBody { min-width: 0; flex: 1; }
-  .chatName { line-height: 1.3; font-size: calc(var(--cu)*15.5); font-weight: 700; letter-spacing: -.04em;
+  .chatName { line-height: 1.3; font-size: calc(var(--cu)*15.5); font-weight: 700; letter-spacing: -.025em;
     display: flex; align-items: center; gap: calc(var(--cu)*4); flex-wrap: wrap; color: #fff; }
   .chatName.user { color: #2f9be0; }
   .chatApp { background: #5865f2; color: #fff; font-size: calc(var(--cu)*11); font-weight: 700; letter-spacing: -.02em;
@@ -251,9 +251,9 @@
     font-size: calc(var(--cu)*10.8); font-weight: 500; letter-spacing: -.01em; font-variant-numeric: proportional-nums;
     display: inline-block; transform: translateY(calc(var(--cu)*3)) scaleX(.90); transform-origin: left center; }
   .chatName.user .chatTime { margin-left: calc(var(--cu)*4); }
-  .chatText { font-size: calc(var(--cu)*15.8); letter-spacing: -.045em; line-height: calc(var(--cu)*23.3); margin-top: calc(var(--cu)*1.5);
+  .chatText { font-size: calc(var(--cu)*15.8); letter-spacing: -.03em; line-height: calc(var(--cu)*23.3); margin-top: calc(var(--cu)*1.5);
     word-break: break-word; color: #fff; white-space: pre-wrap; }
-  .chatText .punc { letter-spacing: -.12em; }
+  .chatText .punc { letter-spacing: -.105em; }
   /* --below-chat は入力中表示・絵文字パネルの高さ（app.js が入れる）。↓と＋メニューが入力欄の上に付いてくる */
   #chatDown { position: absolute; right: calc(var(--cu)*15); bottom: calc(var(--cu)*72 + var(--below-chat, 0px) + env(safe-area-inset-bottom));
     width: calc(var(--cu)*37); height: calc(var(--cu)*37); border-radius: calc(var(--cu)*7); background: #252429; color: #adacb2; border: 0;
