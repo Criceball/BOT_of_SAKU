@@ -250,7 +250,7 @@
     background: #232228; border: 1px solid rgba(255,255,255,.09); border-radius: 14px; padding: 6px;
     box-shadow: 0 5px 20px rgba(0,0,0,.35); }
   #plusMenu { left: 14px; min-width: 190px; }
-  #plusMenu button { display: flex; width: 100%; text-align: left; padding: 11px 12px; font-size: 15px;
+  #plusMenu button { display: flex; justify-content: flex-start; width: 100%; text-align: left; padding: 11px 12px; font-size: 15px;
     border-radius: 9px; background: none; border: 0; color: #fff; cursor: pointer; font-family: inherit; }
   #plusMenu button:active { background: #2e2d34; }
   #emojiMenu { right: 14px; }

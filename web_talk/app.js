@@ -1306,8 +1306,11 @@
   }
   function chatNearBottom() {
     const el = $('chatMsgs');
-    return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 60;
   }
+  // ↓ ボタンは、一番下から離れているときだけ出す
+  function updateChatDown() { $('chatDown').hidden = chatNearBottom(); }
+  $('chatMsgs').addEventListener('scroll', updateChatDown, { passive: true });
   // 句読点・括弧類の送り幅を詰めて、Discordアプリの折り返し位置に寄せる（試作v8と同じ）
   function appendChatText(el, text) {
     for (const part of String(text || '').split(/([、。！？：；」』）】〜・…])/)) {
@@ -1364,6 +1367,7 @@
     list.appendChild(wrap);
     while (list.children.length > 120) list.firstChild.remove();
     if (near) scrollChatBottom(false);
+    updateChatDown();
   }
   async function stageAction(body) {
     try {
