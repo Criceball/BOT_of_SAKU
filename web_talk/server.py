@@ -992,7 +992,8 @@ async def _finish_poll_local(delay: float) -> None:
 async def beta_post(request: web.Request) -> web.Response:
     """Discord風画面の入力欄からの投稿。同期チャンネルへ出し、櫻井が反応する。
 
-    「-」始まりは共有しない（Discord 側と同じルール）。絵文字だけ・数字だけ・
+    サイト入力欄の「-」始まりはどこにも共有しない（Discord 側の「-」は
+    独り言として「-」を外してサイトに出る）。絵文字だけ・数字だけ・
     !クイズ / !大喜利 / !投票 は舞台の遊びとして扱い、AI の回数は使わない。
     """
     data = await request.json()
