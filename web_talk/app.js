@@ -198,8 +198,16 @@
   }
 
   // ---- 参加画面：アクセスキーが合っているかを、最初に確かめる ----
+  let discordLoggedIn = false;   // アクティビティで Discord ログイン済み（キーの代わりに、その身元で入る）
+  const keyMissing = () => !$('key').value.trim() && !discordLoggedIn;
+  window.addEventListener('discord-activity-login', () => {
+    discordLoggedIn = true;
+    $('key').hidden = true;
+    $('join-btn').disabled = false;
+    $('joinMsg').textContent = 'Discordで確認しました。参加を押してください';
+  });
   $('key').addEventListener('input', () => {
-    $('join-btn').disabled = !$('key').value.trim();
+    $('join-btn').disabled = keyMissing();
     $('joinMsg').textContent = '';
   });
   $('key').addEventListener('keydown', e => {
@@ -213,13 +221,13 @@
       const r = await fetch('api/check', { method: 'POST', headers: authHeaders() });
       if (!r.ok) {
         $('joinMsg').textContent = r.status === 401 ? 'アクセスキーが違います' : '画面を開けませんでした（もう一度お試しください）';
-        $('join-btn').disabled = !$('key').value.trim();
+        $('join-btn').disabled = keyMissing();
         return;
       }
       quota = await r.json().catch(() => null);
     } catch (_) {
       $('joinMsg').textContent = '通信できませんでした。もう一度お試しください';
-      $('join-btn').disabled = !$('key').value.trim();
+      $('join-btn').disabled = keyMissing();
       return;
     }
     $('joinMsg').textContent = '';
@@ -1142,25 +1150,32 @@
     } catch (_) { commentManager = null; }
     return commentManager;
   }
-  function flowComment(name, text) {
+  // コメントは本文だけを流す。「#」「##」「###」で始まるものは見出しとして大・中・既定の大きさにし、太字にする
+  function flowComment(raw) {
     if (!commentOn) return;
-    emitCanvasComment(name, text);   // Canvas合成PiP中は、そちらの弾幕にも同じコメントを流す
-    const cm = ensureCommentManager();
-    if (cm) {
-      const w = $('stage').getBoundingClientRect().width;
-      cm.send({ mode: 1, text: `${name}：${text}`, stime: 0,
-                size: Math.max(16, Math.min(28, Math.round(w / 45))), color: 0xffffff });
-      return;
+    const h = /^([#＃]{1,3})\s*(.*)$/s.exec(raw);
+    const text = h ? h[2] : raw;
+    emitCanvasComment(text);   // Canvas合成PiP中は、そちらの弾幕にも同じコメントを流す
+    const w = $('stage').getBoundingClientRect().width;
+    const base = Math.max(16, Math.min(28, Math.round(w / 45)));
+    if (!h) {
+      const cm = ensureCommentManager();
+      if (cm) {
+        cm.send({ mode: 1, text, stime: 0, size: base, color: 0xffffff });
+        return;
+      }
     }
+    const level = h ? Math.min(h[1].length, 3) : 0;   // 1=大きい、2=中くらい、3=既定
+    const ratio = { 1: 1.6, 2: 1.3, 3: 1, 0: 1 }[level];
     const layer = $('commentLayer');
     const old = layer.querySelectorAll('.comment');
     for (let i = 0; i < old.length - 40; i++) old[i].remove();
     const el = document.createElement('div');
     el.className = 'comment';
-    el.textContent = `${name}：${text}`;
+    el.textContent = text;
+    if (h) { el.style.fontWeight = 'bold'; el.style.fontSize = `${Math.round(base * ratio)}px`; }
     el.style.top = `${4 + Math.random() * 70}%`;
     layer.appendChild(el);
-    const w = $('stage').getBoundingClientRect().width;
     const anim = el.animate(
       [{ transform: `translateX(${w}px)` }, { transform: `translateX(-${el.offsetWidth}px)` }],
       { duration: 9000 + Math.random() * 3000, easing: 'linear' });
@@ -1267,7 +1282,7 @@
       return;
     }
     if (e.kind === 'poll') { renderPoll(meta.on ? meta : null); if (meta.on) return; }
-    if (e.kind === 'comment') { flowComment(meta.name || '参加者', e.text); return; }
+    if (e.kind === 'comment') { flowComment(e.text); return; }
     if (e.kind === 'reaction') { floatReaction(meta); return; }
     if (e.kind === 'superchat') superchatCard(meta);
     if (e.kind === 'gauge_full') {
@@ -1290,7 +1305,6 @@
     const vv = window.visualViewport;
     if (!vv) return;
     document.documentElement.style.setProperty('--app-height', `${Math.round(vv.height)}px`);
-    if (betaOn) scrollChatBottom(false);
   }
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', fitVisualViewport);
@@ -1298,6 +1312,8 @@
     fitVisualViewport();
   }
   window.addEventListener('orientationchange', () => setTimeout(fitVisualViewport, 300));
+  // 入力欄にフォーカスすると、ブラウザが文書を動かして映像がずれる。部屋の画面の中では文書を動かさない
+  window.addEventListener('scroll', () => { if (!$('room').hidden) window.scrollTo(0, 0); }, { passive: true });
 
   function scrollChatBottom(smooth = true) {
     const el = $('chatMsgs');
@@ -1346,7 +1362,10 @@
     body.className = 'chatBody';
     const nameRow = document.createElement('div');
     nameRow.className = 'chatName' + (entry.app ? '' : ' user');
-    nameRow.appendChild(document.createTextNode(entry.name || '参加者'));
+    const nameText = document.createElement('span');
+    nameText.textContent = entry.name || '参加者';
+    if (entry.color) nameText.style.color = entry.color;
+    nameRow.appendChild(nameText);
     if (entry.app) {
       const badge = document.createElement('span');
       badge.className = 'chatApp';
@@ -1555,12 +1574,12 @@
     } catch (_) { cpDanmaku = null; }   // 読めなければ弾幕なしで合成を続ける
     return cpDanmaku;
   }
-  function emitCanvasComment(name, text) {
+  function emitCanvasComment(text) {
     if (!cpOn) return;
     const dm = ensureCanvasDanmaku();
     if (!dm) return;
     try {
-      dm.emit({ text: `${name}：${text}`, mode: 'rtl',
+      dm.emit({ text, mode: 'rtl',
         style: { font: '700 28px sans-serif', fillStyle: '#ffffff', strokeStyle: '#000000', lineWidth: 3 } });
     } catch (_) {}
   }

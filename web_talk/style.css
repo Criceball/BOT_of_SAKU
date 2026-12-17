@@ -40,6 +40,8 @@
   .switch input:focus-visible + .track { outline: 2px solid #0a84ff; outline-offset: 2px; }
   /* 画面：映像は黒い「舞台」、操作は白いすりガラスの帯 */
   #room { position: fixed; inset: 0; background: var(--parchment); display: flex; flex-direction: column; }
+  /* アクティビティでは、Discord の上の帯（退出など）の下から舞台を始める */
+  html.activity #room { padding-top: 50px; box-sizing: border-box; }
   /* 窓の形は、表示している画像・動画の縦横比に合わせる（初めは縦横 9:16）。黒い帯が見えないようにする */
   #stage {
     --ar: 0.5625;                                   /* 幅 ÷ 高さ（9:16） */

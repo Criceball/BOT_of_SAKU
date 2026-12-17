@@ -33,6 +33,25 @@ def clean_text(text, limit=TEXT_LIMIT):
     return str(text or "").strip()[:limit]
 
 
+_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def safe_color(color):
+    """Discord の役職色（#rrggbb）だけを通す。それ以外は None。"""
+    c = str(color or "")
+    return c if _COLOR_RE.match(c) else None
+
+
+def is_silent(text):
+    """「-」（独り言）と「#」（見出し）で始まる発言は、AI は返事せず、チャットとコメントに出すだけ。"""
+    return str(text or "").strip().startswith(("-", "－", "#", "＃"))
+
+
+def strip_dash(text):
+    """「-」で始まる独り言は、先頭の「-」を外して出す。「#」はコメントの大きさに使うので残す。"""
+    return re.sub(r"^[-－]\s*", "", str(text or "").strip())
+
+
 def is_private(text):
     """「-」始まりは共有しない（同期チャンネルの既存ルールを Web 投稿にも適用する）。"""
     return str(text or "").strip().startswith(("-", "－"))
@@ -96,12 +115,13 @@ class ChatBuffer:
         self.entries = deque(maxlen=limit)
         self.next_id = 1
 
-    def add(self, name, text, now, avatar=None, app=False, src="web"):
+    def add(self, name, text, now, avatar=None, app=False, src="web", color=None):
         entry = {
             "id": self.next_id,
             "name": clean_name(name),
             "text": clean_text(text, 1000),
             "avatar": safe_avatar_url(avatar),
+            "color": safe_color(color),
             "app": bool(app),
             "src": src,
             "at": int(now),

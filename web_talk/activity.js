@@ -34,6 +34,7 @@ async function loginInActivity(sdk, needGuild) {
   await sdk.commands.authenticate({ access_token: j.access_token });
   sessionToken = j.session;
   window.discordIdentity = j.identity;
+  window.dispatchEvent(new Event('discord-activity-login'));   // 参加画面で、キーの代わりに参加できるようにする
 }
 
 if (params.has('frame_id') && clientId) {

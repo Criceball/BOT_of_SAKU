@@ -142,7 +142,7 @@ async def require_access_key(request: web.Request, handler):
         given = request.headers.get("X-Access-Key", "")
         if DEV_ACCESS_KEY and hmac.compare_digest(given, DEV_ACCESS_KEY):
             request["unlimited"] = True
-        elif not (ACCESS_KEY and hmac.compare_digest(given, ACCESS_KEY)):
+        elif not (ACCESS_KEY and hmac.compare_digest(given, ACCESS_KEY)) and not discord_activity_session(request):
             return json_error("アクセスキーが違います", 401)
     return await handler(request)
 
@@ -311,12 +311,23 @@ def is_own_post(message_id) -> bool:
         return False
 
 
+# bot の名前とアイコン（Discord の表示名・サーバーのアイコン）。起動時に bot が入れる
+BOT_IDENTITY = {"name": "", "avatar": None}
+
+
+def set_bot_identity(name: str, avatar: str | None) -> None:
+    BOT_IDENTITY["name"] = chat_sync.clean_name(name)
+    BOT_IDENTITY["avatar"] = chat_sync.safe_avatar_url(avatar)
+
+
 def ai_display_name() -> str:
-    return bot_drive.setting("BETA_NAME", BETA_NAME) or "櫻井"
+    return BOT_IDENTITY["name"] or bot_drive.setting("BETA_NAME", BETA_NAME) or "櫻井"
 
 
-def chat_add(name: str, text: str, avatar=None, app: bool = False, src: str = "web") -> dict:
-    return chat_buffer.add(name, text, time.time(), avatar=avatar, app=app, src=src)
+def chat_add(name: str, text: str, avatar=None, app: bool = False, src: str = "web", color=None) -> dict:
+    if app and avatar is None:
+        avatar = BOT_IDENTITY["avatar"]   # bot の発言は、bot と同じアイコンで出す
+    return chat_buffer.add(name, text, time.time(), avatar=avatar, app=app, src=src, color=color)
 
 
 async def post_to_discord(name: str, text: str, avatar=None) -> str:
@@ -410,7 +421,7 @@ def stage_superchat(user_key: str, name: str, amount) -> tuple[dict, str]:
 
 
 def stage_comment(name: str, text: str) -> None:
-    """Discord のユーザーの発言を、サイトで右から左へ流すコメントとして記録する（読み上げはしない）。"""
+    """Discord のユーザーの発言を、サイトで流すコメントとして記録する（読み上げはしない）。コメントは本文だけ。"""
     stage_event("comment", text[:60], {"name": name, "src": "discord"})
 
 
@@ -442,12 +453,12 @@ def _safe(text: str) -> str:
     return text.replace("<", "＜").replace(">", "＞")
 
 
-def beta_add(speaker: str, text: str, sentences: list | None = None, avatar=None) -> dict:
+def beta_add(speaker: str, text: str, sentences: list | None = None, avatar=None, color=None) -> dict:
     entry = {"id": beta["next_id"], "speaker": speaker, "text": text, "sentences": sentences}
     if speaker == "AI":
         chat_add(ai_display_name(), text, app=True, src="ai")
     elif speaker:
-        chat_add(speaker, text, avatar=avatar, src="chat")
+        chat_add(speaker, text, avatar=avatar, src="chat", color=color)
     beta["next_id"] += 1
     beta["log"].append(entry)
     del beta["log"][:-BETA_LOG_LIMIT]
@@ -464,7 +475,7 @@ def discord_force_crazy() -> bool:
         return False
 
 
-async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None) -> dict:
+async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     crazy = crazy or discord_force_crazy()
     now = time.time()
@@ -474,7 +485,7 @@ async def beta_reply(name: str | None, text: str | None, crazy: bool = False, av
         stage_state.calm(text, now)   # 「落ち着いて」「本物」などで、ゲージが下がる
     crazy = crazy or stage_state.is_crazy(now)   # 狂気状態の間は、ずっと狂って話す
     rough = stage_state.rough(now)
-    user_entry = beta_add(name, text, avatar=avatar) if name else None
+    user_entry = beta_add(name, text, avatar=avatar, color=color) if name else None
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
     ask = "次の発言に、AI として返事をしてください。" if user_entry else "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
@@ -574,6 +585,14 @@ async def beta_feed(request: web.Request) -> web.Response:
 
 def oauth_enabled() -> bool:
     return bool(DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET and DISCORD_REDIRECT_URI)
+
+
+def discord_activity_session(request: web.Request) -> bool:
+    """アクティビティ内で Discord ログイン済み（X-Discord-Session が正しい）なら、アクセスキーの代わりになる。"""
+    if not oauth_enabled():
+        return False
+    body = chat_sync.verify_session(request.headers.get("X-Discord-Session", ""), OAUTH_STATE_SECRET, time.time())
+    return bool(body)
 
 
 def identity_from_request(request: web.Request) -> dict | None:
