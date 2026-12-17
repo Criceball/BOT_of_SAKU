@@ -1207,6 +1207,17 @@ async def start_health_server() -> None:
     await web.TCPSite(runner, "0.0.0.0", int(port)).start()
 
 
+async def sync_global_commands() -> None:
+    # Activity のエントリーポイント（type 4）は、全体上書きに含めないと消せず 50240 で失敗する。
+    # 既存のものを、そのままの形で上書きの内容に含める（全サーバーで今までどおり出る）。
+    app_id = bot.application_id
+    payload = [c.to_dict(bot.tree) for c in bot.tree._get_all_commands()]
+    for c in await bot.http.get_global_commands(app_id):
+        if c.get("type") == 4:
+            payload.append({k: v for k, v in c.items() if k not in ("id", "application_id", "version")})
+    await bot.http.bulk_upsert_global_commands(app_id, payload=payload)
+
+
 async def setup_hook() -> None:
     # 再起動の後も、今日の使用量を続きから数えられるように、保存された値を読み直す
     today = today_jst()
@@ -1225,7 +1236,7 @@ async def setup_hook() -> None:
     # 全体上書きは、Activity のエントリーポイント（自動のコマンド）を消せずに失敗することがある（50240）
     # 失敗してもボットは起動し続ける（登録済みのコマンドはそのまま使える）
     try:
-        await bot.tree.sync()
+        await sync_global_commands()
     except discord.HTTPException as e:
         print(f"[同期] スラッシュコマンドを登録できませんでした: {e!r}", flush=True)
     bot.loop.create_task(auto_talk_loop())   # 話すチャンネルが無ければ、何もしない
