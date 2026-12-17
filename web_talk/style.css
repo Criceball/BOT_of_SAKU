@@ -241,14 +241,14 @@
   #chatText:focus { outline: none; }
   .chatIcon { width: 42px; height: 44px; display: grid; place-items: center; flex: none; border-radius: 50%;
     background: none; border: 0; color: #adacb2; cursor: pointer; padding: 0; }
-  .chatIcon svg { width: 17px; height: 17px; }
+  .chatIcon img { width: 17px; height: 17px; display: block; }
   #chatSend { display: none; width: 40px; height: 40px; border-radius: 50%; background: #5865f2;
     place-items: center; flex: none; border: 0; color: #fff; cursor: pointer; padding: 0; }
-  #chatSend svg { width: 20px; height: 20px; }
+  #chatSend img { width: 20px; height: 20px; display: block; }
   .chatPill.typing #chatSend { display: grid; }
   #plusMenu, #emojiMenu { position: absolute; bottom: calc(96px + env(safe-area-inset-bottom)); z-index: 7;
     background: #232228; border: 1px solid rgba(255,255,255,.09); border-radius: 14px; padding: 6px;
-    box-shadow: 0 8px 28px rgba(0,0,0,.55); }
+    box-shadow: 0 5px 20px rgba(0,0,0,.35); }
   #plusMenu { left: 14px; min-width: 190px; }
   #plusMenu button { display: flex; width: 100%; text-align: left; padding: 11px 12px; font-size: 15px;
     border-radius: 9px; background: none; border: 0; color: #fff; cursor: pointer; font-family: inherit; }

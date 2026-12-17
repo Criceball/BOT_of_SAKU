@@ -169,6 +169,8 @@ VENDOR_FILES = {
     "danmaku.canvas.min.js": "text/javascript",
     "jszip.min.js": "text/javascript",
     "discord-embedded-app-sdk.mjs": "text/javascript",
+    "icon-emoji.svg": "image/svg+xml",
+    "icon-send.svg": "image/svg+xml",
 }
 
 
