@@ -191,3 +191,16 @@ class IdleViewTest(unittest.TestCase):
         s = Stage()
         s.idle_view(0, ["idle1", "idle2"])
         self.assertEqual(s.idle_view(1, ["idle9"])["name"], "idle9")
+
+
+class ReactionThrottleTest(unittest.TestCase):
+    def test_same_emoji_rapid_tap_is_throttled_not_error(self):
+        # 連打で429にせず、ゲージだけ間引く（タップ無反応に見せない）
+        s = Stage()
+        first = s.react("u", "a", "👏", 100.0)
+        second = s.react("u", "a", "👏", 100.5)
+        self.assertFalse(first["throttled"])
+        self.assertTrue(second["throttled"])
+        self.assertEqual(second["gauge"], first["gauge"])
+        third = s.react("u", "a", "🎉", 100.6)   # 別の絵文字は通る
+        self.assertFalse(third["throttled"])

@@ -18,7 +18,9 @@ class CleanTest(unittest.TestCase):
 
     def test_avatar_only_discord_cdn(self):
         ok = "https://cdn.discordapp.com/avatars/123/abc.png?size=128"
-        self.assertEqual(chat_sync.safe_avatar_url(ok), ok)
+        # 表示は小さいので size=64 にそろえる（履歴のアイコン読み込みを軽くする）
+        self.assertEqual(chat_sync.safe_avatar_url(ok),
+                         "https://cdn.discordapp.com/avatars/123/abc.png?size=64")
         self.assertIsNone(chat_sync.safe_avatar_url("https://example.com/x.png"))
         self.assertIsNone(chat_sync.safe_avatar_url("javascript:alert(1)"))
 

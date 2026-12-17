@@ -1,5 +1,38 @@
 (() => {
   const $ = id => document.getElementById(id);
+  // 静かなエラーを見つけられるよう、画面のエラーをサーバーのログへ送る。
+  // 個人情報は送らない。同じエラーはまとめ、1回の表示で最大5件まで。
+  const reportedErrors = new Set();
+  function reportClientError(message, source) {
+    const msg = String(message || '').slice(0, 300);
+    if (!msg || reportedErrors.has(msg) || reportedErrors.size >= 5) return;
+    reportedErrors.add(msg);
+    try {
+      fetch('api/client-error', {
+        method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json', 'X-Access-Key': ($('key') || {}).value || '' },
+        body: JSON.stringify({ message: msg, source: String(source || '').slice(0, 80) }),
+      }).catch(() => {});
+    } catch (_) {}
+  }
+  window.addEventListener('error', e => reportClientError(e.message, 'window'));
+  window.addEventListener('unhandledrejection', e => reportClientError(`rejection: ${e.reason}`, 'promise'));
+  // 通信が止まったまま「反応しない」状態にならないよう、取得系にも上限を付ける
+  function fetchTimeout(url, init = {}, ms = 10000) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    return fetch(url, { ...init, signal: ctl.signal }).finally(() => clearTimeout(timer));
+  }
+  // β版でも見えるお知らせ（status は設定画面の中なのでβ版では見えない）
+  let toastTimer = null;
+  function showToast(text) {
+    const el = $('chatToast');
+    if (!el || !text) return;
+    el.textContent = text;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
+  }
   // Discordアクティビティ内かどうか（Discordが frame_id 等を付けて開く）。
   // アクティビティでは舞台（β版）として開き、小窓・全画面など意味のない操作は出さない。
   const activityParams = new URLSearchParams(location.search);
@@ -18,6 +51,21 @@
       v.preload = 'auto';
       v.src = url;
       $('stage').insertBefore(v, $('placeholder'));
+      videoPool.set(url, v);
+      // 要素を溜め続けるとデコード済み映像でメモリを食い、全体が重くなる。
+      // 使っていない古いものから外す（いま映っているものは残す）。
+      while (videoPool.size > 4) {
+        const oldest = [...videoPool.entries()].find(([, el]) => el !== cur && el !== v);
+        if (!oldest) break;
+        videoPool.delete(oldest[0]);
+        oldest[1].pause();
+        oldest[1].removeAttribute('src');
+        oldest[1].load();
+        oldest[1].remove();
+      }
+    } else {
+      const v = videoPool.get(url);   // 最近使った順に並べ直す
+      videoPool.delete(url);
       videoPool.set(url, v);
     }
     return videoPool.get(url);
@@ -271,12 +319,15 @@
       // 自動入室では操作が無く resume が返らないことがあるので、待たない
       if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
     } catch (_) {}
-    await loadFiller();
-    try {
-      const me = await fetch('api/auth/me', { headers: authHeaders() });
-      if (me.ok) discordIdentity = (await me.json()).identity;
-      if (discordIdentity) betaName = discordIdentity.name;
-    } catch (_) {}
+    // 相づち・身元の確認で入室を待たせない（通信が止まると参加ボタンが
+    // 無反応に見えるため）。身元が後から分かったら名前だけ合わせる。
+    loadFiller();
+    fetchTimeout('api/auth/me', { headers: authHeaders() }, 8000)
+      .then(async me => {
+        if (!me.ok) return;
+        discordIdentity = (await me.json()).identity;
+        if (discordIdentity) betaName = discordIdentity.name;
+      }).catch(() => {});
     $('join').hidden = true;
     $('room').hidden = false;
     showIdle();
@@ -294,14 +345,14 @@
       try { savedName = localStorage.getItem('betaName') || ''; } catch (_) {}
       setBeta(true, savedName || undefined);   // 前回の続き。名前の聞き直しはしない
     } else if (voiceOn) beginListening();   // 声入力は、入ったら自動で聞き始める
-    await loadPackageFromServer();   // アクセスキーが合ったら、パッケージを最初に読み込む
+    loadPackageFromServer();   // パッケージ読み込みで画面を待たせない（後ろで読む）
   }
   $('join-btn').onclick = async () => {
     $('join-btn').disabled = true;
     $('joinMsg').textContent = '確かめています…';
     let quota = null;
     try {
-      const r = await fetch('api/check', { method: 'POST', headers: authHeaders() });
+      const r = await fetchTimeout('api/check', { method: 'POST', headers: authHeaders() }, 15000);
       if (!r.ok) {
         $('joinMsg').textContent = r.status === 401 ? 'アクセスキーが違います' : '画面を開けませんでした（もう一度お試しください）';
         $('join-btn').disabled = keyMissing();
@@ -321,7 +372,7 @@
   async function tryAutoJoin() {
     if (entered) return;
     try {
-      const r = await fetch('api/check', { method: 'POST', headers: authHeaders() });
+      const r = await fetchTimeout('api/check', { method: 'POST', headers: authHeaders() }, 15000);
       if (!r.ok) { if (r.status === 401) clearRememberToken(); return; }
       const quota = await r.json().catch(() => null);
       if (quota) saveRememberToken(quota.remember_token);
@@ -407,6 +458,7 @@
     }
     if (!v) { if (el === idleFront) { idleOn = false; showIdle(); } return; }
     el.dataset.name = v.name;
+    v.usedAt = Date.now();
     let url = v.url;
     if (!url) {
       try {
@@ -414,6 +466,16 @@
         if (!r.ok) throw new Error(String(r.status));
         url = URL.createObjectURL(await r.blob());
         v.url = url;   // 覚えておく（サーバー決定で戻ってきたときに取り直さない）
+        v.usedAt = Date.now();
+        // 全idleをメモリに溜めると重くなるので、最近使った4本だけ残す
+        const cached = idleVids.filter(x => x.url && x !== v)
+          .sort((a, b) => (a.usedAt || 0) - (b.usedAt || 0));
+        while (cached.length >= 4) {
+          const old = cached.shift();
+          if (old.name === idleFront.dataset.name || old.name === idleBack.dataset.name) continue;
+          URL.revokeObjectURL(old.url);
+          old.url = null;
+        }
       } catch (_) {
         idleVids = idleVids.filter(x => x !== v);   // 取れなかった動画は外して、次を選ぶ
         updateIdleName();
@@ -665,12 +727,28 @@
       if (!b) throw new Error(`中身がありません: ${entry.file}`);
       return new Blob([b], { type: guessType(entry.name) });
     };
-    // 中身は並べて取る（1つずつ待つと、その分だけ準備が遅くなる）
+    // 中身は並べて取る（1つずつ待つと、その分だけ準備が遅くなる）。
+    // サーバーのパッケージ（lazy）では、まず待機画像だけ取り、話している時の
+    // 動画・画像は画面が出たあとに後ろで取る（入室直後の通信を軽くする）。
     const [talkBlob, imageBlob, talkImgBlob] = await Promise.all([
-      manifest.talk ? load(manifest.talk) : null,
+      manifest.talk && !lazy ? load(manifest.talk) : null,
       manifest.image ? load(manifest.image) : null,
-      manifest.talkImage ? load(manifest.talkImage) : null,
+      manifest.talkImage && !lazy ? load(manifest.talkImage) : null,
     ]);
+    if (lazy && (manifest.talk || manifest.talkImage)) {
+      const defer = () => {
+        if (manifest.talk) load(manifest.talk).then(blob => {
+          if (talkUrl) URL.revokeObjectURL(talkUrl);
+          talkUrl = URL.createObjectURL(blob);
+          talkEntry = { blob, name: manifest.talk.name };
+          $('talkName').textContent = manifest.talk.name;
+        }).catch(() => {});
+        if (manifest.talkImage) load(manifest.talkImage)
+          .then(blob => setTalkImage(blob, manifest.talkImage.name)).catch(() => {});
+      };
+      if (window.requestIdleCallback) requestIdleCallback(defer, { timeout: 4000 });
+      else setTimeout(defer, 1500);
+    }
     const moodEntries = lazy
       ? (manifest.moods || []).map(m => ({ kw: m.kw, name: m.name, file: m.file }))
       : await Promise.all((manifest.moods || []).map(async m =>
@@ -722,7 +800,7 @@
     statusEl.textContent = "パッケージを読み込んでいます…";
     try {
       // Google ドライブの「package」フォルダ（manifest.json と中身）を優先する
-      const m = await fetch('api/package/manifest', { headers: authHeaders() });
+      const m = await fetchTimeout('api/package/manifest', { headers: authHeaders() }, 15000);
       if (m.ok) {
         const n = await applyPackage(await m.json(), async name => {
           const r = await fetch(`api/package/file/${encodeURIComponent(name)}`, { headers: authHeaders() });
@@ -849,7 +927,7 @@
   // 相づちの音声を取っておく（参加するときに一度だけ）
   async function loadFiller() {
     try {
-      const r = await fetch('api/filler', { headers: authHeaders() });
+      const r = await fetchTimeout('api/filler', { headers: authHeaders() }, 8000);
       if (r.ok) fillerUrl = URL.createObjectURL(await r.blob());
     } catch (_) { /* 相づちなしで動く */ }
   }
@@ -1184,10 +1262,12 @@
     updateTypingIndicator();
   }
   // ポーリングは適応間隔：入力中・直近に動きがあったら約1.5秒、通常は約4秒、隠れている間は取らない
-  let betaLastActivity = 0, betaPollInFlight = false, betaPollQueued = false;
+  let betaLastActivity = 0, betaPollInFlight = false, betaPollQueued = false, betaPollFailures = 0;
   function noteBetaActivity() { betaLastActivity = Date.now(); }
   function betaPollDelay() {
     if (document.hidden) return 30000;
+    // 失敗が続くときは間隔を空ける（止まった通信へ取りに行き続けない）
+    if (betaPollFailures > 0) return Math.min(30000, 2000 * 2 ** Math.min(betaPollFailures, 4));
     if (serverTypingName || localTyping || Date.now() - betaLastActivity < 10000) return 1500;
     return 4000;
   }
@@ -1251,8 +1331,9 @@
     if (betaPollInFlight) { betaPollQueued = true; return; }    // 重ねて取りに行かない（終わったらすぐもう一度）
     betaPollInFlight = true;
     try {
-      const r = await fetch(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}`, { headers: authHeaders() });
-      if (!r.ok) return;
+      const r = await fetchTimeout(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}`, { headers: authHeaders() }, 10000);
+      if (!r.ok) { betaPollFailures++; return; }
+      betaPollFailures = 0;
       const j = await r.json();
       const typingName = j.typing && j.typing.name ? String(j.typing.name) : null;
       if (typingName !== serverTypingName) { serverTypingName = typingName; noteBetaActivity(); }
@@ -1284,7 +1365,7 @@
         }
       }
       drainBeta();
-    } catch (_) { /* 次の回に、また取りに行く */ }
+    } catch (_) { betaPollFailures++; /* 次の回に、間隔を空けてまた取りに行く */ }
     finally {
       betaPollInFlight = false;
       if (betaOn) {
@@ -1332,7 +1413,7 @@
   $('commentSwitch').onchange = e => {
     commentOn = e.target.checked; saveSwitch('commentOn', commentOn);
     $('commentLayer').hidden = !commentOn;
-    if (commentManager) { if (commentOn) commentManager.start(); else commentManager.stop(); }
+    if (commentManager && !commentOn) commentManager.stop();
   };
   const gaugeTextEl = $('gaugeText');
   let lastGaugeLit = -1, lastGaugeText = '';
@@ -1399,7 +1480,11 @@
       };
       fit();
       if (window.ResizeObserver) new ResizeObserver(fit).observe($('stage'));
-      if (commentOn) commentManager.start();
+      // ライブラリは10ms間隔のタイマーで動く。コメントが無い間も回し続けると
+      // スマホで常時CPUを食うので、流れている間だけ動かす。
+      commentManager.addEventListener('exitComment', () => {
+        if (commentManager && !commentManager.runline.length) commentManager.stop();
+      });
     } catch (_) { commentManager = null; }
     return commentManager;
   }
@@ -1414,6 +1499,7 @@
     if (!h) {
       const cm = ensureCommentManager();
       if (cm) {
+        cm.start();   // 流れている間だけタイマーを回す（終わったら止まる）
         cm.send({ mode: 1, text, stime: 0, size: base, color: 0xffffff });
         return;
       }
@@ -1536,7 +1622,13 @@
     }
     if (e.kind === 'poll') { renderPoll(meta.on ? meta : null); if (meta.on) return; }
     if (e.kind === 'comment') { flowComment(e.text); return; }
-    if (e.kind === 'reaction') { floatReaction(meta); return; }
+    if (e.kind === 'reaction') {
+      // 自分がタップした分は既に浮かべているので、配信分は重ねない
+      const i = localReactions.findIndex(r => r.emoji === meta.emoji && Date.now() - r.at < 8000);
+      if (i >= 0 && meta.name === betaName) { localReactions.splice(i, 1); return; }
+      floatReaction(meta);
+      return;
+    }
     if (e.kind === 'superchat') superchatCard(meta);
     if (e.kind === 'gauge_full') {
       stage.classList.remove('shake');
@@ -1625,7 +1717,8 @@
     if (last < raw.length) appendPlain(raw.slice(last));
   }
   // batch のときはスクロール判定をしない（まとめて描く側が最後に1回だけ判定する）
-  function renderChatEntry(entry, batch = false) {
+  // frag があるときは、まとめて1回だけDOMへ入れる（履歴80件の描画を軽くする）
+  function renderChatEntry(entry, batch = false, frag = null) {
     const seenKey = entry && entry.discord_id ? `d:${entry.discord_id}` : entry && entry.id;
     if (!entry || chatSeen.has(seenKey)) return;
     chatSeen.add(seenKey);
@@ -1670,8 +1763,8 @@
     body.append(nameRow, textEl);
     wrap.append(av, body);
     const list = $('chatMsgs');
-    list.appendChild(wrap);
-    while (list.children.length > 120) list.firstChild.remove();
+    (frag || list).appendChild(wrap);
+    if (!frag) while (list.children.length > 120) list.firstChild.remove();
     if (batch) return;
     if (near) scrollChatBottom(true);   // 新着は滑らかに追う
     updateChatDown();
@@ -1680,7 +1773,11 @@
   function renderChatEntries(entries, smooth) {
     if (!entries || !entries.length) return;
     const near = chatNearBottom();
-    for (const e of entries) renderChatEntry(e, true);
+    const frag = document.createDocumentFragment();
+    for (const e of entries) renderChatEntry(e, true, frag);
+    const list = $('chatMsgs');
+    list.appendChild(frag);
+    while (list.children.length > 120) list.firstChild.remove();
     if (near) scrollChatBottom(smooth);
     updateChatDown();
   }
@@ -1688,10 +1785,15 @@
     try {
       const r = await post('api/stage/action', { name: betaName, ...body });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) statusEl.textContent = j.error || 'できませんでした';
+      if (!r.ok) { statusEl.textContent = j.error || 'できませんでした'; showToast(j.error || 'できませんでした'); }
+      if (j.chat) renderChatEntry(j.chat);
+      if (j.stage) updateStage(j.stage);   // 次のポーリングを待たずに舞台へ反映する
+      if (j.superchat) superchatCard(j.superchat);
+      if (r.ok) betaPoll();
       return j;
     } catch (_) {
       statusEl.textContent = '通信できませんでした';
+      showToast('通信できませんでした');
       return {};
     }
   }
@@ -1699,14 +1801,26 @@
   function updateChatTyping() {
     $('chatPill').classList.toggle('typing', !!$('chatText').value.trim());
   }
-  let chatSending = false, emojiSending = false;
+  let chatSending = false;
+  const localReactions = [];   // 自分が浮かべた絵文字（配信分と二重に浮かべないため）
   // override があるときは絵文字パネルからの即送信（入力欄の中身はそのまま、入力中表示も出さない）
   async function sendChat(override) {
     const input = $('chatText');
     const text = (override || input.value).trim();
     if (!text) return;
-    if (override ? emojiSending : chatSending) return;
-    if (override) emojiSending = true; else chatSending = true;
+    if (override) {
+      // 絵文字は送信中でもタップを捨てない。まず自分の画面で即座に浮かべる
+      // （配信は次のポーリングで届くため、それだけだと無反応に見える）。
+      const m = /^<(a?):\w{2,32}:(\d{5,25})>$/.exec(text);
+      floatReaction(m ? { url: `https://cdn.discordapp.com/emojis/${m[2]}.${m[1] ? 'gif' : 'png'}?size=64` }
+                      : { emoji: text });
+      localReactions.push({ emoji: text, at: Date.now() });
+      if (localReactions.length > 20) localReactions.shift();
+    } else if (chatSending) {
+      showToast('送信中です。少し待ってくださいね〜');
+      return;
+    }
+    if (!override) chatSending = true;
     if (!override) {
       input.value = '';
       updateChatTyping();
@@ -1718,13 +1832,16 @@
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
         statusEl.textContent = j.error || '送れませんでした';
-        if (!override) { input.value = text; updateChatTyping(); }
+        if (!override) { showToast(j.error || '送れませんでした'); input.value = text; updateChatTyping(); }
         setLocalTyping(false);
         return;
       }
-      if (j.shared === false) statusEl.textContent = '「-」始まりは共有しませんでした';
+      if (j.shared === false) showToast('「-」始まりは共有しませんでした');
       if (!j.id) setLocalTyping(false);   // 返事が無い送信（共有しない分など）は入力中表示を残さない
       if (j.chat) renderChatEntry(j.chat);
+      if (j.reply_chat) renderChatEntry(j.reply_chat);
+      if (j.stage) updateStage(j.stage);
+      if (j.superchat) superchatCard(j.superchat);
       if (j.id && !heard.has(j.id)) {
         heard.add(j.id);
         betaQueue.push({ sentences: j.sentences || [{ emotion: null, text: j.reply }], crazy: !!j.crazy });
@@ -1735,11 +1852,11 @@
       betaPoll();   // 自分の発言と返事をチャット一覧にすぐ反映する（返事が来たら入力中表示も消える）
     } catch (_) {
       statusEl.textContent = '通信できませんでした';
-      if (!override) { input.value = text; updateChatTyping(); }
+      if (!override) { showToast('通信できませんでした'); input.value = text; updateChatTyping(); }
       setLocalTyping(false);
     } finally {
-      if (override) emojiSending = false; else chatSending = false;
-      if (!emojiOpen) input.focus();   // 絵文字パネル表示中はキーボードを出さない（続けて送れるように）
+      if (!override) chatSending = false;
+      if (!override && !emojiOpen) input.focus();   // 絵文字パネル表示中はキーボードを出さない
     }
   }
   $('chatText').addEventListener('input', updateChatTyping);
@@ -1774,7 +1891,7 @@
     if (serverEmojisLoaded) return;
     serverEmojisLoaded = true;
     try {
-      const r = await fetch('api/emojis', { headers: authHeaders() });
+      const r = await fetchTimeout('api/emojis', { headers: authHeaders() }, 10000);
       if (!r.ok) return;
       const list = (await r.json()).emojis || [];
       if (!list.length) return;
@@ -1795,6 +1912,7 @@
         img.src = e.url;
         img.alt = `:${e.name}:`;
         img.loading = 'lazy';
+        img.decoding = 'async';
         b.appendChild(img);
         frag.appendChild(b);
       }
@@ -2222,7 +2340,7 @@
       syncMiniSubtitle();
     } else {
       showIdle();   // 通常の舞台表示へ復帰（音声は途切れさせない）
-      if (commentManager && commentOn) { try { commentManager.start(); } catch (_) {} }
+      // 弾幕タイマーは次のコメントが来たときに再開する（空回ししない）
       noteBetaActivity();
     }
   }

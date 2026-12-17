@@ -48,6 +48,8 @@ def make_app() -> web.Application:
     app.router.add_get("/api/quiz/video", server.quiz_video)
     app.router.add_get("/api/oogiri/bg", server.oogiri_bg)
     app.router.add_get("/api/beta/feed", server.beta_feed)
+    app.router.add_post("/api/beta/post", server.beta_post)
+    app.router.add_post("/api/client-error", server.client_error)
     return app
 
 
@@ -391,3 +393,38 @@ class LoadDriveTest(ServerTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReactionSpamTest(ServerTestBase):
+    async def test_emoji_rapid_taps_do_not_429(self):
+        # 絵文字連打（同じ絵文字10回・別の絵文字8回）で429にならない。
+        # 通常発言の連投制限とは別枠で、間引きは throttled で返す。
+        server.reaction_limiter.hits.clear()
+        server.post_limiter.hits.clear()
+        server.stage_state.reaction_last.clear()
+        for _ in range(10):
+            resp = await self.client.post("/api/beta/post", headers=KEY,
+                                          json={"text": "👏", "name": "計測"})
+            self.assertEqual(resp.status, 200)
+            await resp.read()
+        for emoji in ["🎉", "❤️", "😂", "💪", "🔥", "✨", "⭐", "💯"]:
+            resp = await self.client.post("/api/beta/post", headers=KEY,
+                                          json={"text": emoji, "name": "計測"})
+            self.assertEqual(resp.status, 200, emoji)
+            await resp.read()
+
+    async def test_client_error_endpoint(self):
+        server.client_error_limiter.hits.clear()
+        resp = await self.client.post("/api/client-error", headers=KEY,
+                                      json={"message": "boom", "source": "window"})
+        self.assertEqual(resp.status, 200)
+        await resp.read()
+
+    def test_access_log_filter_keeps_errors(self):
+        import logging
+        f = server._SkipHealthzLog()
+        def rec(msg):
+            return logging.LogRecord("aiohttp.access", logging.INFO, "", 0, msg, (), None)
+        self.assertFalse(f.filter(rec('1.2.3.4 "GET /api/beta/feed?since=0 HTTP/1.1" 200 744')))
+        self.assertTrue(f.filter(rec('1.2.3.4 "POST /api/beta/post HTTP/1.1" 429 64')))
+        self.assertFalse(f.filter(rec('1.2.3.4 "GET /healthz HTTP/1.1" 200 12')))
