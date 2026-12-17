@@ -273,6 +273,64 @@ async def on_ready():
     _stage_server().set_bot_identity(
         (me.display_name if me else bot.user.display_name),
         str((me or bot.user).display_avatar.url))
+    # サーバーのカスタム絵文字と同期チャンネルの直近履歴を、起動時に一度だけ読み込む
+    # （サイトのリクエストごとに Discord API を叩かない）
+    if ch is not None and ch.guild is not None:
+        try:
+            n = _stage_server().set_guild_emojis([
+                {"id": e.id, "name": e.name, "animated": e.animated}
+                for e in ch.guild.emojis if e.is_usable()])
+            print(f"[同期] サーバーの絵文字を {n} 個読みました", flush=True)
+        except Exception as e:
+            print(f"[同期] サーバーの絵文字を読めませんでした: {e!r}", flush=True)
+    if ch is not None:
+        asyncio.create_task(load_sync_history(ch))
+
+
+HISTORY_LIMIT = 80   # サイトのチャットに再現する同期チャンネルの直近履歴
+
+
+def history_entry(message) -> dict | None:
+    """Discord のメッセージ1件をサイトのチャット表示用にする。出さないものは None。
+
+    「-」始まりは共有しない。他の bot の発言は出さない（自分の bot と
+    サイト投稿の Webhook は出す）。添付は名前だけ添える。
+    """
+    from services import chat_sync
+    if chat_sync.is_private(message.content):
+        return None
+    is_own_bot = bot.user is not None and message.author.id == bot.user.id
+    is_webhook = message.webhook_id is not None
+    if message.author.bot and not is_own_bot and not is_webhook:
+        return None
+    text = (message.clean_content or "").strip()
+    if message.attachments:
+        names = "、".join(a.filename for a in message.attachments[:3])
+        text = f"{text} [添付: {names}]".strip()
+    if not text:
+        return None
+    return {
+        "discord_id": str(message.id),
+        "name": (message.author.display_name or "参加者")[:32],
+        "text": text[:1000],
+        "avatar": str(message.author.display_avatar.url),
+        "color": color_hex(getattr(message.author, "color", None)),
+        "app": bool(is_own_bot),
+        "src": "discord",
+        "at": int(message.created_at.timestamp()),
+    }
+
+
+async def load_sync_history(channel) -> None:
+    try:
+        messages = [m async for m in channel.history(limit=HISTORY_LIMIT)]
+    except Exception as e:
+        print(f"[同期] チャンネルの履歴を読めませんでした: {e!r}", flush=True)
+        return
+    messages.reverse()   # 古い順に
+    entries = [e for e in (history_entry(m) for m in messages) if e]
+    added = _stage_server().load_chat_history(entries)
+    print(f"[同期] チャンネルの履歴を {added} 件読みました", flush=True)
 
 
 def is_sync_channel(channel) -> bool:
@@ -345,9 +403,10 @@ def register_web_bridge() -> None:
         start_quiz=_bridge_start_quiz, start_oogiri=_bridge_start_oogiri)
 
 
-async def _stage_post(channel, text: str) -> None:
-    """Discord に書き、サイトでも読み上げる。"""
-    _stage_server().bot_say(text)
+async def _stage_post(channel, text: str, already_in_chat: bool = False) -> None:
+    """Discord に書き、サイトでも読み上げる。挨拶のように既にチャットへ入れた文は二重に出さない。"""
+    if not already_in_chat:
+        _stage_server().bot_say(text)
     sent = await channel.send(text, silent=True, allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
 
@@ -450,7 +509,7 @@ async def handle_stage_command(message: discord.Message, text: str) -> bool:
     if vote:
         from services.stage import StageError
         web_server = _stage_server()
-        web_server.chat_add(message.author.display_name, text, src="discord")
+        web_server.chat_add(message.author.display_name, text, src="discord", discord_id=message.id)
         try:
             await web_server.start_poll_from_web(*vote)
         except StageError as e:
@@ -533,7 +592,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
         body = chat_sync.strip_dash(message.clean_content)[:300]
         if body:
             avatar = str(message.author.display_avatar.url)
-            web_server.chat_add(name, body, avatar=avatar, src="discord", color=color)
+            web_server.chat_add(name, body, avatar=avatar, src="discord", color=color, discord_id=message.id)
             web_server.stage_comment(name, body)
         return
     text = message.clean_content.strip()[:300]
@@ -565,7 +624,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
         except StageError as e:
             await message.channel.send(str(e))
             return
-        web_server.chat_add(name, text, avatar=str(message.author.display_avatar.url), src="discord")
+        web_server.chat_add(name, text, avatar=str(message.author.display_avatar.url), src="discord", discord_id=message.id)
         web_server.chat_add(web_server.ai_display_name(), sc_text, app=True, src="discord")
         sent = await message.channel.send(sc_text, allowed_mentions=discord.AllowedMentions.none())
         web_server.note_own_post(sent.id)
@@ -581,7 +640,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
         return
     greeting = web_server.stage_greet(name)   # 新しい発言者なら入室挨拶
     if greeting:
-        await _stage_post(message.channel, greeting)
+        await _stage_post(message.channel, greeting, already_in_chat=True)
     try:
         async with message.channel.typing():
             entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=str(message.author.display_avatar.url), color=color)

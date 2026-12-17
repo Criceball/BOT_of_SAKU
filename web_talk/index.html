@@ -60,6 +60,7 @@
       <button data-act="superchat">疑似スパチャ</button>
       <button data-act="settings">設定</button>
       <button data-act="normal" id="plusNormal">通常版に戻る</button>
+      <button data-act="logout">ログアウト（ログイン保持を消す）</button>
     </div>
     <div id="typingBar" aria-hidden="true"><span class="typingDots" aria-hidden="true"><i></i><i></i><i></i></span><span id="typingText"></span></div>
     <div id="chatInputBar"><div class="chatPill" id="chatPill">
@@ -78,6 +79,14 @@
       </div>
     </div>
   </section>
+  <div id="miniPlayer" hidden aria-label="音声プレイヤー">
+    <div class="miniIconWrap"><span>櫻</span><img id="miniIcon" alt="" onerror="this.remove()"></div>
+    <div class="miniBody">
+      <div class="miniName">櫻井</div>
+      <div class="miniWave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div id="miniSubtitle"></div>
+    </div>
+  </div>
   <div id="ui">
     <div class="settingsHead"><span>設定</span><button id="settingsClose" type="button">閉じる</button></div>
     <div id="status"></div>

@@ -8,6 +8,7 @@ import atexit
 import gzip
 import hashlib
 import hmac
+import json
 from collections import OrderedDict, defaultdict
 import logging
 import mimetypes
@@ -249,14 +250,59 @@ async def gzip_middleware(request: web.Request, handler):
     return response
 
 
+# ---- ログイン保持（次回はキー入力なしで入れる）----
+# アクセスキー自体は保存しない。キーから導いた鍵で署名した期限付きトークンを
+# HttpOnly Cookie で保持する。キーを変えると署名鍵も変わるので、古いトークンは
+# 自動で失効する。アクティビティ内（別ドメイン iframe で Cookie が通らない）向けに
+# 同じトークンを X-Remember-Token ヘッダーでも受け付ける（クライアントは
+# localStorage に置く。トークンはこのサイトの入室だけに使える署名付きの値）。
+REMEMBER_TTL_SECONDS = 30 * 24 * 3600   # 30日。部活の利用頻度と、漏れたときの被害の釣り合い
+REMEMBER_COOKIE = "remember_token"
+
+
+def _remember_secret() -> str:
+    return hashlib.sha256(f"remember:{ACCESS_KEY}:{DEV_ACCESS_KEY}".encode()).hexdigest()
+
+
+def issue_remember_token(unlimited: bool, now: float | None = None) -> str:
+    return chat_sync.sign_session(
+        {"kind": "remember", "unlimited": bool(unlimited)},
+        _remember_secret(), time.time() if now is None else now,
+        ttl=REMEMBER_TTL_SECONDS)
+
+
+def remember_token_body(request: web.Request) -> dict | None:
+    if not ACCESS_KEY:
+        return None
+    token = request.headers.get("X-Remember-Token", "") or request.cookies.get(REMEMBER_COOKIE, "")
+    body = chat_sync.verify_session(token, _remember_secret(), time.time())
+    if not body or body.get("kind") != "remember":
+        return None
+    return body
+
+
+def set_remember_cookie(response: web.Response, request: web.Request, unlimited: bool) -> str:
+    token = issue_remember_token(unlimited)
+    response.set_cookie(REMEMBER_COOKIE, token, max_age=REMEMBER_TTL_SECONDS,
+                        httponly=True, samesite="Lax", secure=request.scheme == "https",
+                        path="/")
+    return token
+
+
 @web.middleware
 async def require_access_key(request: web.Request, handler):
     # /api/ への呼び出しは、アクセスキーが合っている場合だけ通す
+    # （ログイン保持トークン、またはアクティビティの Discord ログインでも通す）
     if request.path.startswith("/api/"):
         given = request.headers.get("X-Access-Key", "")
         if DEV_ACCESS_KEY and hmac.compare_digest(given, DEV_ACCESS_KEY):
             request["unlimited"] = True
-        elif not (ACCESS_KEY and hmac.compare_digest(given, ACCESS_KEY)) and not discord_activity_session(request):
+        elif ACCESS_KEY and hmac.compare_digest(given, ACCESS_KEY):
+            pass
+        elif (body := remember_token_body(request)) is not None:
+            if body.get("unlimited"):
+                request["unlimited"] = True
+        elif not discord_activity_session(request):
             return json_error("アクセスキーが違います", 401)
     return await handler(request)
 
@@ -487,10 +533,31 @@ def ai_display_name() -> str:
     return BOT_IDENTITY["name"] or "櫻井"
 
 
-def chat_add(name: str, text: str, avatar=None, app: bool = False, src: str = "web", color=None) -> dict:
+def chat_add(name: str, text: str, avatar=None, app: bool = False, src: str = "web",
+             color=None, discord_id=None, at: float | None = None) -> dict:
     if app and avatar is None:
         avatar = BOT_IDENTITY["avatar"]   # bot の発言は、bot と同じアイコンで出す
-    return chat_buffer.add(name, text, time.time(), avatar=avatar, app=app, src=src, color=color)
+    return chat_buffer.add(name, text, time.time() if at is None else at,
+                           avatar=avatar, app=app, src=src, color=color,
+                           discord_id=discord_id)
+
+
+# Discord サーバーのカスタム絵文字（起動時に bot が入れる。リクエストごとに API は叩かない）
+GUILD_EMOJIS: list[dict] = []
+
+
+def set_guild_emojis(raw_list) -> int:
+    GUILD_EMOJIS[:] = chat_sync.normalize_guild_emojis(raw_list)
+    return len(GUILD_EMOJIS)
+
+
+def load_chat_history(raw_entries) -> int:
+    """同期チャンネルの履歴をチャット一覧へ取り込む（起動時に bot が呼ぶ）。"""
+    return chat_buffer.load_history(raw_entries)
+
+
+async def guild_emojis(request: web.Request) -> web.Response:
+    return web.json_response({"emojis": GUILD_EMOJIS})
 
 
 async def post_to_discord(name: str, text: str, avatar=None) -> str:
@@ -549,11 +616,31 @@ def stage_snapshot() -> dict:
 
 
 def stage_greet(name: str) -> str | None:
-    """新しい発言者なら入室挨拶を記録して、その文を返す（Discord 側でも書き込む）。"""
+    """新しい発言者なら入室挨拶を記録して、その文を返す（Discord 側でも書き込む）。
+
+    挨拶は舞台イベント（読み上げ）だけでなくチャット一覧にも入れる。
+    入室した本人の画面にも、既にいる人の画面にも、途中参加者の
+    スナップショットにも表示される。
+    """
     greeting = stage_state.note_speaker(name, time.time())
     if greeting:
+        chat_add(ai_display_name(), greeting, app=True, src="greeting")
         stage_event("greeting", greeting, {"name": name}, speak=True)
     return greeting
+
+
+async def beta_join(request: web.Request) -> web.Response:
+    """サイトへ入室したときに呼ぶ。新しい人なら入室挨拶をチャットへ出す。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    name, _avatar, _key = poster_identity(request, data)
+    greeting = stage_greet(name)
+    chat = chat_buffer.snapshot()[-1] if greeting else None
+    return web.json_response({"ok": True, "greeting": greeting, "chat": chat})
 
 
 def stage_gauge_full(result: dict) -> None:
@@ -943,9 +1030,8 @@ async def beta_post(request: web.Request) -> web.Response:
         return json_error("もうあなたとは話したくない", 429)
     if not count_use(request):
         return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
-    greeting = stage_greet(name)
+    greeting = stage_greet(name)   # チャット一覧への追加は stage_greet が行う
     if greeting:
-        chat_add(ai_display_name(), greeting, app=True, src="web")
         await announce_to_discord(greeting)
     await post_to_discord(name, text, avatar)
     stage_comment(name, text)   # 弾幕にも流す
@@ -1098,7 +1184,7 @@ async def auth_discord_activity(request: web.Request) -> web.Response:
     payload = _discord_payload(me)
     return web.json_response({
         "access_token": access_token,   # SDK の authenticate に渡す（アクティビティ内だけで使う）
-        "session": chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time()),
+        "session": chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time(), ttl=REMEMBER_TTL_SECONDS),
         "identity": payload,
     })
 
@@ -1132,8 +1218,8 @@ async def auth_discord_callback(request: web.Request) -> web.Response:
     payload = _discord_payload(me)
     response = web.HTTPFound("/?discord=1")
     response.set_cookie("discord_session",
-                        chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time()),
-                        max_age=7 * 24 * 3600, httponly=True, samesite="Lax",
+                        chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time(), ttl=REMEMBER_TTL_SECONDS),
+                        max_age=REMEMBER_TTL_SECONDS, httponly=True, samesite="Lax",
                         secure=request.scheme == "https")
     response.del_cookie("discord_oauth_state")
     return response
@@ -1357,8 +1443,24 @@ def drive_download_url(link: str) -> str:
 
 async def check(request: web.Request) -> web.Response:
     # 画面の参加前に、アクセスキーが合っているかを確かめる（合わなければ、ミドルウェアが 401 を返す）
+    # 合っていたらログイン保持トークンを発行し、次回はキー入力なしで入れるようにする。
+    # トークンは Cookie（HttpOnly）と、アクティビティ向けに本文でも返す。
     remaining = remaining_for(request)
-    return web.json_response({"ok": True, "unlimited": remaining is None, "remaining": remaining})
+    response = web.json_response({"ok": True, "unlimited": remaining is None,
+                                  "remaining": remaining})
+    token = set_remember_cookie(response, request, remaining is None)
+    body = json.loads(response.body)
+    body["remember_token"] = token
+    response.body = json.dumps(body, ensure_ascii=False).encode()
+    return response
+
+
+async def auth_logout(request: web.Request) -> web.Response:
+    # ログイン保持を消す（Cookie 削除。クライアント側の localStorage も消してもらう）
+    response = web.json_response({"ok": True})
+    response.del_cookie(REMEMBER_COOKIE, path="/")
+    response.del_cookie("discord_session", path="/")
+    return response
 
 
 async def package(request: web.Request) -> web.StreamResponse:
@@ -1468,6 +1570,9 @@ app.router.add_get("/api/package", package)
 app.router.add_post("/api/reset", reset)
 app.router.add_post("/api/beta/say", beta_say)
 app.router.add_post("/api/beta/post", beta_post)
+app.router.add_post("/api/beta/join", beta_join)
+app.router.add_get("/api/emojis", guild_emojis)
+app.router.add_post("/api/auth/logout", auth_logout)
 app.router.add_post("/api/stage/action", stage_action)
 app.router.add_get("/auth/discord/config", auth_config)
 app.router.add_get("/api/auth/me", auth_me)

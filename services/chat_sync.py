@@ -14,7 +14,7 @@ import json
 import re
 from collections import deque
 
-CHAT_LOG_LIMIT = 80          # サイトに残す直近メッセージ数
+CHAT_LOG_LIMIT = 120          # サイトに残す直近メッセージ数
 NAME_LIMIT = 32              # 表示名の上限（Discord の表示名に合わせる）
 TEXT_LIMIT = 500             # Web 投稿の本文上限（AI 会話の上限とは別に、投稿自体の上限）
 
@@ -115,7 +115,12 @@ class ChatBuffer:
         self.entries = deque(maxlen=limit)
         self.next_id = 1
 
-    def add(self, name, text, now, avatar=None, app=False, src="web", color=None):
+    def add(self, name, text, now, avatar=None, app=False, src="web", color=None,
+            discord_id=None):
+        if discord_id is not None:
+            for e in self.entries:
+                if e.get("discord_id") == str(discord_id):
+                    return e
         entry = {
             "id": self.next_id,
             "name": clean_name(name),
@@ -125,10 +130,53 @@ class ChatBuffer:
             "app": bool(app),
             "src": src,
             "at": int(now),
+            "discord_id": str(discord_id) if discord_id is not None else None,
         }
         self.next_id += 1
         self.entries.append(entry)
         return entry
+
+    def load_history(self, raw_entries):
+        """Discord の履歴（古い順）を既存分と合わせて時刻順に並べ直す。
+
+        discord_id で重複排除し、「-」始まりは入れない。途中参加者の
+        スナップショットが履歴→新着の順になるよう id も振り直す
+        （クライアント側は discord_id でも重複排除する）。
+        戻り値は実際に入った履歴の件数。
+        """
+        by_key = {}
+        for e in self.entries:
+            key = ("discord", e["discord_id"]) if e.get("discord_id") else ("local", e["id"])
+            by_key[key] = dict(e)
+        added = 0
+        for raw in raw_entries or []:
+            if not isinstance(raw, dict):
+                continue
+            text = clean_text(raw.get("text"), 1000)
+            if not text or is_private(text):
+                continue
+            did = str(raw.get("discord_id") or "") or None
+            key = ("discord", did) if did else ("hist", raw.get("at"), raw.get("name"), text)
+            if key in by_key:
+                continue
+            by_key[key] = {
+                "name": clean_name(raw.get("name")),
+                "text": text,
+                "avatar": safe_avatar_url(raw.get("avatar")),
+                "color": safe_color(raw.get("color")),
+                "app": bool(raw.get("app")),
+                "src": raw.get("src") or "discord",
+                "at": int(raw.get("at") or 0),
+                "discord_id": did,
+            }
+            added += 1
+        merged = sorted(by_key.values(), key=lambda e: (e["at"], e.get("discord_id") or ""))
+        merged = merged[-self.limit:]
+        self.entries = deque(merged, maxlen=self.limit)
+        for i, e in enumerate(self.entries, 1):
+            e["id"] = i
+        self.next_id = len(self.entries) + 1
+        return added
 
     @property
     def last_id(self):
@@ -168,6 +216,58 @@ class RateLimiter:
         if len(recent) < self.limit:
             return 0
         return max(1, int(self.window - (now - recent[0])) + 1)
+
+
+# ---- Discord サーバーのカスタム絵文字 ----
+
+CUSTOM_EMOJI_RE = re.compile(r"<(a?):(\w{2,32}):(\d{5,25})>")
+
+
+def custom_emoji_url(emoji_id, animated=False, size=48):
+    if not str(emoji_id).isdigit():
+        return None
+    ext = "gif" if animated else "png"
+    return f"https://cdn.discordapp.com/emojis/{emoji_id}.{ext}?size={int(size)}"
+
+
+def split_custom_emoji(text):
+    """本文を [("text", 文字列), ("emoji", {name,id,animated,url,raw})] に分ける。"""
+    parts = []
+    pos = 0
+    for m in CUSTOM_EMOJI_RE.finditer(str(text or "")):
+        if m.start() > pos:
+            parts.append(("text", str(text)[pos:m.start()]))
+        animated = m.group(1) == "a"
+        parts.append(("emoji", {
+            "name": m.group(2), "id": m.group(3), "animated": animated,
+            "url": custom_emoji_url(m.group(3), animated), "raw": m.group(0),
+        }))
+        pos = m.end()
+    if pos < len(str(text or "")):
+        parts.append(("text", str(text)[pos:]))
+    return parts
+
+
+def normalize_guild_emojis(raw_list, limit=200):
+    """ギルド絵文字一覧をサイト表示用に整える（id・名前が正しいものだけ）。"""
+    out, seen = [], set()
+    for raw in raw_list or []:
+        if not isinstance(raw, dict):
+            continue
+        eid = str(raw.get("id") or "")
+        name = re.sub(r"[^\w]", "", str(raw.get("name") or ""))[:32]
+        if not eid.isdigit() or not name or eid in seen:
+            continue
+        seen.add(eid)
+        animated = bool(raw.get("animated"))
+        out.append({
+            "id": eid, "name": name, "animated": animated,
+            "url": custom_emoji_url(eid, animated, 64),
+            "code": f"<{'a' if animated else ''}:{name}:{eid}>",
+        })
+        if len(out) >= limit:
+            break
+    return out
 
 
 # ---- Discord ログインのセッション（署名付きクッキー。中身は表示名とアイコンだけ） ----
