@@ -1703,7 +1703,8 @@
 
   // Discordログインが設定されているときだけ、参加画面にログインへのリンクを出す
   fetch('auth/discord/config').then(r => r.ok ? r.json() : null)
-    .then(j => { if (j && j.discord_login) $('discordLogin').hidden = false; })
+    // アクティビティ内では SDK でログインするので、リンク（/auth/discord/start）は出さない
+    .then(j => { if (j && j.discord_login && !new URLSearchParams(location.search).has('frame_id')) $('discordLogin').hidden = false; })
     .catch(() => {});
   restoreState();
 })();
