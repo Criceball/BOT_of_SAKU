@@ -345,6 +345,7 @@ STATIC_FILES = {
     "activity.js": "text/javascript",
 }
 VENDOR_FILES = {
+    "figtree.css": "text/css",
     "comment-core-library.css": "text/css",
     "CommentCoreLibrary.min.js": "text/javascript",
     "danmaku.canvas.min.js": "text/javascript",
