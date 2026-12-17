@@ -294,10 +294,14 @@ def history_entry(message) -> dict | None:
     """Discord のメッセージ1件をサイトのチャット表示用にする。出さないものは None。
 
     「-」始まり（独り言）も除外せず渡す。「-」を外す処理は取り込み側
-    （ChatBuffer.load_history）で一度だけ行い、リアルタイム表示と同じ形に
-    する（櫻井が返事しない点は変わらない）。他の bot の発言は出さない
-    （自分の bot とサイト投稿の Webhook は出す）。添付は名前だけ添える。
+    （ChatBuffer.load_history）で一度だけ行う。絵文字ちょうど1文字
+    （サーバー絵文字1個を含む）は出さない（リアクション扱いで、履歴に
+    並ぶと邪魔なため）。他の bot の発言は出さない（自分の bot と
+    サイト投稿の Webhook は出す）。添付は名前だけ添える。
     """
+    from services.stage import is_emoji_only
+    if not message.attachments and is_emoji_only((message.content or "").strip()):
+        return None
     is_own_bot = bot.user is not None and message.author.id == bot.user.id
     is_webhook = message.webhook_id is not None
     if message.author.bot and not is_own_bot and not is_webhook:
@@ -599,16 +603,15 @@ async def sync_channel_reply(message: discord.Message) -> None:
         return
     user_key = f"discord:{message.author.id}"
 
-    # 絵文字ちょうど1文字の発言はリアクションとして数え、サイトのチャットにも出す。
-    # 元の発言は Discord 側にも残す（絵文字2文字以上・文字混じりは通常の発言として扱う）
+    # 絵文字ちょうど1文字の発言はリアクションとしてだけ数え、サイトの
+    # チャットには出さない（Discord 側の元の発言は消さない。
+    # 絵文字2文字以上・文字混じりは通常の発言として扱う）
     raw = message.content.strip()
     if is_emoji_only(raw):
         try:
             web_server.stage_react(user_key, name, raw)
         except StageError:
             pass   # 連打はリアクションに数えない
-        web_server.chat_add(name, raw, avatar=str(message.author.display_avatar.url),
-                            src="discord", color=color, discord_id=message.id)
         return
 
     # 大喜利の受付中は、bot のお題に返信した発言を回答として集める
