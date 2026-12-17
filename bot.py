@@ -267,6 +267,12 @@ async def auto_talk_once() -> None:
 async def on_ready():
     print(f"ログイン成功ですよ〜: {bot.user.name}")
     register_web_bridge()   # サイトの書き込みを、この bot 経由で同期チャンネルへ出せるようにする
+    # サイトのチャットに出す bot の名前とアイコンは、同期チャンネルのサーバーでの表示名と、そのアイコン
+    ch = find_sync_channel()
+    me = ch.guild.me if ch and ch.guild and ch.guild.me else None
+    _stage_server().set_bot_identity(
+        (me.display_name if me else bot.user.display_name),
+        str((me or bot.user).display_avatar.url))
 
 
 def is_sync_channel(channel) -> bool:
@@ -508,18 +514,31 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     web_server.bot_say(f"{name}さん、{'正解ですよ〜' if ok else '残念でしたね〜'}。")
 
 
+def color_hex(colour) -> str | None:
+    """役職の色（Discord の Colour）を #rrggbb に。色が無い（既定）なら None。"""
+    value = getattr(colour, "value", 0) or 0
+    return f"#{value:06x}" if value else None
+
+
 async def sync_channel_reply(message: discord.Message) -> None:
     # Web画面と同じ会話の部屋に入れて、返事を作る（性格は web_persona）。返事はこのチャンネルにも出し、Web画面でも読み上げる
     from prompts import is_crazy
     from services.stage import StageError, is_emoji_only
     from web_talk import server as web_server   # Web画面と同じプログラムの中にある会話の部屋を使う（ここで読むのは、動いている時だけ）
-    # 「-」で始まる発言は、返事もサイトへの共有もしない（独り言など）
-    if message.content.strip().startswith(("-", "－")):
+    from services import chat_sync
+    name = (message.author.display_name or "参加者")[:12]
+    color = color_hex(message.author.color)
+    # 「-」（独り言）と「#」（見出し）は、AI は返事せず、サイトのチャットとコメントに出すだけ（「-」は外して出す）
+    if chat_sync.is_silent(message.content):
+        body = chat_sync.strip_dash(message.clean_content)[:300]
+        if body:
+            avatar = str(message.author.display_avatar.url)
+            web_server.chat_add(name, body, avatar=avatar, src="discord", color=color)
+            web_server.stage_comment(name, body)
         return
     text = message.clean_content.strip()[:300]
     if not text:
         return
-    name = (message.author.display_name or "参加者")[:12]
     user_key = f"discord:{message.author.id}"
 
     # 絵文字だけの発言は、サイトに出して、元の発言は消す（bot は書き直さない）
@@ -565,7 +584,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
         await _stage_post(message.channel, greeting)
     try:
         async with message.channel.typing():
-            entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=str(message.author.display_avatar.url))
+            entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=str(message.author.display_avatar.url), color=color)
     except Exception as e:
         print(f"[同期] 返事を作れませんでした: {e!r}", flush=True)
         return

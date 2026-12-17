@@ -120,5 +120,30 @@ class PollTest(unittest.TestCase):
             Stage().start_poll(0, "q", ["a"])
 
 
+class SilentAndColorTest(unittest.TestCase):
+    def test_silent_prefixes(self):
+        for t in ["-独り言", "－独り言", "#見出し", "＃見出し", "  -x"]:
+            self.assertTrue(chat_sync.is_silent(t), t)
+        for t in ["こんにちは", "1000", "a-b"]:
+            self.assertFalse(chat_sync.is_silent(t), t)
+
+    def test_strip_dash_keeps_hash(self):
+        self.assertEqual(chat_sync.strip_dash("- 独り言"), "独り言")
+        self.assertEqual(chat_sync.strip_dash("－独り言"), "独り言")
+        self.assertEqual(chat_sync.strip_dash("## 見出し"), "## 見出し")
+
+    def test_safe_color_only_hex(self):
+        self.assertEqual(chat_sync.safe_color("#1abc9c"), "#1abc9c")
+        self.assertIsNone(chat_sync.safe_color("red"))
+        self.assertIsNone(chat_sync.safe_color("#12345"))
+        self.assertIsNone(chat_sync.safe_color(None))
+
+    def test_buffer_keeps_color(self):
+        buf = ChatBuffer()
+        entry = buf.add("テスト", "こんにちは", 0, color="#ff0000")
+        self.assertEqual(entry["color"], "#ff0000")
+        self.assertIsNone(buf.add("テスト", "x", 0, color="bad")["color"])
+
+
 if __name__ == "__main__":
     unittest.main()
