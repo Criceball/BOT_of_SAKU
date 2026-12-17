@@ -13,6 +13,8 @@ import os
 import random
 import re
 import resource
+import secrets
+from urllib.parse import urlencode
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -28,7 +30,7 @@ ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 # 性格・安全対策・文字数の上限は、リポジトリの prompts.py を使う
 sys.path.insert(0, str(REPO))
-from services import bot_drive, code_store, knowledge, model_budget, stage as stage_service, usage_store, web_search  # noqa: E402
+from services import bot_drive, chat_sync, code_store, knowledge, model_budget, stage as stage_service, usage_store, web_search  # noqa: E402
 from prompts import (  # noqa: E402
     MAX_CHAT_CHARS,
     build_system_prompt,
@@ -60,6 +62,14 @@ ACCESS_KEY = os.getenv("WEB_ACCESS_KEY", "")  # 空のときは、画面を無�
 PACKAGE_URL = os.getenv("PACKAGE_URL", "")
 # 開発者用のアクセスキー。これで入ると、回数の制限がかからない
 DEV_ACCESS_KEY = os.getenv("WEB_DEV_ACCESS_KEY", "")
+# サイトの書き込みを同期チャンネルへ出す Webhook（任意。無ければ bot 経由で「名前：本文」と書く）
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+# Discord ログイン（OAuth2、任意）。3つそろったときだけ有効。秘密情報は環境変数のみ
+DISCORD_CLIENT_ID = os.getenv("DISCORD_CLIENT_ID", "")
+DISCORD_CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "")
+DISCORD_REDIRECT_URI = os.getenv("DISCORD_REDIRECT_URI", "")
+DISCORD_GUILD_ID = os.getenv("DISCORD_GUILD_ID", "")   # 設定すると、そのサーバーのメンバーだけログインできる
+OAUTH_STATE_SECRET = os.getenv("DISCORD_OAUTH_STATE_SECRET", "") or DISCORD_CLIENT_SECRET
 # 1人（1つのIPアドレス）が1日に話せる回数。開発者用のキーでは制限しない
 WEB_DAILY_LIMIT = 30
 
@@ -159,6 +169,8 @@ VENDOR_FILES = {
     "danmaku.canvas.min.js": "text/javascript",
     "jszip.min.js": "text/javascript",
     "discord-embedded-app-sdk.mjs": "text/javascript",
+    "icon-emoji.svg": "image/svg+xml",
+    "icon-send.svg": "image/svg+xml",
 }
 
 
@@ -266,6 +278,82 @@ stage_log: list[dict] = []
 stage_next_id = 1
 STAGE_LOG_LIMIT = 120
 
+# サイトと同期チャンネルで共有するチャット一覧（直近分だけメモリに持つ）
+chat_buffer = chat_sync.ChatBuffer()
+post_limiter = chat_sync.RateLimiter(limit=5, window=10)    # Web 投稿の連投対策（利用者ごと）
+action_limiter = chat_sync.RateLimiter(limit=10, window=10)  # 舞台の操作（リアクション等）
+# bot.py が登録する Discord への橋渡し（同期チャンネルへの投稿・クイズ開始など）。
+# 未登録（Web だけ起動・bot 未接続）のときは、サイト内だけで完結する。
+discord_bridge: dict = {}
+# 自分たちが出した Discord メッセージの ID（Webhook・bot 経由）。
+# これが戻ってきても反応しない（二重反応・無限ループ防止）。判別は ID で行うので、
+# 他の人が同じ文面を書いても自前投稿にはならない（偽装できない）。
+own_post_ids: set[int] = set()
+
+
+def register_discord_bridge(**funcs) -> None:
+    discord_bridge.update(funcs)
+
+
+def note_own_post(message_id) -> None:
+    try:
+        own_post_ids.add(int(message_id))
+    except (TypeError, ValueError):
+        return
+    if len(own_post_ids) > 500:
+        own_post_ids.difference_update(list(own_post_ids)[:250])
+
+
+def is_own_post(message_id) -> bool:
+    try:
+        return int(message_id) in own_post_ids
+    except (TypeError, ValueError):
+        return False
+
+
+def ai_display_name() -> str:
+    return bot_drive.setting("BETA_NAME", BETA_NAME) or "櫻井"
+
+
+def chat_add(name: str, text: str, avatar=None, app: bool = False, src: str = "web") -> dict:
+    return chat_buffer.add(name, text, time.time(), avatar=avatar, app=app, src=src)
+
+
+async def post_to_discord(name: str, text: str, avatar=None) -> str:
+    """Web 投稿を同期チャンネルへ出す。戻り値は使った経路（webhook / bot / none）。"""
+    if DISCORD_WEBHOOK_URL:
+        payload = chat_sync.webhook_payload(name, text, avatar)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.post(DISCORD_WEBHOOK_URL, params={"wait": "true"}, json=payload) as resp:
+                    if resp.status in (200, 204):
+                        if resp.status == 200:
+                            note_own_post((await resp.json()).get("id"))
+                        return "webhook"
+                    print(f"[同期] Webhook 投稿に失敗しました: {resp.status}", flush=True)
+        except Exception as e:
+            print(f"[同期] Webhook 投稿に失敗しました: {e!r}", flush=True)
+        # Webhook がだめなら bot 経由に落とす
+    send = discord_bridge.get("post_user")
+    if send:
+        try:
+            if await send(chat_sync.format_bot_post(name, text)):
+                return "bot"
+        except Exception as e:
+            print(f"[同期] bot 経由の投稿に失敗しました: {e!r}", flush=True)
+    return "none"
+
+
+async def announce_to_discord(text: str) -> None:
+    """櫻井の返事・結果発表を同期チャンネルへ bot 名義で書く。"""
+    send = discord_bridge.get("post_bot")
+    if not send:
+        return
+    try:
+        await send(text)
+    except Exception as e:
+        print(f"[同期] Discord への書き込みに失敗しました: {e!r}", flush=True)
+
 
 def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = False) -> dict:
     """舞台の出来事を1件記録する。speak=True のものは、サイトが読み上げる（bot が Discord に書いた文）。"""
@@ -282,7 +370,8 @@ def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = Fa
 def stage_snapshot() -> dict:
     now = time.time()
     return {"gauge": stage_state.gauge_value(now), "rough": stage_state.rough(now),
-            "quiz": stage_state.quiz_view(now), "oogiri": stage_state.oogiri_view(now)}
+            "quiz": stage_state.quiz_view(now), "oogiri": stage_state.oogiri_view(now),
+            "poll": stage_state.poll_view(now)}
 
 
 def stage_greet(name: str) -> str | None:
@@ -326,7 +415,8 @@ def stage_comment(name: str, text: str) -> None:
 
 
 def bot_say(text: str, kind: str = "bot", meta: dict | None = None) -> dict:
-    """Discord に bot が書いた文を、サイトでも読み上げる。"""
+    """Discord に bot が書いた文を、サイトでも読み上げ、チャット一覧にも出す。"""
+    chat_add(ai_display_name(), text, app=True, src="discord")
     return stage_event(kind, text, meta, speak=True)
 
 
@@ -352,8 +442,12 @@ def _safe(text: str) -> str:
     return text.replace("<", "＜").replace(">", "＞")
 
 
-def beta_add(speaker: str, text: str, sentences: list | None = None) -> dict:
+def beta_add(speaker: str, text: str, sentences: list | None = None, avatar=None) -> dict:
     entry = {"id": beta["next_id"], "speaker": speaker, "text": text, "sentences": sentences}
+    if speaker == "AI":
+        chat_add(ai_display_name(), text, app=True, src="ai")
+    elif speaker:
+        chat_add(speaker, text, avatar=avatar, src="chat")
     beta["next_id"] += 1
     beta["log"].append(entry)
     del beta["log"][:-BETA_LOG_LIMIT]
@@ -370,7 +464,7 @@ def discord_force_crazy() -> bool:
         return False
 
 
-async def beta_reply(name: str | None, text: str | None, crazy: bool = False) -> dict:
+async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     crazy = crazy or discord_force_crazy()
     now = time.time()
@@ -380,7 +474,7 @@ async def beta_reply(name: str | None, text: str | None, crazy: bool = False) ->
         stage_state.calm(text, now)   # 「落ち着いて」「本物」などで、ゲージが下がる
     crazy = crazy or stage_state.is_crazy(now)   # 狂気状態の間は、ずっと狂って話す
     rough = stage_state.rough(now)
-    user_entry = beta_add(name, text) if name else None
+    user_entry = beta_add(name, text, avatar=avatar) if name else None
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
     ask = "次の発言に、AI として返事をしてください。" if user_entry else "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
@@ -454,19 +548,357 @@ async def beta_feed(request: web.Request) -> web.Response:
     try:
         since = int(request.query.get("since", "-1"))
         stage_since = int(request.query.get("stage_since", "-1"))
+        chat_since = int(request.query.get("chat_since", "-1"))
     except ValueError:
         return json_error("番号が違います", 400)
     last = beta["next_id"] - 1
     stage_last = stage_next_id - 1
     snapshot = stage_snapshot()
     if since < 0:
+        # 途中参加者には、直近のチャット一覧を渡す（読み上げはしない）
         return web.json_response({"entries": [], "last": last, "stage_entries": [],
-                                  "stage_last": stage_last, "stage": snapshot})
+                                  "stage_last": stage_last, "stage": snapshot,
+                                  "chat_entries": chat_buffer.snapshot(),
+                                  "chat_last": chat_buffer.last_id})
     return web.json_response({
         "entries": [e for e in beta["log"] if e["id"] > since], "last": last,
         "stage_entries": [e for e in stage_log if e["id"] > stage_since],
         "stage_last": stage_last, "stage": snapshot,
+        "chat_entries": chat_buffer.since(chat_since) if chat_since >= 0 else [],
+        "chat_last": chat_buffer.last_id,
     })
+
+
+
+# ===== サイトからの書き込みと舞台の操作（Discord風画面） =====
+
+def oauth_enabled() -> bool:
+    return bool(DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET and DISCORD_REDIRECT_URI)
+
+
+def identity_from_request(request: web.Request) -> dict | None:
+    """Discord ログイン済みなら、その人の表示名・アイコンを返す（未ログインは None）。"""
+    if not oauth_enabled():
+        return None
+    body = chat_sync.verify_session(request.cookies.get("discord_session", ""),
+                                    OAUTH_STATE_SECRET, time.time())
+    if not body:
+        return None
+    return {"id": str(body.get("id", "")), "name": chat_sync.clean_name(body.get("name")),
+            "avatar": chat_sync.safe_avatar_url(body.get("avatar"))}
+
+
+def poster_identity(request: web.Request, data: dict) -> tuple[str, str | None, str]:
+    """投稿者の (表示名, アイコンURL, 利用者キー)。ログイン時はクライアントの名前を使わない。"""
+    identity = identity_from_request(request)
+    if identity:
+        return identity["name"], identity["avatar"], f"discord:{identity['id']}"
+    name = chat_sync.clean_name(data.get("name"))
+    return name, None, f"web:{client_id(request)}"
+
+
+async def start_quiz_from_web() -> None:
+    """クイズ開始。bot がいれば同期チャンネルで、無ければサイト内だけで出題する。"""
+    start = discord_bridge.get("start_quiz")
+    if start and await start():
+        return
+    items = stage_service.parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
+    quiz = stage_state.start_quiz(time.time(), items)
+    spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
+    bot_say(f"クイズですよ〜。{quiz['q']} {spoken}")
+    stage_event("quiz", "", {"on": True, "q": quiz["q"], "options": quiz["options"],
+                             "ends_in": max(0, round(quiz["ends_at"] - time.time()))})
+    asyncio.create_task(_finish_quiz_local(quiz["ends_at"] - time.time()))
+
+
+async def _finish_quiz_local(delay: float) -> None:
+    await asyncio.sleep(max(delay, 0))
+    quiz = stage_state.end_quiz()
+    if not quiz:
+        return
+    right = quiz["answer"]
+    stage_event("quiz", "", {"on": False, "q": quiz["q"], "options": quiz["options"],
+                             "answer": right, "why": quiz["why"]})
+    text = f"時間切れですよ〜。正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}"
+    bot_say(text)
+    await announce_to_discord(text)
+
+
+async def start_oogiri_from_web() -> None:
+    start = discord_bridge.get("start_oogiri")
+    if start and await start():
+        return
+    items = stage_service.parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
+    oogiri = stage_state.start_oogiri(time.time(), items)
+    bot_say(f"大喜利ですよ〜。お題は、{oogiri['prompt']}")
+    stage_event("oogiri", "", {"on": True, "prompt": oogiri["prompt"],
+                               "ends_in": max(0, round(oogiri["ends_at"] - time.time()))})
+    asyncio.create_task(_finish_oogiri_local(oogiri["ends_at"] - time.time()))
+
+
+async def _finish_oogiri_local(delay: float) -> None:
+    await asyncio.sleep(max(delay, 0))
+    oogiri = stage_state.end_oogiri()
+    if not oogiri:
+        return
+    stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"]})
+    answers = list(oogiri["answers"].values())
+    if not answers:
+        text = "回答はありませんでしたね〜。"
+    else:
+        best = None
+        if len(answers) > 1:
+            try:
+                best = await stage_judge_oogiri(oogiri["prompt"], answers)
+            except Exception as e:
+                print(f"[大喜利] 採点できませんでした: {e!r}", flush=True)
+        if best is None:
+            best = random.randrange(len(answers))
+        a = answers[best]
+        text = f"一番良かった回答は、{a['name']}さんの「{a['text']}」ですよ〜！"
+    bot_say(text)
+    await announce_to_discord(text)
+
+
+async def start_poll_from_web(question: str, options: list) -> dict:
+    poll = stage_state.start_poll(time.time(), question, options)
+    view = stage_state.poll_view(time.time())
+    stage_event("poll", "", {"on": True, **view})
+    text = f"投票ですよ〜。{poll['q']}（{' / '.join(poll['options'])}）"
+    bot_say(text)
+    await announce_to_discord(text)
+    asyncio.create_task(_finish_poll_local(poll["ends_at"] - time.time()))
+    return view
+
+
+async def _finish_poll_local(delay: float) -> None:
+    await asyncio.sleep(max(delay, 0))
+    counts = stage_state.poll_counts()
+    poll = stage_state.end_poll()
+    if not poll:
+        return
+    stage_event("poll", "", {"on": False, "q": poll["q"], "options": poll["options"],
+                             "counts": counts})
+    best = max(range(len(counts)), key=lambda i: counts[i]) if counts else 0
+    text = f"投票の結果ですよ〜。「{poll['options'][best]}」が{counts[best]}票で一番でしたね〜。"
+    bot_say(text)
+    await announce_to_discord(text)
+
+
+async def beta_post(request: web.Request) -> web.Response:
+    """Discord風画面の入力欄からの投稿。同期チャンネルへ出し、櫻井が反応する。
+
+    「-」始まりは共有しない（Discord 側と同じルール）。絵文字だけ・数字だけ・
+    !クイズ / !大喜利 / !投票 は舞台の遊びとして扱い、AI の回数は使わない。
+    """
+    data = await request.json()
+    text = chat_sync.clean_text(data.get("text"), chat_sync.TEXT_LIMIT)
+    if not text:
+        return json_error("入力が空です", 400)
+    name, avatar, user_key = poster_identity(request, data)
+    if chat_sync.is_private(text):
+        return web.json_response({"ok": True, "shared": False})
+    if not post_limiter.allow(user_key, time.time()):
+        wait = post_limiter.retry_after(user_key, time.time())
+        return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
+
+    # 絵文字だけ → リアクション（チャットには出さない。Discord 側と同じ）
+    if stage_service.is_emoji_only(text):
+        try:
+            result = stage_react(user_key, name, text)
+        except stage_service.StageError as e:
+            return json_error(str(e), 429)
+        return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"]})
+
+    # 数字だけ → 疑似スパチャ
+    if re.fullmatch(r"0|[1-9]\d{0,4}", text):
+        try:
+            result, sc_text = stage_superchat(user_key, name, text)
+        except stage_service.StageError as e:
+            return json_error(str(e), 429)
+        chat_add(ai_display_name(), sc_text, app=True, src="web")
+        await announce_to_discord(sc_text)
+        return web.json_response({"ok": True, "kind": "superchat", "gauge": result["gauge"]})
+
+    # 舞台のコマンド
+    vote = chat_sync.parse_vote_command(text)
+    if vote or text in ("!クイズ", "！クイズ", "!大喜利", "！大喜利"):
+        entry = chat_add(name, text, avatar=avatar, src="web")
+        await post_to_discord(name, text, avatar)
+        try:
+            if vote:
+                await start_poll_from_web(*vote)
+            elif "クイズ" in text:
+                await start_quiz_from_web()
+            else:
+                await start_oogiri_from_web()
+        except stage_service.StageError as e:
+            return json_error(str(e), 409)
+        return web.json_response({"ok": True, "kind": "command", "chat": entry})
+
+    # 大喜利の受付中は、投稿を回答として集める（AI は返事しない）
+    if stage_state.oogiri_view(time.time()):
+        entry = chat_add(name, text, avatar=avatar, src="web")
+        stage_state.submit_oogiri(user_key, name, text, time.time())
+        stage_comment(name, text)
+        await post_to_discord(name, text, avatar)
+        return web.json_response({"ok": True, "kind": "oogiri_answer", "chat": entry})
+
+    # 通常の発言：同期チャンネルへ出し、櫻井が反応して、返事も同期チャンネルへ書く
+    if len(text) > MAX_CHAT_CHARS:
+        return json_error(f"{MAX_CHAT_CHARS}文字までです", 400)
+    if not model_budget.any_available(WEB_CHAIN):
+        return json_error("もうあなたとは話したくない", 429)
+    if not count_use(request):
+        return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
+    greeting = stage_greet(name)
+    if greeting:
+        chat_add(ai_display_name(), greeting, app=True, src="web")
+        await announce_to_discord(greeting)
+    await post_to_discord(name, text, avatar)
+    stage_comment(name, text)   # 弾幕にも流す
+    try:
+        entry = await beta_reply(name, text, is_crazy(text), avatar=avatar)
+    except Exception as e:
+        if not request.get("unlimited"):
+            web_usage[(client_id(request), today())] -= 1
+        return json_error(f"AIとの通信に失敗しました: {e}", 502)
+    await announce_to_discord(entry["text"])
+    return web.json_response({
+        "ok": True, "kind": "chat", "id": entry["id"], "reply": entry["text"],
+        "sentences": entry["sentences"], "crazy": entry["crazy"],
+        "remaining": remaining_for(request),
+    })
+
+
+async def stage_action(request: web.Request) -> web.Response:
+    """＋メニューと絵文字ボタンからの舞台操作。"""
+    data = await request.json()
+    action = str(data.get("action", ""))
+    name, avatar, user_key = poster_identity(request, data)
+    if not action_limiter.allow(user_key, time.time()):
+        return json_error("少し待ってくださいね〜", 429)
+    try:
+        if action == "react":
+            result = stage_react(user_key, name, str(data.get("emoji", "👍")))
+            return web.json_response({"ok": True, "gauge": result["gauge"]})
+        if action == "superchat":
+            result, sc_text = stage_superchat(user_key, name, str(data.get("amount", "")))
+            chat_add(ai_display_name(), sc_text, app=True, src="web")
+            await announce_to_discord(sc_text)
+            return web.json_response({"ok": True, "gauge": result["gauge"]})
+        if action == "quiz":
+            await start_quiz_from_web()
+            return web.json_response({"ok": True})
+        if action == "oogiri":
+            await start_oogiri_from_web()
+            return web.json_response({"ok": True})
+        if action == "poll":
+            question = str(data.get("question", "")).strip()
+            options = data.get("options") or []
+            if not isinstance(options, list):
+                return json_error("選択肢が違います", 400)
+            view = await start_poll_from_web(question, [str(o) for o in options])
+            return web.json_response({"ok": True, "poll": view})
+        if action == "poll_vote":
+            view = stage_state.vote_poll(user_key, int(data.get("index", -1)), time.time())
+            if view is None:
+                return json_error("投票は終わっていますね〜", 409)
+            stage_event("poll", "", {"on": True, **view})
+            return web.json_response({"ok": True, "poll": view})
+        if action == "quiz_answer":
+            accepted = stage_state.answer_quiz(user_key, name, int(data.get("index", -1)), time.time())
+            if not accepted:
+                return json_error("答えは受け付けていませんね〜", 409)
+            ok = int(data["index"]) == stage_state.quiz["answer"]
+            text = f"{name}さん、{'正解ですよ〜' if ok else '残念でしたね〜'}。"
+            bot_say(text)
+            await announce_to_discord(text)
+            return web.json_response({"ok": True, "correct": ok})
+    except stage_service.StageError as e:
+        return json_error(str(e), 409)
+    except (TypeError, ValueError):
+        return json_error("入力が違います", 400)
+    return json_error("知らない操作です", 400)
+
+
+# ===== Discord ログイン（OAuth2、任意。アクセスキーは今まで通り必須） =====
+
+async def auth_config(request: web.Request) -> web.Response:
+    return web.json_response({"discord_login": oauth_enabled()})
+
+
+async def auth_me(request: web.Request) -> web.Response:
+    identity = identity_from_request(request)
+    return web.json_response({"identity": identity})
+
+
+async def auth_discord_start(request: web.Request) -> web.Response:
+    if not oauth_enabled():
+        return json_error("Discordログインは設定されていません", 404)
+    state = secrets.token_urlsafe(24)
+    scopes = "identify guilds.members.read" if DISCORD_GUILD_ID else "identify"
+    params = {
+        "client_id": DISCORD_CLIENT_ID,
+        "redirect_uri": DISCORD_REDIRECT_URI,
+        "response_type": "code",
+        "scope": scopes,
+        "state": state,
+    }
+    response = web.HTTPFound("https://discord.com/oauth2/authorize?" + urlencode(params))
+    response.set_cookie("discord_oauth_state", state, max_age=600, httponly=True,
+                        samesite="Lax", secure=request.scheme == "https")
+    return response
+
+
+async def auth_discord_callback(request: web.Request) -> web.Response:
+    if not oauth_enabled():
+        return json_error("Discordログインは設定されていません", 404)
+    state = request.query.get("state", "")
+    if not state or not hmac.compare_digest(state, request.cookies.get("discord_oauth_state", "")):
+        return json_error("ログインの確認に失敗しました。もう一度お試しください", 400)
+    code = request.query.get("code", "")
+    if not code:
+        return json_error("ログインがキャンセルされました", 400)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.post("https://discord.com/api/oauth2/token", data={
+                "client_id": DISCORD_CLIENT_ID,
+                "client_secret": DISCORD_CLIENT_SECRET,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": DISCORD_REDIRECT_URI,
+            }) as resp:
+                if resp.status != 200:
+                    return json_error("Discordとの通信に失敗しました", 502)
+                token = (await resp.json()).get("access_token", "")
+            headers = {"Authorization": f"Bearer {token}"}
+            async with session.get("https://discord.com/api/users/@me", headers=headers) as resp:
+                if resp.status != 200:
+                    return json_error("Discordとの通信に失敗しました", 502)
+                me = await resp.json()
+            if DISCORD_GUILD_ID:
+                url = f"https://discord.com/api/users/@me/guilds/{DISCORD_GUILD_ID}/member"
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status != 200:
+                        return json_error("部活サーバーのメンバーだけログインできます", 403)
+                    member = await resp.json()
+                    me["global_name"] = member.get("nick") or me.get("global_name")
+    except aiohttp.ClientError:
+        return json_error("Discordとの通信に失敗しました", 502)
+    avatar = None
+    if me.get("avatar"):
+        avatar = f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=128"
+    payload = {"id": str(me.get("id", "")),
+               "name": chat_sync.clean_name(me.get("global_name") or me.get("username")),
+               "avatar": avatar}
+    response = web.HTTPFound("/?discord=1")
+    response.set_cookie("discord_session",
+                        chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time()),
+                        max_age=7 * 24 * 3600, httponly=True, samesite="Lax",
+                        secure=request.scheme == "https")
+    response.del_cookie("discord_oauth_state")
+    return response
 
 
 async def beta_loop(app: web.Application) -> None:
@@ -728,6 +1160,12 @@ app.router.add_post("/api/check", check)
 app.router.add_get("/api/package", package)
 app.router.add_post("/api/reset", reset)
 app.router.add_post("/api/beta/say", beta_say)
+app.router.add_post("/api/beta/post", beta_post)
+app.router.add_post("/api/stage/action", stage_action)
+app.router.add_get("/auth/discord/config", auth_config)
+app.router.add_get("/api/auth/me", auth_me)
+app.router.add_get("/auth/discord/start", auth_discord_start)
+app.router.add_get("/auth/discord/callback", auth_discord_callback)
 app.router.add_get("/api/package/manifest", package_manifest)
 app.router.add_get("/api/package/file/{name}", package_file)
 app.router.add_get("/api/quiz/video", quiz_video)

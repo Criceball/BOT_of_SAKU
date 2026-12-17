@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Virtual「S」</title>
 <!-- CommentCoreLibrary (//github.com/jabbany/CommentCoreLibrary) - Licensed under the MIT license -->
 <link rel="stylesheet" href="vendor/comment-core-library.css">
@@ -16,6 +16,7 @@
     <label for="key">アクセスキー</label>
     <input id="key" type="password" autocomplete="off" placeholder="アクセスキーを入力">
     <button id="join-btn" disabled>参加</button>
+    <a id="discordLogin" class="discord-login" href="auth/discord/start" hidden>Discordでログイン（表示名とアイコンを使う）</a>
     <p id="joinMsg" role="alert"></p>
   </div>
 </section>
@@ -46,7 +47,32 @@
     </div>
     <div id="commentLayer" class="abp"><div id="commentStage" class="container"></div></div>
     <div id="superchatCard"></div>
+    <div id="subtitle" hidden></div>
+    <div id="pollCard" hidden></div>
   </div>
+  <section id="chatPanel" aria-label="チャット" hidden>
+    <main id="chatMsgs" aria-label="メッセージ一覧"></main>
+    <button id="chatDown" aria-label="一番下へ"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v15M5 12l7 7 7-7"/></svg></button>
+    <div id="plusMenu" role="menu" hidden>
+      <button data-act="quiz">クイズを始める</button>
+      <button data-act="vote">投票を始める</button>
+      <button data-act="oogiri">大喜利を始める</button>
+      <button data-act="superchat">疑似スパチャ</button>
+      <button data-act="settings">設定</button>
+      <button data-act="normal" id="plusNormal">通常版に戻る</button>
+    </div>
+    <div id="emojiMenu" role="menu" hidden>
+      <button data-emoji="👍">👍</button><button data-emoji="👏">👏</button>
+      <button data-emoji="🎉">🎉</button><button data-emoji="😂">😂</button>
+      <button data-emoji="❤️">❤️</button>
+    </div>
+    <div id="chatInputBar"><div class="chatPill" id="chatPill">
+      <button class="chatPlus" id="chatPlus" aria-label="メニュー"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
+      <input id="chatText" type="text" placeholder="#櫻井と仲良くなろうへメ..." autocomplete="off" maxlength="500" enterkeyhint="send">
+      <button class="chatIcon" id="chatReact" aria-label="リアクションを送る"><img src="vendor/icon-emoji.svg" alt="" width="17" height="17"></button>
+      <button id="chatSend" aria-label="送信"><img src="vendor/icon-send.svg" alt="" width="20" height="20"></button>
+    </div></div>
+  </section>
   <div id="ui">
     <div id="status"></div>
     <div id="quota" class="hint"></div>
@@ -64,6 +90,7 @@
       <label class="switch"><input type="checkbox" id="commentSwitch"><span class="track"></span><span>コメントを流す</span></label>
       <label class="switch"><input type="checkbox" id="voiceSwitch"><span class="track"></span><span>声で話す</span></label>
       <label class="switch"><input type="checkbox" id="textSwitch"><span class="track"></span><span>手入力</span></label>
+      <label class="switch"><input type="checkbox" id="subtitleSwitch" checked><span class="track"></span><span>字幕</span></label>
     </div>
     <div class="row" id="textRow" hidden>
       <input id="text" type="text" placeholder="文字で入力もできます" maxlength="200">

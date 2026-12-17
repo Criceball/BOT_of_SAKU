@@ -1,0 +1,11 @@
+Discord UI Kit (Figma Community) by Muatex
+(Figma Community file "Discord UI Kit", duplicated copy used 2026-12-17)
+
+The emoji and send icons in this directory (icon-emoji.svg, icon-send.svg)
+were adapted from the "Discord UI Kit" Figma Community file by Muatex,
+with colors adjusted to match the mobile app. The kit's About page asks
+users who found it helpful to give a shout-out to @Muatex; no explicit
+license text was included in the file as of 2026-12-17. This credit is
+kept here in that spirit. Discord and its UI are trademarks of Discord Inc.;
+this project is an unofficial fan-made club tool and is not affiliated
+with Discord Inc.
