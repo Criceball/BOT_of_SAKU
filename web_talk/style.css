@@ -245,8 +245,12 @@
   .chatName { line-height: 1.3; font-size: calc(var(--cu)*15.5); font-weight: 700; letter-spacing: -.025em;
     display: flex; align-items: center; gap: calc(var(--cu)*4); flex-wrap: wrap; color: #fff; }
   .chatName.user { color: #2f9be0; }
+  /* バッジの文字が四角の中で上寄りにならないよう、高さを固定して
+     flex で上下中央に置く（padding 任せだとフォントの行送りでずれる） */
   .chatApp { background: #5865f2; color: #fff; font-size: calc(var(--cu)*11); font-weight: 700; letter-spacing: -.02em;
-    padding: calc(var(--cu)*3.1) calc(var(--cu)*5); border-radius: calc(var(--cu)*4.5); line-height: 1.15; margin-right: calc(var(--cu)*2); }
+    display: inline-flex; align-items: center; justify-content: center;
+    height: calc(var(--cu)*18.8); padding: 0 calc(var(--cu)*5); box-sizing: border-box;
+    border-radius: calc(var(--cu)*4.5); line-height: 1; margin-right: calc(var(--cu)*2); }
   .chatTime { color: #949399; font-family: Roboto, "Helvetica Neue", Arial, "Noto Sans JP", "Noto Sans CJK JP", sans-serif;
     font-size: calc(var(--cu)*10.8); font-weight: 500; letter-spacing: -.01em; font-variant-numeric: proportional-nums;
     display: inline-block; transform: translateY(calc(var(--cu)*3)) scaleX(.90); transform-origin: left center; }

@@ -287,6 +287,88 @@ async def on_ready():
         asyncio.create_task(load_sync_history(ch))
 
 
+def member_identity(author, guild=None) -> dict:
+    """発言者のサーバーでの名前・役職色・アイコン。
+
+    message.author はキャッシュ次第で全体名しか持たない User のことが
+    あるため、サーバーの Member を引き直してニックネームと役職色を取る。
+    Webhook の発言者はメンバーではないので、そのままの名前を使う。
+    """
+    from services import chat_sync
+    member = None
+    if guild is not None and getattr(author, "id", None) is not None:
+        try:
+            member = guild.get_member(author.id)
+        except Exception:
+            member = None
+    if member is None and hasattr(author, "roles"):
+        member = author
+    src = member or author
+    name = chat_sync.guild_display_name(
+        getattr(src, "nick", None), getattr(src, "display_name", None),
+        getattr(src, "global_name", None), getattr(src, "name", None))
+    color = chat_sync.top_role_color(getattr(member, "roles", None)) if member else None
+    if color is None:
+        color = color_hex(getattr(src, "color", None))
+    avatar = None
+    try:
+        avatar = str(src.display_avatar.url)
+    except Exception:
+        avatar = None
+    return {"name": name, "color": color, "avatar": avatar}
+
+
+async def resolve_member_identity(author, guild=None) -> dict:
+    """キャッシュに無いメンバーは REST で引き直してから名前・色を取る。"""
+    ident = member_identity(author, guild)
+    member = guild.get_member(author.id) if guild is not None else None
+    if guild is not None and member is None and not getattr(author, "bot", False):
+        try:
+            member = await guild.fetch_member(author.id)
+        except Exception:
+            member = None
+        if member is not None:
+            ident = member_identity(member, guild)
+    return ident
+
+
+_member_identity_cache: dict = {}
+
+
+async def _bridge_resolve_member(user_id) -> dict | None:
+    """サイト投稿者のサーバーでの名前・役職色・アイコンを返す（橋渡し用）。
+
+    Discord ログインの全体名のままでは、サーバーニックネームと役職色が
+    サイトに出ない。同期チャンネルのサーバーでメンバーを引き直す。
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return None
+    now = time.time()
+    cached = _member_identity_cache.get(uid)
+    if cached and now - cached[0] < 300:
+        return dict(cached[1])
+    channel = find_sync_channel()
+    guild = channel.guild if channel is not None else None
+    if guild is None:
+        return None
+    member = guild.get_member(uid)
+    if member is None:
+        try:
+            member = await guild.fetch_member(uid)
+        except Exception:
+            return None
+    ident = member_identity(member, guild)
+    _member_identity_cache[uid] = (now, ident)
+    return dict(ident)
+
+
+def _bridge_sync_guild_id() -> str:
+    channel = find_sync_channel()
+    return str(channel.guild.id) if channel is not None and channel.guild else ""
+
+
 HISTORY_LIMIT = 80   # サイトのチャットに再現する同期チャンネルの直近履歴
 
 
@@ -312,12 +394,13 @@ def history_entry(message) -> dict | None:
         text = f"{text} [添付: {names}]".strip()
     if not text:
         return None
+    ident = member_identity(message.author, getattr(message, "guild", None))
     return {
         "discord_id": str(message.id),
-        "name": (message.author.display_name or "参加者")[:32],
+        "name": ident["name"],
         "text": text[:1000],
-        "avatar": str(message.author.display_avatar.url),
-        "color": color_hex(getattr(message.author, "color", None)),
+        "avatar": ident["avatar"],
+        "color": ident["color"],
         "app": bool(is_own_bot),
         "src": "discord",
         "at": int(message.created_at.timestamp()),
@@ -406,7 +489,8 @@ def register_web_bridge() -> None:
     """サイト側に Discord への橋渡しを登録する（サイトの書き込みを同期チャンネルへ出すため）。"""
     _stage_server().register_discord_bridge(
         post_user=_bridge_post, post_bot=_bridge_post,
-        start_quiz=_bridge_start_quiz, start_oogiri=_bridge_start_oogiri)
+        start_quiz=_bridge_start_quiz, start_oogiri=_bridge_start_oogiri,
+        resolve_member=_bridge_resolve_member, sync_guild_id=_bridge_sync_guild_id)
 
 
 async def _stage_post(channel, text: str, already_in_chat: bool = False) -> None:
@@ -515,7 +599,9 @@ async def handle_stage_command(message: discord.Message, text: str) -> bool:
     if vote:
         from services.stage import StageError
         web_server = _stage_server()
-        web_server.chat_add(message.author.display_name, text, src="discord", discord_id=message.id)
+        ident = await resolve_member_identity(message.author, getattr(message, "guild", None))
+        web_server.chat_add(ident["name"], text, avatar=ident["avatar"], color=ident["color"],
+                            src="discord", discord_id=message.id)
         try:
             await web_server.start_poll_from_web(*vote)
         except StageError as e:
@@ -563,7 +649,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if channel is None:
         return
     member = payload.member
-    name = (member.display_name if member else "参加者")[:12]
+    name = member_identity(member, getattr(channel, "guild", None))["name"] if member else "参加者"
     web_server = _stage_server()
     idx = NUMBER_EMOJIS.index(str(payload.emoji))
     accepted = web_server.stage_state.answer_quiz(f"discord:{payload.user_id}", name, idx, time.time())
@@ -591,13 +677,12 @@ async def sync_channel_reply(message: discord.Message) -> None:
     from services.stage import StageError, is_emoji_only
     from web_talk import server as web_server   # Web画面と同じプログラムの中にある会話の部屋を使う（ここで読むのは、動いている時だけ）
     from services import chat_sync
-    name = (message.author.display_name or "参加者")[:12]
-    color = color_hex(message.author.color)
+    ident = await resolve_member_identity(message.author, getattr(message, "guild", None))
+    name, color, avatar = ident["name"], ident["color"], ident["avatar"]
     # 「-」（独り言）と「#」（見出し）は、AI は返事せず、サイトのチャットとコメントに出すだけ（「-」は外して出す）
     if chat_sync.is_silent(message.content):
         body = chat_sync.strip_dash(message.clean_content)[:300]
         if body:
-            avatar = str(message.author.display_avatar.url)
             web_server.chat_add(name, body, avatar=avatar, src="discord", color=color, discord_id=message.id)
             web_server.stage_comment(name, body)
         return
@@ -628,7 +713,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
         except StageError as e:
             await message.channel.send(str(e))
             return
-        web_server.chat_add(name, text, avatar=str(message.author.display_avatar.url), src="discord", discord_id=message.id)
+        web_server.chat_add(name, text, avatar=avatar, color=color, src="discord", discord_id=message.id)
         web_server.chat_add(web_server.ai_display_name(), sc_text, app=True, src="discord")
         sent = await message.channel.send(sc_text, allowed_mentions=discord.AllowedMentions.none())
         web_server.note_own_post(sent.id)
@@ -647,7 +732,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
         await _stage_post(message.channel, greeting, already_in_chat=True)
     try:
         async with message.channel.typing():
-            entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=str(message.author.display_avatar.url), color=color)
+            entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=avatar, color=color)
     except Exception as e:
         print(f"[同期] 返事を作れませんでした: {e!r}", flush=True)
         return

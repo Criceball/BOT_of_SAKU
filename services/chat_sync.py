@@ -20,13 +20,83 @@ TEXT_LIMIT = 500             # Web 投稿の本文上限（AI 会話の上限と
 
 # Webhook のユーザー名に使えない名前（Discord の制限）。当たったら後ろに印を付ける
 _RESERVED_NAMES = {"discord", "clyde", "everyone", "here"}
-_AVATAR_RE = re.compile(r"^https://cdn\.discordapp\.com/(?:avatars|embed/avatars)/[\w./-]+(?:\?size=\d+)?$")
+_AVATAR_RE = re.compile(r"^https://cdn\.discordapp\.com/(?:avatars|embed/avatars|guilds/\d+/users/\d+/avatars)/[\w./-]+(?:\?size=\d+)?$")
 
 
 def clean_name(name, fallback="参加者"):
     """表示名を整える。改行・制御文字・メンション記号を除き、長さを切る。"""
     text = re.sub(r"[\x00-\x1f\x7f@#`]", "", str(name or "")).strip()
     return text[:NAME_LIMIT] or fallback
+
+
+def guild_display_name(nick=None, display_name=None, global_name=None, username=None):
+    """サーバーでの名前を優先する（ニックネーム → サーバー表示名 → 全体名）。"""
+    for value in (nick, display_name, global_name, username):
+        if str(value or "").strip():
+            return clean_name(value)
+    return "参加者"
+
+
+def top_role_color(roles):
+    """役職一覧から、一番上にある色付き役職の色を #rrggbb で返す。
+
+    roles は discord.py の Role でも {"position":…, "color":…} でもよい。
+    色は Colour オブジェクト・int・"#rrggbb" のどれでも受ける。
+    """
+    best = None
+    for role in roles or []:
+        if isinstance(role, dict):
+            position = role.get("position", 0)
+            colour = role.get("color", role.get("colour"))
+        else:
+            position = getattr(role, "position", 0)
+            colour = getattr(role, "color", getattr(role, "colour", None))
+        if isinstance(colour, str):
+            value = safe_color(colour)
+            numeric = int(value[1:], 16) if value else 0
+        else:
+            numeric = getattr(colour, "value", colour) or 0
+            try:
+                numeric = int(numeric)
+            except (TypeError, ValueError):
+                numeric = 0
+            value = f"#{numeric:06x}" if numeric else None
+        if not value:
+            continue
+        try:
+            position = int(position or 0)
+        except (TypeError, ValueError):
+            position = 0
+        if best is None or position > best[0]:
+            best = (position, value)
+    return best[1] if best else None
+
+
+def guild_avatar_url(guild_id, user_id, avatar_hash):
+    """サーバー専用アイコンの CDN URL。無ければ None。"""
+    if not (str(guild_id).isdigit() and str(user_id).isdigit() and avatar_hash):
+        return None
+    ext = "gif" if str(avatar_hash).startswith("a_") else "png"
+    return (f"https://cdn.discordapp.com/guilds/{guild_id}/users/{user_id}"
+            f"/avatars/{avatar_hash}.{ext}?size=128")
+
+
+def merge_identity(base, resolved):
+    """ログイン情報に、サーバーでの名前・色・アイコンを上書きする。"""
+    out = dict(base or {})
+    if isinstance(resolved, dict):
+        if str(resolved.get("name") or "").strip():
+            out["name"] = clean_name(resolved["name"])
+        avatar = safe_avatar_url(resolved.get("avatar"))
+        if avatar:
+            out["avatar"] = avatar
+        color = safe_color(resolved.get("color"))
+        if color:
+            out["color"] = color
+    out["name"] = clean_name(out.get("name"))
+    out["avatar"] = safe_avatar_url(out.get("avatar"))
+    out["color"] = safe_color(out.get("color"))
+    return out
 
 
 def clean_text(text, limit=TEXT_LIMIT):

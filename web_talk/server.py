@@ -704,7 +704,7 @@ async def beta_join(request: web.Request) -> web.Response:
         data = {}
     if not isinstance(data, dict):
         data = {}
-    name, _avatar, _key = poster_identity(request, data)
+    name, _avatar, _key, _color = await poster_identity_async(request, data)
     greeting = stage_greet(name)
     chat = chat_buffer.snapshot()[-1] if greeting else None
     return web.json_response({"ok": True, "greeting": greeting, "chat": chat})
@@ -947,16 +947,49 @@ def identity_from_request(request: web.Request) -> dict | None:
     if not body:
         return None
     return {"id": str(body.get("id", "")), "name": chat_sync.clean_name(body.get("name")),
-            "avatar": chat_sync.safe_avatar_url(body.get("avatar"))}
+            "avatar": chat_sync.safe_avatar_url(body.get("avatar")),
+            "color": chat_sync.safe_color(body.get("color"))}
 
 
-def poster_identity(request: web.Request, data: dict) -> tuple[str, str | None, str]:
-    """投稿者の (表示名, アイコンURL, 利用者キー)。ログイン時はクライアントの名前を使わない。"""
+def poster_identity(request: web.Request, data: dict) -> tuple[str, str | None, str, str | None]:
+    """投稿者の (表示名, アイコンURL, 利用者キー, 役職色)。ログイン時はクライアントの名前を使わない。"""
     identity = identity_from_request(request)
     if identity:
-        return identity["name"], identity["avatar"], f"discord:{identity['id']}"
+        return identity["name"], identity["avatar"], f"discord:{identity['id']}", identity.get("color")
     name = chat_sync.clean_name(data.get("name"))
-    return name, None, f"web:{client_id(request)}"
+    return name, None, f"web:{client_id(request)}", None
+
+
+async def enrich_identity(identity: dict | None) -> dict | None:
+    """ログイン情報へ、同期サーバーでの名前・役職色・アイコンを反映する。
+
+    Discord ログインだけでは全体名しか分からず、サーバーニックネームと
+    役職色がサイトに出ない。bot が登録した橋渡しでメンバーを引き直す。
+    引けない環境（bot 未接続・メンバーでない）では元のまま返す。
+    """
+    if not identity:
+        return identity
+    resolve = discord_bridge.get("resolve_member")
+    if not resolve or not identity.get("id"):
+        return identity
+    try:
+        resolved = await resolve(identity["id"])
+    except Exception:
+        resolved = None
+    if not resolved:
+        return identity
+    merged = chat_sync.merge_identity(identity, resolved)
+    merged["id"] = identity["id"]
+    return merged
+
+
+async def poster_identity_async(request: web.Request, data: dict):
+    """poster_identity のサーバー名・役職色つき版。"""
+    identity = await enrich_identity(identity_from_request(request))
+    if identity:
+        return identity["name"], identity["avatar"], f"discord:{identity['id']}", identity.get("color")
+    name = chat_sync.clean_name(data.get("name"))
+    return name, None, f"web:{client_id(request)}", None
 
 
 async def start_quiz_from_web() -> None:
@@ -1058,7 +1091,7 @@ async def beta_post(request: web.Request) -> web.Response:
     text = chat_sync.clean_text(data.get("text"), chat_sync.TEXT_LIMIT)
     if not text:
         return json_error("入力が空です", 400)
-    name, avatar, user_key = poster_identity(request, data)
+    name, avatar, user_key, color = await poster_identity_async(request, data)
     if chat_sync.is_private(text):
         return web.json_response({"ok": True, "shared": False})
 
@@ -1096,7 +1129,7 @@ async def beta_post(request: web.Request) -> web.Response:
     # 舞台のコマンド
     vote = chat_sync.parse_vote_command(text)
     if vote or text in ("!クイズ", "！クイズ", "!大喜利", "！大喜利"):
-        entry = chat_add(name, text, avatar=avatar, src="web")
+        entry = chat_add(name, text, avatar=avatar, color=color, src="web")
         post_task = asyncio.create_task(post_to_discord(name, text, avatar))
         try:
             if vote:
@@ -1116,7 +1149,7 @@ async def beta_post(request: web.Request) -> web.Response:
 
     # 大喜利の受付中は、投稿を回答として集める（AI は返事しない）
     if stage_state.oogiri_view(time.time()):
-        entry = chat_add(name, text, avatar=avatar, src="web")
+        entry = chat_add(name, text, avatar=avatar, color=color, src="web")
         stage_state.submit_oogiri(user_key, name, text, time.time())
         stage_comment(name, text)
         task = asyncio.create_task(post_to_discord(name, text, avatar))
@@ -1139,7 +1172,7 @@ async def beta_post(request: web.Request) -> web.Response:
     post_task = asyncio.create_task(post_to_discord(name, text, avatar))
     stage_comment(name, text)   # 弾幕にも流す
     try:
-        entry = await beta_reply(name, text, is_crazy(text), avatar=avatar)
+        entry = await beta_reply(name, text, is_crazy(text), avatar=avatar, color=color)
     except Exception as e:
         if not request.get("unlimited"):
             web_usage[(client_id(request), today())] -= 1
@@ -1161,7 +1194,7 @@ async def stage_action(request: web.Request) -> web.Response:
     """＋メニューと絵文字ボタンからの舞台操作。"""
     data = await request.json()
     action = str(data.get("action", ""))
-    name, avatar, user_key = poster_identity(request, data)
+    name, avatar, user_key, color = await poster_identity_async(request, data)
     # リアクションは連打が前提なので別枠（超えた分は429にせず間引く）
     if action == "react":
         if not reaction_limiter.allow(user_key, time.time()):
@@ -1218,11 +1251,18 @@ async def stage_action(request: web.Request) -> web.Response:
 # ===== Discord ログイン（OAuth2、任意。アクセスキーは今まで通り必須） =====
 
 async def auth_config(request: web.Request) -> web.Response:
-    return web.json_response({"discord_login": oauth_enabled(), "guild": bool(DISCORD_GUILD_ID)})
+    guild_known = bool(DISCORD_GUILD_ID)
+    if not guild_known:
+        sync_guild_id = discord_bridge.get("sync_guild_id")
+        try:
+            guild_known = bool(sync_guild_id and sync_guild_id())
+        except Exception:
+            guild_known = False
+    return web.json_response({"discord_login": oauth_enabled(), "guild": guild_known})
 
 
 async def auth_me(request: web.Request) -> web.Response:
-    identity = identity_from_request(request)
+    identity = await enrich_identity(identity_from_request(request))
     return web.json_response({"identity": identity})
 
 
@@ -1230,7 +1270,7 @@ async def auth_discord_start(request: web.Request) -> web.Response:
     if not oauth_enabled():
         return json_error("Discordログインは設定されていません", 404)
     state = secrets.token_urlsafe(24)
-    scopes = "identify guilds.members.read" if DISCORD_GUILD_ID else "identify"
+    scopes = "identify guilds.members.read"   # サーバーでの名前を読むため
     params = {
         "client_id": DISCORD_CLIENT_ID,
         "redirect_uri": DISCORD_REDIRECT_URI,
@@ -1250,23 +1290,40 @@ async def _discord_profile(session, headers):
         if resp.status != 200:
             return None, json_error("Discordとの通信に失敗しました", 502)
         me = await resp.json()
-    if DISCORD_GUILD_ID:
-        url = f"https://discord.com/api/users/@me/guilds/{DISCORD_GUILD_ID}/member"
+    guild_id = DISCORD_GUILD_ID
+    if not guild_id:
+        sync_guild_id = discord_bridge.get("sync_guild_id")
+        try:
+            guild_id = str(sync_guild_id() or "") if sync_guild_id else ""
+        except Exception:
+            guild_id = ""
+    if guild_id:
+        url = f"https://discord.com/api/users/@me/guilds/{guild_id}/member"
         async with session.get(url, headers=headers) as resp:
             if resp.status != 200:
-                return None, json_error("部活サーバーのメンバーだけログインできます", 403)
-            member = await resp.json()
-            me["global_name"] = member.get("nick") or me.get("global_name")
+                # 環境変数で制限しているときだけ弾く。同期サーバーから
+                # 推測した場合は、引けなければ全体名のまま進める
+                if DISCORD_GUILD_ID:
+                    return None, json_error("部活サーバーのメンバーだけログインできます", 403)
+            else:
+                member = await resp.json()
+                # サーバーでの名前（ニックネーム）を全体名より優先する
+                me["global_name"] = member.get("nick") or me.get("global_name")
+                guild_avatar = chat_sync.guild_avatar_url(guild_id, me.get("id"), member.get("avatar"))
+                if guild_avatar:
+                    me["_avatar_url"] = guild_avatar
     return me, None
 
 
 def _discord_payload(me):
-    avatar = None
-    if me.get("avatar"):
+    avatar = me.get("_avatar_url")
+    if not avatar and me.get("avatar"):
         avatar = f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=128"
     return {"id": str(me.get("id", "")),
-            "name": chat_sync.clean_name(me.get("global_name") or me.get("username")),
-            "avatar": avatar}
+            "name": chat_sync.guild_display_name(
+                me.get("nick"), None, me.get("global_name"), me.get("username")),
+            "avatar": chat_sync.safe_avatar_url(avatar),
+            "color": chat_sync.safe_color(me.get("color"))}
 
 
 async def auth_discord_activity(request: web.Request) -> web.Response:
@@ -1296,7 +1353,7 @@ async def auth_discord_activity(request: web.Request) -> web.Response:
                 return err
     except aiohttp.ClientError:
         return json_error("Discordとの通信に失敗しました", 502)
-    payload = _discord_payload(me)
+    payload = await enrich_identity(_discord_payload(me))
     return web.json_response({
         "access_token": access_token,   # SDK の authenticate に渡す（アクティビティ内だけで使う）
         "session": chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time(), ttl=REMEMBER_TTL_SECONDS),
@@ -1330,7 +1387,7 @@ async def auth_discord_callback(request: web.Request) -> web.Response:
                 return err
     except aiohttp.ClientError:
         return json_error("Discordとの通信に失敗しました", 502)
-    payload = _discord_payload(me)
+    payload = await enrich_identity(_discord_payload(me))
     response = web.HTTPFound("/?discord=1")
     response.set_cookie("discord_session",
                         chat_sync.sign_session(payload, OAUTH_STATE_SECRET, time.time(), ttl=REMEMBER_TTL_SECONDS),
