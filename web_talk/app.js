@@ -223,6 +223,21 @@
     else if (typeof j.remaining === 'number') quotaEl.textContent = `今日あと ${j.remaining} 回話せます`;
   }
 
+  // ---- ログイン保持：一度入れたら次回はキー入力なしで入る ----
+  // サーバー発行の署名付きトークン（30日）を localStorage に置く（アクティビティ内では
+  // Cookie が通らないため）。通常ブラウザでは HttpOnly Cookie も併用される。
+  let rememberToken = '';
+  try { rememberToken = localStorage.getItem('rememberToken') || ''; } catch (_) {}
+  function saveRememberToken(token) {
+    if (!token) return;
+    rememberToken = token;
+    try { localStorage.setItem('rememberToken', token); } catch (_) {}
+  }
+  function clearRememberToken() {
+    rememberToken = '';
+    try { localStorage.removeItem('rememberToken'); } catch (_) {}
+  }
+
   // ---- 参加画面：アクセスキーが合っているかを、最初に確かめる ----
   let discordLoggedIn = false;   // アクティビティで Discord ログイン済み（キーの代わりに、その身元で入る）
   const keyMissing = () => !$('key').value.trim() && !discordLoggedIn;
@@ -239,28 +254,16 @@
   $('key').addEventListener('keydown', e => {
     if (e.key === 'Enter' && !$('join-btn').disabled) $('join-btn').click();
   });
-  $('join-btn').onclick = async () => {
-    $('join-btn').disabled = true;
-    $('joinMsg').textContent = '確かめています…';
-    let quota = null;
-    try {
-      const r = await fetch('api/check', { method: 'POST', headers: authHeaders() });
-      if (!r.ok) {
-        $('joinMsg').textContent = r.status === 401 ? 'アクセスキーが違います' : '画面を開けませんでした（もう一度お試しください）';
-        $('join-btn').disabled = keyMissing();
-        return;
-      }
-      quota = await r.json().catch(() => null);
-    } catch (_) {
-      $('joinMsg').textContent = '通信できませんでした。もう一度お試しください';
-      $('join-btn').disabled = keyMissing();
-      return;
-    }
-    $('joinMsg').textContent = '';
-    // 参加ボタンの操作の中で音声を有効化しておく（アクティビティ内の自動再生制限対策）
+  let entered = false;
+  async function enterRoom(quota, { auto = false } = {}) {
+    if (entered) return;
+    entered = true;
+    // 参加ボタンの操作の中で音声を有効化しておく（アクティビティ内の自動再生制限対策）。
+    // 自動入室のときは操作が無いので、最初のタップで有効化される（音声系は従来通り）。
     try {
       audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      // 自動入室では操作が無く resume が返らないことがあるので、待たない
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
     } catch (_) {}
     await loadFiller();
     try {
@@ -273,14 +276,54 @@
     showIdle();
     showUi();
     showQuota(quota);
+    let savedBeta = false;
+    try { savedBeta = localStorage.getItem('betaOn') === '1'; } catch (_) {}
     if (inActivity) {
       // アクティビティでは舞台（β版）固定。小窓・全画面・β版切替は出さない
       for (const id of ['pip', 'fullscreen']) $(id).hidden = true;
       $('betaSwitch').closest('.switch').hidden = true;
-      setBeta(true);
+      setBeta(true, discordIdentity ? discordIdentity.name : undefined);
+    } else if (savedBeta) {
+      let savedName = '';
+      try { savedName = localStorage.getItem('betaName') || ''; } catch (_) {}
+      setBeta(true, savedName || undefined);   // 前回の続き。名前の聞き直しはしない
     } else if (voiceOn) beginListening();   // 声入力は、入ったら自動で聞き始める
-    await loadPackageFromServer();   // アクセスキーが合ったら、パッケージ（Google ドライブの zip）を最初に読み込む
+    await loadPackageFromServer();   // アクセスキーが合ったら、パッケージを最初に読み込む
+  }
+  $('join-btn').onclick = async () => {
+    $('join-btn').disabled = true;
+    $('joinMsg').textContent = '確かめています…';
+    let quota = null;
+    try {
+      const r = await fetch('api/check', { method: 'POST', headers: authHeaders() });
+      if (!r.ok) {
+        $('joinMsg').textContent = r.status === 401 ? 'アクセスキーが違います' : '画面を開けませんでした（もう一度お試しください）';
+        $('join-btn').disabled = keyMissing();
+        return;
+      }
+      quota = await r.json().catch(() => null);
+      if (quota) saveRememberToken(quota.remember_token);
+    } catch (_) {
+      $('joinMsg').textContent = '通信できませんでした。もう一度お試しください';
+      $('join-btn').disabled = keyMissing();
+      return;
+    }
+    $('joinMsg').textContent = '';
+    await enterRoom(quota);
   };
+  // 前回ログイン済みなら、参加画面を出さずにそのまま入る
+  async function tryAutoJoin() {
+    if (entered) return;
+    try {
+      const r = await fetch('api/check', { method: 'POST', headers: authHeaders() });
+      if (!r.ok) { if (r.status === 401) clearRememberToken(); return; }
+      const quota = await r.json().catch(() => null);
+      if (quota) saveRememberToken(quota.remember_token);
+      await enterRoom(quota, { auto: true });
+    } catch (_) { /* 参加画面のまま */ }
+  }
+  window.addEventListener('discord-activity-login', () => { tryAutoJoin(); });
+  tryAutoJoin();
 
   // 操作パネルは、マウスやキーを動かした時だけ出す。入力中は消さない。
   let hideTimer = null;
@@ -757,7 +800,9 @@
   }
 
   function authHeaders() {
-    return { 'Content-Type': 'application/json', 'X-Access-Key': $('key').value };
+    const headers = { 'Content-Type': 'application/json', 'X-Access-Key': $('key').value };
+    if (rememberToken) headers['X-Remember-Token'] = rememberToken;
+    return headers;
   }
   // 通信が止まっても返事が止まらないように、30秒で打ち切る。止めるボタンでも中断できる。
   async function post(url, body, signal) {
@@ -1138,6 +1183,7 @@
       try { localStorage.setItem('betaName', betaName); } catch (_) {}
     }
     betaOn = on;
+    try { localStorage.setItem('betaOn', on ? '1' : '0'); } catch (_) {}
     $('betaSwitch').checked = on;
     $('room').classList.toggle('beta', on);
     $('chatPanel').hidden = !on;
@@ -1157,7 +1203,14 @@
     betaTimer = null;
     betaQueue.length = 0;
     if (!speaking) showIdle();   // 待機の動画は、β版のときだけ
-    if (on) { lastSeen = -1; stageSince = -1; chatSince = -1; noteBetaActivity(); betaPoll(); }
+    if (on) {
+      lastSeen = -1; stageSince = -1; chatSince = -1; noteBetaActivity();
+      // 入室をサーバーへ知らせ、入室挨拶をチャットに出す（本人の画面にも届く）。
+      // 挨拶の追加が終わってからフィードを取り、スナップショットに含める。
+      post('api/beta/join', { name: betaName })
+        .catch(() => {})
+        .finally(() => { if (betaOn) betaPoll(); });   // スナップショットに履歴→挨拶の順で入る
+    }
   }
   $('betaSwitch').onchange = e => setBeta(e.target.checked);
   async function betaPoll() {
@@ -1317,7 +1370,7 @@
   // コメントは本文だけを流す。「#」「##」「###」で始まるものは見出しとして大・中・既定の大きさにし、太字にする
   function flowComment(raw) {
     if (!commentOn) return;
-    const h = /^([#＃]{1,3})\s*(.*)$/s.exec(raw);
+    const h = /^([#＃]{1,3})\s*(.*)$/s.exec(String(raw).replace(/<a?:(\w{2,32}):\d{5,25}>/g, ':$1:'));
     const text = h ? h[2] : raw;
     emitCanvasComment(text);   // Canvas合成PiP中は、そちらの弾幕にも同じコメントを流す
     const w = $('stage').getBoundingClientRect().width;
@@ -1505,7 +1558,12 @@
   $('chatMsgs').addEventListener('scroll', updateChatDown, { passive: true });
   // 句読点・括弧類の送り幅を詰めて、Discordアプリの折り返し位置に寄せる（試作v8と同じ）
   function appendChatText(el, text) {
-    for (const part of String(text || '').split(/([、。！？：；」』）】〜・…])/)) {
+    // Discord サーバーのカスタム絵文字 <:name:id> / <a:name:id> は画像で出す
+    const raw = String(text || '');
+    const emojiRe = /<(a?):(\w{2,32}):(\d{5,25})>/g;
+    let last = 0, m;
+    const appendPlain = (chunk) => {
+    for (const part of chunk.split(/([、。！？：；」』）】〜・…])/)) {
       if (!part) continue;
       if (/^[、。！？：；」』）】〜・…]$/.test(part)) {
         const span = document.createElement('span');
@@ -1516,11 +1574,25 @@
         el.appendChild(document.createTextNode(part));
       }
     }
+    };
+    while ((m = emojiRe.exec(raw)) !== null) {
+      if (m.index > last) appendPlain(raw.slice(last, m.index));
+      const img = document.createElement('img');
+      img.className = 'chatEmoji';
+      img.src = `https://cdn.discordapp.com/emojis/${m[3]}.${m[1] ? 'gif' : 'png'}?size=48`;
+      img.alt = `:${m[2]}:`;
+      img.title = `:${m[2]}:`;
+      img.loading = 'lazy';
+      el.appendChild(img);
+      last = m.index + m[0].length;
+    }
+    if (last < raw.length) appendPlain(raw.slice(last));
   }
   // batch のときはスクロール判定をしない（まとめて描く側が最後に1回だけ判定する）
   function renderChatEntry(entry, batch = false) {
-    if (!entry || chatSeen.has(entry.id)) return;
-    chatSeen.add(entry.id);
+    const seenKey = entry && entry.discord_id ? `d:${entry.discord_id}` : entry && entry.id;
+    if (!entry || chatSeen.has(seenKey)) return;
+    chatSeen.add(seenKey);
     chatSince = Math.max(chatSince, entry.id);
     const near = batch ? false : chatNearBottom();
     const wrap = document.createElement('div');
@@ -1659,9 +1731,46 @@
     const panelH = emojiOpen ? Math.min(emojiHeight, $('chatPanel').clientHeight * 0.7) : 0;
     $('chatPanel').style.setProperty('--below-chat', `${panelH + (typingShownName ? 24 : 0)}px`);
   }
+  let serverEmojisLoaded = false;
+  async function loadServerEmojis() {
+    if (serverEmojisLoaded) return;
+    serverEmojisLoaded = true;
+    try {
+      const r = await fetch('api/emojis', { headers: authHeaders() });
+      if (!r.ok) return;
+      const list = (await r.json()).emojis || [];
+      if (!list.length) return;
+      const grid = $('emojiGrid');
+      const frag = document.createDocumentFragment();
+      const label = document.createElement('div');
+      label.className = 'emojiSection';
+      label.textContent = 'サーバーの絵文字';
+      frag.appendChild(label);
+      for (const e of list) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.dataset.emoji = e.code;
+        b.setAttribute('aria-label', `:${e.name}:`);
+        b.title = `:${e.name}:`;
+        const img = document.createElement('img');
+        img.className = 'emojiImg';
+        img.src = e.url;
+        img.alt = `:${e.name}:`;
+        img.loading = 'lazy';
+        b.appendChild(img);
+        frag.appendChild(b);
+      }
+      const label2 = document.createElement('div');
+      label2.className = 'emojiSection';
+      label2.textContent = '絵文字';
+      frag.appendChild(label2);
+      grid.prepend(frag);
+    } catch (_) { /* サーバー絵文字なしで動く */ }
+  }
   function buildEmojiGrid() {
     if (emojiBuilt) return;
     emojiBuilt = true;
+    loadServerEmojis();
     const grid = $('emojiGrid');
     const frag = document.createDocumentFragment();
     for (const emoji of EMOJIS) {
@@ -1778,6 +1887,11 @@
       stageAction({ action: 'poll', question, options: options.split('/').map(o => o.trim()).filter(Boolean) });
     } else if (act === 'settings') {
       $('room').classList.toggle('show-settings');
+    } else if (act === 'logout') {
+      try { await post('api/auth/logout', {}); } catch (_) {}
+      clearRememberToken();
+      try { localStorage.removeItem('betaOn'); } catch (_) {}
+      location.reload();
     } else if (act === 'normal') {
       $('room').classList.remove('show-settings');
       setBeta(false);
@@ -2043,5 +2157,53 @@
     // アクティビティ内では SDK でログインするので、リンク（/auth/discord/start）は出さない
     .then(j => { if (j && j.discord_login && !new URLSearchParams(location.search).has('frame_id')) $('discordLogin').hidden = false; })
     .catch(() => {});
+  // ---- ミニプレイヤー：最小化・小さい表示領域では映像を止め、音声だけ流す ----
+  // 検知: Discord SDK のレイアウトモード（PIP=1）を優先し、取れない環境では
+  // ビューポートの高さ（キーボード表示時の 466px 程度では発動しない閾値）で見る。
+  let miniMode = false;
+  let layoutPip = false;
+  function setMiniMode(on) {
+    if (miniMode === on) return;
+    miniMode = on;
+    document.documentElement.classList.toggle('mini-mode', on);
+    const player = $('miniPlayer');
+    player.hidden = !on;
+    if (on) {
+      const icon = $('miniIcon');
+      const picSrc = ($('pic') && $('pic').src) || '';
+      if (picSrc && !picSrc.endsWith('/')) icon.src = picSrc;
+      // 映像のデコードと弾幕描画を止める（音声再生系には触らない）
+      for (const v of document.querySelectorAll('#stage video')) {
+        try { v.pause(); } catch (_) {}
+      }
+      if (commentManager) { try { commentManager.stop(); } catch (_) {} }
+      syncMiniSubtitle();
+    } else {
+      showIdle();   // 通常の舞台表示へ復帰（音声は途切れさせない）
+      if (commentManager && commentOn) { try { commentManager.start(); } catch (_) {} }
+      noteBetaActivity();
+    }
+  }
+  function syncMiniSubtitle() {
+    const sub = $('subtitle');
+    $('miniSubtitle').textContent = sub && !sub.hidden ? sub.textContent : '';
+  }
+  new MutationObserver(syncMiniSubtitle).observe($('subtitle'),
+    { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+  setInterval(() => {
+    if (miniMode) $('miniPlayer').classList.toggle('speaking', !!busy);
+  }, 300);
+  function checkMiniMode() {
+    if (!entered) return;
+    const h = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    setMiniMode(layoutPip || h <= 280);
+  }
+  window.addEventListener('discord-layout-mode', (e) => {
+    layoutPip = !!(e.detail && e.detail.layout_mode === 1);
+    checkMiniMode();
+  });
+  window.addEventListener('resize', checkMiniMode);
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', checkMiniMode);
+
   restoreState();
 })();

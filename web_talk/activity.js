@@ -43,6 +43,16 @@ if (params.has('frame_id') && clientId) {
     const sdk = new DiscordSDK(clientId);
     await sdk.ready();
     window.discordSdk = sdk;
+    // 最小化（ミニプレイヤー）検知: レイアウトモード変更を画面側へ知らせる
+    // layout_mode: 0=FOCUSED / 1=PIP / 2=GRID
+    try {
+      await sdk.subscribe('ACTIVITY_LAYOUT_MODE_UPDATE', (data) => {
+        window.dispatchEvent(new CustomEvent('discord-layout-mode',
+          { detail: { layout_mode: data && data.layout_mode } }));
+      });
+    } catch (e) {
+      console.warn('[Discord] レイアウトモードの購読に失敗しました', e);
+    }
     const cfg = await nativeFetch('auth/discord/config').then(r => r.ok ? r.json() : null);
     if (cfg && cfg.discord_login) {
       try {
