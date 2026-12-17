@@ -87,8 +87,20 @@ def parse_quiz_csv(text: str) -> list[dict]:
 
 
 def parse_oogiri(text: str) -> list[str]:
-    """oogiri.txt: お題を1行に1つ。"""
-    return [line.strip() for line in text.splitlines() if line.strip()]
+    """oogiri.txt: お題を1行に1つ。
+
+    表示の改行位置は、1行の中に \n という2文字で入れる
+    （舞台の画面枠で1行14文字程度に収まるよう、文言側で決めてある）。
+    ここでは実際の改行に直して返す。読み上げ・チャットでは
+    oogiri_plain() で改行を取り除くこと。
+    """
+    return [line.strip().replace("\\n", "\n")
+            for line in text.splitlines() if line.strip()]
+
+
+def oogiri_plain(prompt: str) -> str:
+    """お題を表示用改行なしの1文にする（読み上げ・Discord投稿・採点用）。"""
+    return str(prompt or "").replace("\\n", "").replace("\n", "").strip()
 
 
 class Stage:

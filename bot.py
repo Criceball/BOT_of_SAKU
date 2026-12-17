@@ -545,15 +545,15 @@ async def _finish_quiz_later(channel, delay: float) -> None:
 
 async def start_oogiri(channel) -> None:
     global stage_oogiri_open, stage_oogiri_message_id
-    from services.stage import parse_oogiri
+    from services.stage import oogiri_plain, parse_oogiri
     items = parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
     oogiri = _stage_server().stage_state.start_oogiri(time.time(), items)   # 受付中・お題なしなら StageError
     stage_oogiri_open = True
     sent = await channel.send(
-        f"大喜利ですよ〜！お題は「{oogiri['prompt']}」\n2分以内に、このメッセージに返信して回答してくださいね〜。",
+        f"大喜利ですよ〜！お題は「{oogiri_plain(oogiri['prompt'])}」\n2分以内に、このメッセージに返信して回答してくださいね〜。",
         silent=True, allowed_mentions=discord.AllowedMentions.none())
     stage_oogiri_message_id = sent.id
-    _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri['prompt']}")
+    _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri_plain(oogiri['prompt'])}")
     # サイトでは背景画像の中央にお題を出す
     _stage_server().stage_event("oogiri", "", {"on": True, "prompt": oogiri["prompt"],
                                                "ends_in": max(0, round(oogiri["ends_at"] - time.time()))})

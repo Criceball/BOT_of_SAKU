@@ -1602,8 +1602,9 @@
   function showOogiri(meta) {
     oogiriOn = true;
     oogiriShownPrompt = meta.prompt || null;
-    // 「状況の提示。問いかけ？」の2文構成なので、句点で改行して自然に読めるようにする
-    $('oogiriPrompt').textContent = String(meta.prompt || '').replace(/。(?=.)/g, '。\n');
+    // お題の改行位置は oogiri.txt 側で決めてある（\n）。無い古いお題だけ句点で改行する
+    const promptText = String(meta.prompt || '').replace(/\\n/g, '\n');
+    $('oogiriPrompt').textContent = promptText.includes('\n') ? promptText : promptText.replace(/。(?=.)/g, '。\n');
     $('oogiriOverlay').hidden = false;
     setStageRatio(1280, 720);
     loadOogiriBg().then(url => { if (url) $('oogiriBg').src = url; });
@@ -2288,8 +2289,8 @@
     cpCtx.lineTo(x + w - cut, y + h); cpCtx.lineTo(x + cut, y + h); cpCtx.lineTo(x, y + h / 2);
     cpCtx.closePath();
     cpCtx.fillStyle = grad; cpCtx.fill();
-    cpCtx.strokeStyle = correct ? '#8dffab' : '#5db9ff'; cpCtx.lineWidth = 2; cpCtx.stroke();
-    cpCtx.strokeStyle = '#5db9ff'; cpCtx.lineWidth = 2;
+    cpCtx.strokeStyle = correct ? '#8dffab' : '#5db9ff'; cpCtx.lineWidth = 3; cpCtx.stroke();
+    cpCtx.strokeStyle = '#5db9ff'; cpCtx.lineWidth = 3;
     cpCtx.beginPath();
     cpCtx.moveTo(Math.max(0, x - 46), y + h / 2); cpCtx.lineTo(x, y + h / 2);
     cpCtx.moveTo(x + w, y + h / 2); cpCtx.lineTo(Math.min(CP_W, x + w + 46), y + h / 2);
@@ -2344,9 +2345,9 @@
     cpCtx.textAlign = 'center'; cpCtx.textBaseline = 'middle';
     cpCtx.fillStyle = '#5a4614'; cpCtx.font = '700 26px sans-serif';
     cpCtx.fillText('お題', CP_W / 2, CP_H * 0.178);
-    cpCtx.fillStyle = '#1a1a1a'; cpCtx.font = '700 27px sans-serif';
-    const lines = wrapLines($('oogiriPrompt').textContent || '', CP_W * 0.58);
-    lines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, CP_H * 0.27 + 20 + i * 40));
+    cpCtx.fillStyle = '#1a1a1a'; cpCtx.font = '700 32px sans-serif';
+    const lines = wrapLines($('oogiriPrompt').textContent || '', CP_W * 0.54);
+    lines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, CP_H * 0.255 + 24 + i * 46));
   }
   function drawCanvasFrame() {
     cpCtx.fillStyle = '#000'; cpCtx.fillRect(0, 0, CP_W, CP_H);

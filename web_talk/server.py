@@ -756,7 +756,7 @@ async def stage_judge_oogiri(prompt: str, answers: list[dict]) -> int | None:
     lines = "\n".join(f"{i}: {a['text']}" for i, a in enumerate(answers))
     messages = [
         {"role": "system", "content": "大喜利の採点係です。お題に対して一番面白い回答を選び、その番号だけを半角数字で答えてください。"},
-        {"role": "user", "content": f"お題：{prompt}\n回答：\n{lines}"},
+        {"role": "user", "content": f"お題：{stage_service.oogiri_plain(prompt)}\n回答：\n{lines}"},
     ]
     model = model_budget.pick(WEB_CHAIN)
     completion = await asyncio.to_thread(lambda: groq_client.chat.completions.create(
@@ -1025,7 +1025,7 @@ async def start_oogiri_from_web() -> None:
         return
     items = stage_service.parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
     oogiri = stage_state.start_oogiri(time.time(), items)
-    bot_say(f"大喜利ですよ〜。お題は、{oogiri['prompt']}")
+    bot_say(f"大喜利ですよ〜。お題は、{stage_service.oogiri_plain(oogiri['prompt'])}")
     stage_event("oogiri", "", {"on": True, "prompt": oogiri["prompt"],
                                "ends_in": max(0, round(oogiri["ends_at"] - time.time()))})
     asyncio.create_task(_finish_oogiri_local(oogiri["ends_at"] - time.time()))
