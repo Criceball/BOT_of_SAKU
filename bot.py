@@ -325,6 +325,9 @@ def history_entry(message) -> dict | None:
 
 
 async def load_sync_history(channel) -> None:
+    # 一度読み込んだらサーバー側キャッシュに残す。再接続のたびに80件を読み直さない
+    if _stage_server().chat_history_loaded():
+        return
     try:
         messages = [m async for m in channel.history(limit=HISTORY_LIMIT)]
     except Exception as e:
@@ -344,7 +347,7 @@ def is_sync_channel(channel) -> bool:
     return channel.id == int(raw) if raw.isdigit() else channel.name == raw
 
 
-# ===== 舞台：同期チャンネルの遊び（クイズ・大喜利・疑似スパチャ・絵文字・コメント）。状態は web_talk/server.py が持つ =====
+# ===== 舞台：同期チャンネルの遊び（クイズ・大喜利・スパチャ・絵文字・コメント）。状態は web_talk/server.py が持つ =====
 # bot が Discord に書いた文は、サイトでも読み上げる（_stage_post）
 NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
 STAGE_SUPERCHAT_RE = re.compile(r"0|[1-9]\d{0,4}")   # 0〜50000 の数字だけ
@@ -445,7 +448,7 @@ async def _finish_quiz_later(channel, delay: float) -> None:
     global stage_quiz_message_id
     await asyncio.sleep(max(delay, 0))
     web_server = _stage_server()
-    quiz = web_server.stage_state.end_quiz()
+    quiz = web_server.stage_state.end_quiz(time.time())
     stage_quiz_message_id = None
     if not quiz:
         return
@@ -618,7 +621,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
     if stage_oogiri_open and message.reference and message.reference.message_id == stage_oogiri_message_id:
         web_server.stage_state.submit_oogiri(user_key, name, text, time.time())
 
-    # 0〜50000 の数字だけの発言は、疑似スパチャ（サイトで読み上げ、Discord にも書く）
+    # 0〜50000 の数字だけの発言は、スパチャ（サイトで読み上げ、Discord にも書く）
     if STAGE_SUPERCHAT_RE.fullmatch(text):
         try:
             _, sc_text = web_server.stage_superchat(user_key, name, text)
