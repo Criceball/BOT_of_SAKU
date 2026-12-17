@@ -483,15 +483,20 @@ def _beta_typing_stop() -> None:
     if typing["count"] <= 0:
         beta["typing"] = None
 
-# ===== 舞台：狂気ゲージ・入室挨拶・リアクション・疑似スパチャ・コメント =====
+# ===== 舞台：狂気ゲージ・入室挨拶・リアクション・スパチャ・コメント =====
 # Discord の同期チャンネルとサイト（β版）で同じ状態を共有する。AIは使わないので回数制限は消費しない。
 stage_state = stage_service.Stage()
 stage_log: list[dict] = []
 stage_next_id = 1
 STAGE_LOG_LIMIT = 120
 
-# サイトと同期チャンネルで共有するチャット一覧（直近分だけメモリに持つ）
+# サイトと同期チャンネルで共有するチャット一覧（直近分だけメモリに持つ）。
+# Discord の履歴80件は起動時に一度だけ読み取り、ここにキャッシュする。
+# 再接続のたびに読み直さない。クライアントも直近分をキャッシュし、
+# 次回入室時は差分だけ受け取る（chat_epoch が変わったら取り直す）。
 chat_buffer = chat_sync.ChatBuffer()
+CHAT_EPOCH = secrets.token_hex(8)   # サーバー起動ごとに変わる。クライアントのキャッシュ判定用
+_chat_history_loaded = False
 post_limiter = chat_sync.RateLimiter(limit=5, window=10)    # Web 投稿の連投対策（利用者ごと）
 action_limiter = chat_sync.RateLimiter(limit=10, window=10)  # 舞台の操作（クイズ開始等）
 # 絵文字リアクションはタップ即送信なので、通常発言とは別枠にする。
@@ -559,9 +564,23 @@ def set_guild_emojis(raw_list) -> int:
     return len(GUILD_EMOJIS)
 
 
-def load_chat_history(raw_entries) -> int:
-    """同期チャンネルの履歴をチャット一覧へ取り込む（起動時に bot が呼ぶ）。"""
-    return chat_buffer.load_history(raw_entries)
+def load_chat_history(raw_entries, force: bool = False) -> int:
+    """同期チャンネルの履歴をチャット一覧へ取り込む（起動時に bot が呼ぶ）。
+
+    一度読み込んだらキャッシュとして保持し、再接続のたびに80件を
+    読み直さない。読み直したいときだけ force=True で呼ぶ。
+    """
+    global _chat_history_loaded
+    if _chat_history_loaded and not force:
+        return 0
+    added = chat_buffer.load_history(raw_entries)
+    _chat_history_loaded = True
+    return added
+
+
+def chat_history_loaded() -> bool:
+    """Discord 履歴を読み込み済みか（再接続時に80件を読み直さないため）。"""
+    return _chat_history_loaded
 
 
 async def guild_emojis(request: web.Request) -> web.Response:
@@ -715,7 +734,7 @@ def stage_react(user_key: str, name: str, emoji: str) -> dict:
 
 def stage_superchat(user_key: str, name: str, amount) -> tuple[dict, str]:
     result = stage_state.superchat(user_key, name, amount, time.time())
-    text = f"疑似スパチャですよ〜。{result['name']}さんから{result['amount']:,}円ですね〜。ありがとうございますね〜。"
+    text = f"スパチャですよ〜。{result['name']}さんから{result['amount']:,}円ですね〜。ありがとうございますね〜。"
     stage_event("superchat", text, result, speak=True)
     stage_gauge_full(result)
     return result, text
@@ -879,10 +898,18 @@ async def beta_feed(request: web.Request) -> web.Response:
     snapshot = stage_snapshot()
     typing = beta_typing_view()   # 「◯◯ が入力中...」用（返事を作っている間だけ）
     if since < 0:
-        # 途中参加者には、直近のチャット一覧を渡す（読み上げはしない）
+        # 途中参加者には、直近のチャット一覧を渡す（読み上げはしない）。
+        # クライアントがキャッシュを持っていて epoch が同じなら、80件を
+        # 送り直さず差分だけ返す。epoch が違う（サーバー再起動）ときや
+        # 番号が先を行っているときは、スナップショットを送り直す。
+        client_epoch = request.query.get("chat_epoch", "")
+        if client_epoch == CHAT_EPOCH and 0 <= chat_since <= chat_buffer.last_id:
+            entries = chat_buffer.since(chat_since)
+        else:
+            entries = chat_buffer.snapshot()
         return web.json_response({"entries": [], "last": last, "stage_entries": [],
                                   "stage_last": stage_last, "stage": snapshot,
-                                  "chat_entries": chat_buffer.snapshot(),
+                                  "chat_entries": entries, "chat_epoch": CHAT_EPOCH,
                                   "chat_last": chat_buffer.last_id, "typing": typing})
     return web.json_response({
         # chat は投稿者へ即返すためのもの。フィードでは chat_entries と重なるので外す
@@ -891,6 +918,7 @@ async def beta_feed(request: web.Request) -> web.Response:
         "stage_entries": [e for e in stage_log if e["id"] > stage_since],
         "stage_last": stage_last, "stage": snapshot,
         "chat_entries": chat_buffer.since(chat_since) if chat_since >= 0 else [],
+        "chat_epoch": CHAT_EPOCH,
         "chat_last": chat_buffer.last_id, "typing": typing,
     })
 
@@ -947,7 +975,7 @@ async def start_quiz_from_web() -> None:
 
 async def _finish_quiz_local(delay: float) -> None:
     await asyncio.sleep(max(delay, 0))
-    quiz = stage_state.end_quiz()
+    quiz = stage_state.end_quiz(time.time())
     if not quiz:
         return
     right = quiz["answer"]
@@ -1053,7 +1081,7 @@ async def beta_post(request: web.Request) -> web.Response:
         wait = post_limiter.retry_after(user_key, time.time())
         return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
 
-    # 数字だけ → 疑似スパチャ
+    # 数字だけ → スパチャ
     if re.fullmatch(r"0|[1-9]\d{0,4}", text):
         try:
             result, sc_text = stage_superchat(user_key, name, text)

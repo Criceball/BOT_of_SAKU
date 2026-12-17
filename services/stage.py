@@ -1,6 +1,6 @@
 """舞台（Discord の同期チャンネルとサイトのβ版で共有する状態）。
 
-狂気ゲージ・入室挨拶・絵文字・疑似スパチャ・クイズ・大喜利の状態を持つ。
+狂気ゲージ・入室挨拶・絵文字・スパチャ・クイズ・大喜利の状態を持つ。
 Discord や HTTP のことは知らないので単体でテストできる。時刻は呼び出し側が渡す。
 状態はメモリ内だけ（再起動でリセット）。お題は Drive の quiz.csv / oogiri.txt から渡される。
 """
@@ -36,6 +36,9 @@ GREETING_COOLDOWN_SECONDS = 30 * 60
 REACTION_COOLDOWN_SECONDS = 2
 SUPERCHAT_COOLDOWN_SECONDS = 30
 SUPERCHAT_MAX = 50000
+SUPERCHAT_CARD_SECONDS = 9     # スパチャのカードを出す時間（この間は他のイベントを始めない）
+QUIZ_REVEAL_SECONDS = 12       # 正解を見せている時間（この間は他のイベントを始めない）
+EVENT_LABELS = {"quiz": "クイズ", "oogiri": "大喜利", "poll": "投票", "superchat": "スパチャ"}
 IDLE_ROTATE_SECONDS = 20       # サーバーが決める待機動画を、この秒数ごとに選び直す
 
 
@@ -102,6 +105,8 @@ class Stage:
         self.poll = None           # 受付中の投票
         self.idle_name = None      # サーバーが決めた現在の待機動画（全員で同じものを見る）
         self.idle_until = 0.0      # 次に選び直す時刻
+        self.superchat_until = 0.0  # スパチャのカードが出ている間（イベント排他用）
+        self.quiz_reveal_until = 0.0  # クイズの正解を見せている間（イベント排他用）
 
     # ---- 狂気ゲージ ----
     def _update(self, now):
@@ -223,8 +228,37 @@ class Stage:
         return {"name": self.idle_name, "until_in": round(max(0.0, self.idle_until - now), 1),
                 "rotate_seconds": IDLE_ROTATE_SECONDS}
 
-    # ---- 疑似スパチャ（実際の決済はしない） ----
+    # ---- イベント排他（スパチャ・大喜利・クイズ・投票は同時に1つだけ） ----
+    def active_event(self, now):
+        """いま発生しているイベントの種類を返す。無ければ None。
+
+        クイズは正解表示中、スパチャはカード表示中も「発生中」とみなす
+        （画面で重なって見えるため）。
+        """
+        if self.quiz and now < self.quiz["ends_at"]:
+            return "quiz"
+        if now < self.quiz_reveal_until:
+            return "quiz"
+        if self.oogiri and now < self.oogiri["ends_at"]:
+            return "oogiri"
+        if getattr(self, "poll", None) and now < self.poll["ends_at"]:
+            return "poll"
+        if now < self.superchat_until:
+            return "superchat"
+        return None
+
+    def ensure_event_free(self, kind, now):
+        """kind 以外のイベントが発生していたら、開始させずに知らせる。"""
+        active = self.active_event(now)
+        if active and active != kind:
+            raise StageError(
+                f"今は{EVENT_LABELS[active]}中ですよ〜。終わってからにしてくださいね〜")
+
+    # ---- スパチャ（実際の決済はしない） ----
     def superchat(self, user_key, name, amount, now):
+        self.ensure_event_free("superchat", now)
+        if now < self.superchat_until:
+            raise StageError("今はスパチャ中ですよ〜。終わってからにしてくださいね〜")
         if not str(amount).isdigit() or not 0 <= int(amount) <= SUPERCHAT_MAX:
             raise StageError(f"0〜{SUPERCHAT_MAX}の数字だけ送ってくださいね〜")
         amount = int(amount)
@@ -233,13 +267,15 @@ class Stage:
             wait = int(SUPERCHAT_COOLDOWN_SECONDS - (now - last)) + 1
             raise StageError(f"スパチャはあと{wait}秒待ってくださいね〜")
         self.superchat_last[str(user_key)] = now
+        self.superchat_until = now + SUPERCHAT_CARD_SECONDS
         gauge, full = self.add_gauge(min(30, amount // 100), now)
         return {"name": _clean(name, 12) or "参加者", "amount": amount, "tier": superchat_tier(amount),
                 "gauge": gauge, "full": full}
 
     # ---- クイズ（出題と答えの判定は bot が行う。ここは出題中の状態だけ） ----
     def start_quiz(self, now, items, duration=60):
-        if self.quiz and now < self.quiz["ends_at"]:
+        self.ensure_event_free("quiz", now)
+        if (self.quiz and now < self.quiz["ends_at"]) or now < self.quiz_reveal_until:
             raise StageError("今のクイズが終わるまで待ってくださいね〜")
         if not items:
             raise StageError("クイズの問題（quiz.csv）が見つかりませんでした〜")
@@ -255,8 +291,11 @@ class Stage:
         self.quiz["answers"][str(user_key)] = (_clean(name, 12) or "参加者", index)
         return self.quiz["answers"][str(user_key)]
 
-    def end_quiz(self):
+    def end_quiz(self, now=None):
         quiz, self.quiz = self.quiz, None
+        if quiz is not None and now is not None:
+            # 正解表示が消えるまでは次のイベントを始めない（画面で重なるため）
+            self.quiz_reveal_until = now + QUIZ_REVEAL_SECONDS
         return quiz
 
     def quiz_view(self, now):
@@ -275,6 +314,7 @@ class Stage:
 
     # ---- 大喜利（回答の受付と、終わったあとの回答の一覧） ----
     def start_oogiri(self, now, items, duration=120):
+        self.ensure_event_free("oogiri", now)
         if self.oogiri and now < self.oogiri["ends_at"]:
             raise StageError("今の大喜利が終わるまで待ってくださいね〜")
         if not items:
@@ -297,6 +337,7 @@ class Stage:
 
     # ---- 投票（サイトと同期チャンネルで共有。1人1票、入れ直し可） ----
     def start_poll(self, now, question, options, duration=60):
+        self.ensure_event_free("poll", now)
         if getattr(self, "poll", None) and now < self.poll["ends_at"]:
             raise StageError("今の投票が終わるまで待ってくださいね〜")
         options = [_clean(o, 40) for o in options if _clean(o, 40)]

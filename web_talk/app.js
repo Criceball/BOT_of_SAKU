@@ -412,14 +412,27 @@
 
   // 待機中の表示：基本の画像を出す（動画と話している時の画像は隠す）。画像がなければ案内の文字
   // クイズ中は、Drive の quiz.mp4 をループで流す（一度だけ取って、そのあとは使い回す）
-  let quizOn = false, quizUrl = null, quizTimer = null;
+  let quizOn = false, quizUrl = null, quizTimer = null, quizUrlPromise = null;
   function loadQuizUrl() {
     if (quizUrl) return Promise.resolve(quizUrl);
-    return fetch('api/quiz/video').then(r => (r.ok ? r.blob() : null))
-      .then(b => (b ? (quizUrl = URL.createObjectURL(b)) : null)).catch(() => null);
+    if (!quizUrlPromise) {
+      // 認証ヘッダーが無いとアクティビティ内で取れず、司会者姿になるのが遅れる
+      quizUrlPromise = fetchTimeout('api/quiz/video', { headers: authHeaders() }, 15000)
+        .then(r => (r.ok ? r.blob() : null))
+        .then(b => (b ? (quizUrl = URL.createObjectURL(b)) : null))
+        .catch(() => null)
+        .finally(() => { quizUrlPromise = null; });
+    }
+    return quizUrlPromise;
+  }
+  // クイズ中は読み上げ中でも司会者姿（quiz.mp4）を優先してすぐ出す
+  function showQuizVideo() {
+    if (!quizOn) return;
+    if (quizUrl) { playVideo(quizUrl); return; }
+    loadQuizUrl().then(() => { if (quizOn && quizUrl) playVideo(quizUrl); });
   }
   function showIdle() {
-    if (quizOn && quizUrl) { playVideo(quizUrl); return; }
+    if (quizOn) { if (quizUrl) playVideo(quizUrl); else showQuizVideo(); return; }
     if (cur) { cur.classList.remove('on'); cur.pause(); cur = null; }
     talkPic.hidden = true;
     if (idleVids.length && betaOn) {
@@ -1094,7 +1107,10 @@
       const cuesFrac = keywordCues(sentences[i].text, sentences[i].emotion);
       let cueTimes = null;   // 音声の解析ができたら、秒で持つ（できるまでは割合で代用）
       let shown = base;
-      const show = u => { if (u) playVideo(u); else showTalkBase(); };
+      const show = u => {
+        if (quizOn) { showQuizVideo(); return; }   // クイズ中は司会者姿を優先（読み上げで待機姿に戻さない）
+        if (u) playVideo(u); else showTalkBase();
+      };
       if (!url) {
         statusEl.textContent = "音声は出せませんでした（文字だけ表示しています）";
         continue;
@@ -1117,7 +1133,8 @@
         let hit;
         if (cueTimes) hit = cueTimes.find(c => now >= c.from && now < c.to);
         else { const t = now / d; hit = cuesFrac.find(c => t >= c.start && t < c.end); }
-        if (hit && !fired.has(hit) && !moodOn) {
+        if (quizOn) { /* クイズ中は言葉の動画に切り替えない */ }
+        else if (hit && !fired.has(hit) && !moodOn) {
           fired.add(hit); moodOn = true; shown = hit.url;
           playVideo(hit.url, { once: true, speed: d, onEnd: back });
         } else if (!hit && !moodOn && shown !== base) { shown = base; show(base); }
@@ -1148,7 +1165,8 @@
     stopRec();
     if (betaOn) { noteBetaActivity(); setLocalTyping(true); }   // 返事待ちの間、入力中表示を出す
     const myGen = ++gen;
-    if (talkUrl) playVideo(talkUrl); else showTalkBase();   // 待っている間も、話している時の動画（か画像）を出す
+    if (quizOn) showQuizVideo();
+    else if (talkUrl) playVideo(talkUrl); else showTalkBase();   // 待っている間も、話している時の動画（か画像）を出す
     abortCtl = new AbortController();
     const signal = abortCtl.signal;
     statusEl.textContent = "考え中…";
@@ -1314,7 +1332,9 @@
     betaQueue.length = 0;
     if (!speaking) showIdle();   // 待機の動画は、β版のときだけ
     if (on) {
-      lastSeen = -1; stageSince = -1; chatSince = -1; noteBetaActivity();
+      loadQuizUrl();   // クイズ開始ですぐ司会者姿にできるよう、先に取っておく
+      lastSeen = -1; stageSince = -1; noteBetaActivity();
+      restoreChatCache();   // 直近のチャットはキャッシュからすぐ出し、差分だけ取る
       // 入室をサーバーへ知らせ、入室挨拶をチャットに出す（本人の画面にも届く）。
       // 挨拶の追加が終わってからフィードを取り、スナップショットに含める。
       post('api/beta/join', { name: betaName })
@@ -1331,7 +1351,7 @@
     if (betaPollInFlight) { betaPollQueued = true; return; }    // 重ねて取りに行かない（終わったらすぐもう一度）
     betaPollInFlight = true;
     try {
-      const r = await fetchTimeout(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}`, { headers: authHeaders() }, 10000);
+      const r = await fetchTimeout(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}&chat_epoch=${encodeURIComponent(chatEpoch || '')}`, { headers: authHeaders() }, 10000);
       if (!r.ok) { betaPollFailures++; return; }
       betaPollFailures = 0;
       const j = await r.json();
@@ -1340,14 +1360,22 @@
       updateTypingIndicator();
       if (lastSeen < 0) {   // 入ったときは、今までの分は読み上げない（チャット一覧と舞台の今の様子だけ出す）
         lastSeen = j.last; stageSince = j.stage_last;
-        renderChatEntries(j.chat_entries || [], false);   // まとめて描いて、スクロールは最後に1回だけ
+        if (j.chat_epoch && chatEpoch && j.chat_epoch !== chatEpoch) {
+          // サーバー再起動で番号が振り直された。古いキャッシュ表示を捨てて取り直す
+          clearChatCache();
+        }
+        if (j.chat_epoch) chatEpoch = j.chat_epoch;
+        renderChatEntries(j.chat_entries || [], false);   // キャッシュ済みなら差分だけ届く
         chatSince = j.chat_last ?? chatSince;
+        saveChatCache();
         updateStage(j.stage);
         scrollChatBottom(false);
         return;
       }
+      if (j.chat_epoch) chatEpoch = j.chat_epoch;
       if ((j.chat_entries || []).length || (j.stage_entries || []).length || (j.entries || []).length) noteBetaActivity();
       renderChatEntries(j.chat_entries || [], true);   // 新着は、近くにいるときだけ滑らかに追う
+      if ((j.chat_entries || []).length) saveChatCache();
       if ((j.chat_entries || []).some(e => e.app)) setLocalTyping(false);   // 櫻井の返事が来たら入力中を消す
       for (const e of j.stage_entries || []) {
         stageSince = Math.max(stageSince, e.id);
@@ -1397,7 +1425,7 @@
     }
   }
 
-  // ---- 舞台：狂気ゲージ・リアクション・疑似スパチャ・コメント（Discord の出来事をサイトで見せる） ----
+  // ---- 舞台：狂気ゲージ・リアクション・スパチャ・コメント（Discord の出来事をサイトで見せる） ----
   let stageSince = -1;
   function loadSwitch(key, fallback) {
     try { const v = localStorage.getItem(key); return v === null ? fallback : v === '1'; } catch (_) { return fallback; }
@@ -1546,7 +1574,7 @@
     // 終わりの知らせが届かなくても、制限時間のあとには止める
     const wait = (typeof meta.ends_in === 'number' ? meta.ends_in + 15 : 75) * 1000;
     quizTimer = setTimeout(() => finishQuiz({}), wait);
-    loadQuizUrl().then(() => { if (quizOn && !speaking) showIdle(); });
+    showQuizVideo();   // 読み上げ中でも待たずに司会者姿へ（idle の切り替え待ちにしない）
   }
   function finishQuiz(meta) {
     quizOn = false;
@@ -1574,7 +1602,8 @@
   function showOogiri(meta) {
     oogiriOn = true;
     oogiriShownPrompt = meta.prompt || null;
-    $('oogiriPrompt').textContent = meta.prompt || '';
+    // 「状況の提示。問いかけ？」の2文構成なので、句点で改行して自然に読めるようにする
+    $('oogiriPrompt').textContent = String(meta.prompt || '').replace(/。(?=.)/g, '。\n');
     $('oogiriOverlay').hidden = false;
     setStageRatio(1280, 720);
     loadOogiriBg().then(url => { if (url) $('oogiriBg').src = url; });
@@ -1604,7 +1633,7 @@
     head.append(name, amount);
     const body = document.createElement('div');
     body.className = 'scBody';
-    body.textContent = '疑似スパチャ（実際の決済はありません）';
+    body.textContent = 'スパチャ（実際の決済はありません）';
     card.append(head, body);
     clearTimeout(scTimer);
     scTimer = setTimeout(() => card.classList.remove('on'), 9000);
@@ -1643,6 +1672,41 @@
   // ---- Discord風チャット（β版）：一覧表示・書き込み・＋メニュー・キーボード追従 ----
   let chatSince = -1;
   const chatSeen = new Set();
+  // 直近のチャット履歴キャッシュ。入室のたびに80件を取り直して描き直さないよう、
+  // この端末に残しておき、次回はキャッシュをすぐ出して差分だけ取る。
+  // サーバー再起動で epoch が変わったら捨てる。ログアウトでも消す。
+  const CHAT_CACHE_KEY = 'chatHistoryCacheV1';
+  let chatEpoch = '', chatCacheEntries = [], chatCacheSaveTimer = null;
+  function saveChatCache() {
+    clearTimeout(chatCacheSaveTimer);
+    chatCacheSaveTimer = setTimeout(() => {
+      if (!chatEpoch) return;
+      try {
+        localStorage.setItem(CHAT_CACHE_KEY, JSON.stringify({
+          epoch: chatEpoch, last: chatSince, entries: chatCacheEntries.slice(-80),
+        }));
+      } catch (_) { /* 保存できなくても動く */ }
+    }, 400);
+  }
+  function clearChatCache() {
+    chatEpoch = ''; chatCacheEntries = []; chatSince = -1;
+    chatSeen.clear();
+    $('chatMsgs').textContent = '';
+    try { localStorage.removeItem(CHAT_CACHE_KEY); } catch (_) {}
+  }
+  function restoreChatCache() {
+    if (chatCacheEntries.length) return;   // 同じ画面で出し直すときは描き直さない
+    try {
+      const raw = localStorage.getItem(CHAT_CACHE_KEY);
+      if (!raw) { chatSince = -1; return; }
+      const cache = JSON.parse(raw);
+      if (!cache || !Array.isArray(cache.entries)) { chatSince = -1; return; }
+      chatEpoch = String(cache.epoch || '');
+      chatSince = typeof cache.last === 'number' ? cache.last : -1;
+      renderChatEntries(cache.entries.slice(-80), false);
+      scrollChatBottom(false);
+    } catch (_) { chatSince = -1; }
+  }
   let discordIdentity = null;
   // キーボード表示時に表示高さへ追従する（Android Chrome / アクティビティ内WebView）。
   // visualViewport の高さを CSS 変数に入れ、入力欄がキーボードに隠れず舞台が見えたままにする。
@@ -1723,6 +1787,12 @@
     if (!entry || chatSeen.has(seenKey)) return;
     chatSeen.add(seenKey);
     chatSince = Math.max(chatSince, entry.id);
+    chatCacheEntries.push({
+      id: entry.id, discord_id: entry.discord_id || null, name: entry.name,
+      text: entry.text, avatar: entry.avatar || null, color: entry.color || null,
+      app: !!entry.app, at: entry.at,
+    });
+    if (chatCacheEntries.length > 120) chatCacheEntries.splice(0, chatCacheEntries.length - 120);
     const near = batch ? false : chatNearBottom();
     const wrap = document.createElement('div');
     wrap.className = 'chatMsg';
@@ -1870,7 +1940,10 @@
       scrollChatBottom(true);
     }, 350);
   });
-  $('chatSend').onclick = sendChat;
+  // クリックイベント自体を override（絵文字）として渡すと text.trim() で例外になり無反応になる
+  $('chatSend').onclick = () => sendChat();
+  // タップで入力欄のフォーカスを奪わない（キーボードを下げない）
+  $('chatSend').addEventListener('pointerdown', e => e.preventDefault());
   $('chatDown').onclick = () => scrollChatBottom(true);
 
   // ---- 絵文字パネル：入力バーの下からスライドアップするボトムシート ----
@@ -1964,10 +2037,20 @@
     syncBelowChat();
     if (refocus) $('chatText').focus();   // 閉じたらキーボードに戻る
   }
+  // ＋ボタンやメニューをタップしても入力欄のフォーカスを奪わない。
+  // フォーカスが移るとキーボードが下がってしまうため、pointerdown で止める
+  // （click はそのまま届く）。
+  let plusMenuWasFocused = false;
+  $('chatPlus').addEventListener('pointerdown', e => {
+    plusMenuWasFocused = document.activeElement === $('chatText');
+    e.preventDefault();
+  });
+  $('plusMenu').addEventListener('pointerdown', e => e.preventDefault());
   $('chatPlus').onclick = e => {
     e.stopPropagation();
     closeEmojiPanel(false);   // ＋メニューとは排他
     $('plusMenu').hidden = !$('plusMenu').hidden;
+    if (plusMenuWasFocused) $('chatText').focus();   // キーボードを開いたままにする
   };
   $('chatReact').onclick = e => {
     e.stopPropagation();
@@ -2023,18 +2106,23 @@
     handle.addEventListener('pointercancel', endDrag);
   })();
   $('plusMenu').addEventListener('click', async e => {
-    const act = e.target.dataset && e.target.dataset.act;
+    // アイコン（svg）部分がタップ対象になるので closest でボタンを拾う
+    const btn = e.target.closest ? e.target.closest('[data-act]') : null;
+    const act = btn && btn.dataset.act;
     if (!act) return;
     $('plusMenu').hidden = true;
-    if (act === 'quiz') stageAction({ action: 'quiz' });
-    else if (act === 'oogiri') stageAction({ action: 'oogiri' });
+    const refocusChat = () => { if (plusMenuWasFocused && betaOn) $('chatText').focus(); };
+    if (act === 'quiz') { stageAction({ action: 'quiz' }); refocusChat(); }
+    else if (act === 'oogiri') { stageAction({ action: 'oogiri' }); refocusChat(); }
     else if (act === 'superchat') {
-      const amount = prompt('疑似スパチャの金額（0〜50000、実際の決済はありません）', '500');
+      const amount = prompt('スパチャの金額（0〜50000、実際の決済はありません）', '500');
+      refocusChat();
       if (amount !== null) stageAction({ action: 'superchat', amount: amount.trim() });
     } else if (act === 'vote') {
       const question = prompt('投票の質問', '次に何する？');
-      if (!question) return;
+      if (!question) { refocusChat(); return; }
       const options = prompt('選択肢を「/」で区切ってください', 'ラーメン/踊る/寝る/狂う');
+      refocusChat();
       if (!options) return;
       stageAction({ action: 'poll', question, options: options.split('/').map(o => o.trim()).filter(Boolean) });
     } else if (act === 'settings') {
@@ -2042,6 +2130,7 @@
     } else if (act === 'logout') {
       try { await post('api/auth/logout', {}); } catch (_) {}
       clearRememberToken();
+      clearChatCache();
       try { localStorage.removeItem('betaOn'); } catch (_) {}
       location.reload();
     } else if (act === 'normal') {
@@ -2133,7 +2222,7 @@
   // 弾幕は Danmaku（weizhenye/Danmaku）のcanvasエンジンで描いたレイヤーを合成する。
   // 通常表示の弾幕（CommentCoreLibrary）はそのまま。音声は今まで通り元の再生系から出す。
   // 入るもの: 映像（待機/会話/言葉/クイズ動画・静止画像）、大喜利背景＋お題、クイズの問題＋4択＋正解＋解説、弾幕。
-  // 入らないもの: 狂気ゲージ、リアクション、疑似スパチャ、字幕（現行DOMにも字幕表示はない）。
+  // 入らないもの: 狂気ゲージ、リアクション、スパチャ、字幕（現行DOMにも字幕表示はない）。
   const CP_W = 960, CP_H = 540;   // スマホの負荷を考えて 960x540（小窓表示には十分）
   let cpCanvas = null, cpCtx = null, cpVideo = null, cpStream = null, cpTimer = null;
   let cpDanmaku = null, cpDanmakuBox = null, cpOn = false;
@@ -2255,9 +2344,9 @@
     cpCtx.textAlign = 'center'; cpCtx.textBaseline = 'middle';
     cpCtx.fillStyle = '#5a4614'; cpCtx.font = '700 26px sans-serif';
     cpCtx.fillText('お題', CP_W / 2, CP_H * 0.178);
-    cpCtx.fillStyle = '#1a1a1a'; cpCtx.font = '700 33px sans-serif';
-    const lines = wrapLines($('oogiriPrompt').textContent || '', CP_W * 0.54);
-    lines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, CP_H * 0.285 + 26 + i * 51));
+    cpCtx.fillStyle = '#1a1a1a'; cpCtx.font = '700 27px sans-serif';
+    const lines = wrapLines($('oogiriPrompt').textContent || '', CP_W * 0.58);
+    lines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, CP_H * 0.27 + 20 + i * 40));
   }
   function drawCanvasFrame() {
     cpCtx.fillStyle = '#000'; cpCtx.fillRect(0, 0, CP_W, CP_H);
