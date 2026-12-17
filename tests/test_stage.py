@@ -60,6 +60,19 @@ class EmojiTest(unittest.TestCase):
         self.assertFalse(stage.is_emoji_only("猫🐱"))
         self.assertFalse(stage.is_emoji_only("123"))
 
+    def test_single_emoji_only_counts_as_reaction(self):
+        # 1文字として数えるもの（肌色・ZWJ・国旗・キーキャップ・カスタム絵文字）
+        for ok in ["❤️", "👍🏽", "👨‍👩‍👧", "🇯🇵", "1️⃣", "#️⃣", "☀️",
+                   "<a:dance:123456789>", "🏴󠁧󠁢󠁥󠁮󠁧󠁿"]:
+            self.assertTrue(stage.is_emoji_only(ok), ok)
+        # 2文字以上・文字混じりは通常の発言（リアクションに数えない）
+        for ng in ["🐱🐱", "👍👍", "☀️☀️", "🇯🇵🇺🇸", "🐱あ", "あ🐱",
+                   "<:cat:123456789><:dog:123456789>", "<:cat:123456789>🐱", ""]:
+            self.assertFalse(stage.is_emoji_only(ng), ng)
+        # リアクション受付でも2文字は弾く
+        with self.assertRaises(StageError):
+            Stage().react("u", "a", "🐱🐱", 0)
+
     def test_custom_emoji_image_url(self):
         self.assertEqual(stage.emoji_image_url("<a:dance:42>"), "https://cdn.discordapp.com/emojis/42.gif")
         self.assertIsNone(stage.emoji_image_url("🐱"))
@@ -154,3 +167,27 @@ class GreetingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdleViewTest(unittest.TestCase):
+    def test_server_decides_one_idle_for_everyone(self):
+        random.seed(3)
+        s = Stage()
+        names = ["idle1", "idle2", "idle3"]
+        first = s.idle_view(100, names)
+        self.assertIn(first["name"], names)
+        # 同じ時間帯は誰が聞いても同じもの（途中参加者も同じ）
+        self.assertEqual(s.idle_view(105, names)["name"], first["name"])
+        self.assertEqual(s.idle_view(119, names)["name"], first["name"])
+        # 切り替え時刻を過ぎたら選び直し、同じものは続けない
+        nxt = s.idle_view(100 + stage.IDLE_ROTATE_SECONDS, names)
+        self.assertNotEqual(nxt["name"], first["name"])
+        self.assertGreater(nxt["until_in"], 0)
+
+    def test_idle_view_without_names(self):
+        self.assertIsNone(Stage().idle_view(0, []))
+        self.assertIsNone(Stage().idle_view(0, None))
+        # 一覧から消えたら選び直す
+        s = Stage()
+        s.idle_view(0, ["idle1", "idle2"])
+        self.assertEqual(s.idle_view(1, ["idle9"])["name"], "idle9")

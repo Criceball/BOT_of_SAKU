@@ -21,14 +21,22 @@ GAUGE_CALM_DROP = 10           # 「落ち着いて」「本物」などで下�
 GAUGE_CRAZY_SECONDS = 120      # 満タンになってから、この秒数たつと強制的に戻す
 GAUGE_RESET_SECONDS = 2        # 戻すのにかける秒数
 CALM_RE = re.compile(r"落ち着|本物|すごい|天才|さすが|かっこいい|尊敬|最高|素晴らし")
+# 絵文字ちょうど1文字（書記素クラスタ1つ）だけをリアクションとして数える。
+# 肌色修飾・異体字セレクタ・ZWJ でつながった家族絵文字・国旗・キーキャップは1文字として扱う。
+_EMOJI_BASE = r"[\U0001F000-\U0001F1E5\U0001F200-\U0001F3FA\U0001F400-\U0001FAFF\u2600-\u27ff\u2300-\u23ff\u2b00-\u2bff\u2190-\u21ff\u3030\u303d\u3297\u3299\u00a9\u00ae]"
+_EMOJI_MOD = r"(?:[\U0001F3FB-\U0001F3FF\ufe0f]|[\U000E0020-\U000E007F])*"
+_EMOJI_ONE = rf"(?:{_EMOJI_BASE}{_EMOJI_MOD}(?:\u200d{_EMOJI_BASE}{_EMOJI_MOD})*)"
 EMOJI_ONLY_RE = re.compile(
-    r"(?:<a?:\w+:\d+>|(?:[\U0001F000-\U0001FAFF☀-➿⌀-⏿⬀-⯿"
-    r"←-⇿〰〽㊗㊙\U0001F1E6-\U0001F1FF️‍⃣]|\d️⃣))+")
+    rf"(?:<a?:\w{{2,32}}:\d{{5,25}}>"
+    rf"|[\U0001F1E6-\U0001F1FF]{{2}}"
+    rf"|[0-9#*]\ufe0f?\u20e3"
+    rf"|{_EMOJI_ONE})")
 
 GREETING_COOLDOWN_SECONDS = 30 * 60
 REACTION_COOLDOWN_SECONDS = 2
 SUPERCHAT_COOLDOWN_SECONDS = 30
 SUPERCHAT_MAX = 50000
+IDLE_ROTATE_SECONDS = 20       # サーバーが決める待機動画を、この秒数ごとに選び直す
 
 
 class StageError(ValueError):
@@ -40,7 +48,11 @@ def _clean(text, limit):
 
 
 def is_emoji_only(text: str) -> bool:
-    return bool(EMOJI_ONLY_RE.fullmatch(text.strip()))
+    """本文が絵文字ちょうど1文字（カスタム絵文字1個を含む）のときだけ True。
+
+    絵文字2文字以上・絵文字＋文字・文字＋絵文字は通常の発言として扱う。
+    """
+    return bool(EMOJI_ONLY_RE.fullmatch(str(text or "").strip()))
 
 
 def emoji_image_url(text: str) -> str | None:
@@ -88,6 +100,8 @@ class Stage:
         self.quiz = None           # 出題中のクイズ
         self.oogiri = None         # 受付中の大喜利
         self.poll = None           # 受付中の投票
+        self.idle_name = None      # サーバーが決めた現在の待機動画（全員で同じものを見る）
+        self.idle_until = 0.0      # 次に選び直す時刻
 
     # ---- 狂気ゲージ ----
     def _update(self, now):
@@ -178,6 +192,27 @@ class Stage:
         gauge, full = self.add_gauge(random.randint(-GAUGE_REACTION_SPAN, GAUGE_REACTION_SPAN), now)
         return {"emoji": emoji, "url": emoji_image_url(emoji), "name": _clean(name, 12) or "参加者",
                 "gauge": gauge, "full": full}
+
+    # ---- 待機動画（サーバー側で1つに決めて、全員に配る） ----
+    def idle_view(self, now, names):
+        """現在の待機動画を返す。一定時間ごとにランダムに選び直す（同じものは続けない）。
+
+        names は manifest の idle 一覧。空なら None（クライアントは今まで通り各自で選ぶ）。
+        途中参加者も同じものを返すので、全員がほぼ同時に切り替わる。
+        """
+        pool = []
+        for n in names or []:
+            n = str(n or "").strip()
+            if n and n not in pool:
+                pool.append(n)
+        if not pool:
+            return None
+        if self.idle_name not in pool or now >= self.idle_until:
+            choices = [n for n in pool if n != self.idle_name] or pool
+            self.idle_name = random.choice(choices)
+            self.idle_until = now + IDLE_ROTATE_SECONDS
+        return {"name": self.idle_name, "until_in": round(max(0.0, self.idle_until - now), 1),
+                "rotate_seconds": IDLE_ROTATE_SECONDS}
 
     # ---- 疑似スパチャ（実際の決済はしない） ----
     def superchat(self, user_key, name, amount, now):

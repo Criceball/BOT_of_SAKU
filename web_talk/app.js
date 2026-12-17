@@ -71,6 +71,12 @@
   const idleVideo = $('idleVideo');
   const idleVideo2 = $('idleVideo2');
   let idleFront = idleVideo, idleBack = idleVideo2, idleOn = false;
+  // 待機動画はサーバーが1つに決めてフィードで配る（各自ランダムにしない）。名前が手元の
+  // 一覧に無いとき（手元のファイル等）は、今まで通り各自で選ぶ
+  let serverIdleName = null, serverIdleUntil = 0;
+  function serverIdleVideo() {
+    return serverIdleName ? idleVids.find(v => v.name === serverIdleName) || null : null;
+  }
   const talkPic = $('talkPic');
 
   // ---- 選んだ画像・動画をブラウザに保存する（IndexedDB。次に開いたときに戻す） ----
@@ -366,11 +372,13 @@
     if (cur) { cur.classList.remove('on'); cur.pause(); cur = null; }
     talkPic.hidden = true;
     if (idleVids.length && betaOn) {
-      // β版のときだけ、待機の動画をランダムに流す（終わるたびに次を選ぶ）
+      // β版のときだけ待機の動画を流す。どれを流すかはサーバーが決める（全員同じもの）
       if (!idleOn) {
         idleOn = true;
         // 動画を入れてから準備を待つ（前の動画の準備状態で先に始めないように）
         loadIdle(idleFront).then(() => whenReady(idleFront, () => { if (idleOn) showFront(); }));
+      } else if (serverIdleVideo() && idleFront.dataset.name !== serverIdleName) {
+        switchIdleTo(serverIdleName);   // 会話などから戻ったときは、サーバー決定の現在のものへ
       }
       // 動画が映るまでは待機画像を出し、映ったら隠す（背景の画像が切り替えのときに透けないように）
       const hasPic = pic.getAttribute('src') && !pic.dataset.broken;
@@ -387,11 +395,16 @@
     if (el.readyState >= 3) fn();
     else el.addEventListener('canplay', fn, { once: true });
   }
-  // 待機の動画を1本選んで、el に入れる。サーバーから取るものは、使うときに取る
-  async function loadIdle(el) {
-    const skip = el === idleFront ? null : idleFront.dataset.name;
-    const pool = idleVids.length > 1 ? idleVids.filter(v => v.name !== skip) : idleVids;
-    const v = pool[Math.floor(Math.random() * pool.length)];
+  // 待機の動画を1本選んで、el に入れる。サーバーから取るものは、使うときに取る。
+  // wantName があるときはそれを入れる。表（front）にはサーバー決定のものを入れる
+  async function loadIdle(el, wantName) {
+    let v = wantName ? idleVids.find(x => x.name === wantName) : null;
+    if (!v && el === idleFront) v = serverIdleVideo();
+    if (!v) {
+      const skip = el === idleFront ? null : idleFront.dataset.name;
+      const pool = idleVids.length > 1 ? idleVids.filter(x => x.name !== skip) : idleVids;
+      v = pool[Math.floor(Math.random() * pool.length)];
+    }
     if (!v) { if (el === idleFront) { idleOn = false; showIdle(); } return; }
     el.dataset.name = v.name;
     let url = v.url;
@@ -400,13 +413,12 @@
         const r = await fetch(`api/package/file/${encodeURIComponent(v.name)}`, { headers: authHeaders() });
         if (!r.ok) throw new Error(String(r.status));
         url = URL.createObjectURL(await r.blob());
+        v.url = url;   // 覚えておく（サーバー決定で戻ってきたときに取り直さない）
       } catch (_) {
         idleVids = idleVids.filter(x => x !== v);   // 取れなかった動画は外して、次を選ぶ
         updateIdleName();
         return loadIdle(el);
       }
-      if (el._blobUrl) URL.revokeObjectURL(el._blobUrl);
-      el._blobUrl = url;
     }
     el.src = url;
   }
@@ -417,31 +429,49 @@
     idleFront.classList.add('on');
     idleFront.play().catch(() => {});
     // 待機の画像は、動画の後ろにいつも出しておく（切り替えのときに黒くならないように）
-    // 次の動画を、裏で読み込んでおく（前の動画がまだ映っているときは、消えてから読む）
-    if (!idleBack.classList.contains('on')) loadIdle(idleBack);
+    // 次の動画を、裏で読み込んでおく。サーバー決定のときは次が分からないので先読みしない
+    // （取った動画は覚えているので、切り替えのときもすぐ出せる）
+    if (!idleBack.classList.contains('on') && !serverIdleVideo()) loadIdle(idleBack);
   }
   function stopIdle() {
     idleOn = false;
     [idleVideo, idleVideo2].forEach(v => { v.classList.remove('on'); v.pause(); });
   }
+  // 裏の動画の準備ができてから、表と入れ替える
+  function swapIdleToBack() {
+    whenReady(idleBack, () => {
+      if (!idleOn) return;
+      const old = idleFront;
+      idleFront = idleBack;
+      idleBack = old;
+      showFront();
+      // 前の動画が消えてから、次の動画を入れる（読み込み中の黒い一コマを、重ねた上から透かさないため）
+      setTimeout(() => {
+        if (old === idleFront) return;
+        old.classList.remove('on');
+        old.pause();
+        if (idleOn && !serverIdleVideo()) loadIdle(old);
+      }, 300);
+    });
+  }
+  // サーバーが決めた待機動画へ切り替える（話している間・クイズ中は戻ったときに合わせる）
+  function switchIdleTo(name) {
+    if (!idleOn || speaking || quizOn || idleFront.dataset.name === name) return;
+    loadIdle(idleBack, name).then(() => {
+      if (idleOn && idleBack.dataset.name === name) swapIdleToBack();
+    });
+  }
   [idleVideo, idleVideo2].forEach(v => {
     v.addEventListener('ended', () => {
       if (!idleOn || v !== idleFront) return;
-      // 裏の動画の準備ができてから、表と入れ替える
-      whenReady(idleBack, () => {
-        if (!idleOn) return;
-        const old = idleFront;
-        idleFront = idleBack;
-        idleBack = old;
-        showFront();
-        // 前の動画が消えてから、次の動画を入れる（読み込み中の黒い一コマを、重ねた上から透かさないため）
-        setTimeout(() => {
-          if (old === idleFront) return;
-          old.classList.remove('on');
-          old.pause();
-          if (idleOn) loadIdle(old);
-        }, 300);
-      });
+      // サーバー決定のものがまだ続く間は、同じ動画を繰り返す（全員同じ映像のまま）
+      if (serverIdleVideo() && v.dataset.name === serverIdleName) {
+        if (Date.now() < serverIdleUntil) { v.currentTime = 0; v.play().catch(() => {}); return; }
+        // 切り替え時刻を過ぎていても、次のフィードで新しい名前が来るまでは繰り返す
+        v.currentTime = 0; v.play().catch(() => {}); return;
+      }
+      if (serverIdleVideo()) { switchIdleTo(serverIdleName); return; }
+      swapIdleToBack();
     });
     v.addEventListener('loadedmetadata', () => setStageRatio(v.videoWidth, v.videoHeight));
   });
@@ -1324,6 +1354,12 @@
   function updateStage(stage) {
     if (!stage) return;
     updateGauge(stage.gauge);
+    if (stage.idle && stage.idle.name) {
+      const changed = stage.idle.name !== serverIdleName;
+      serverIdleName = stage.idle.name;
+      serverIdleUntil = Date.now() + (stage.idle.until_in || 0) * 1000;
+      if (changed) switchIdleTo(serverIdleName);
+    }
     // 途中から入った人にも、いま出ているクイズ・大喜利を出す（同じものは出し直さない）
     if (stage.quiz && stage.quiz.q !== quizShownQ) showQuiz(stage.quiz);
     if (stage.oogiri && stage.oogiri.prompt !== oogiriShownPrompt) showOogiri(stage.oogiri);
@@ -1663,23 +1699,26 @@
   function updateChatTyping() {
     $('chatPill').classList.toggle('typing', !!$('chatText').value.trim());
   }
-  let chatSending = false;
-  async function sendChat() {
+  let chatSending = false, emojiSending = false;
+  // override があるときは絵文字パネルからの即送信（入力欄の中身はそのまま、入力中表示も出さない）
+  async function sendChat(override) {
     const input = $('chatText');
-    const text = input.value.trim();
-    if (!text || chatSending) return;
-    chatSending = true;
-    input.value = '';
-    updateChatTyping();
+    const text = (override || input.value).trim();
+    if (!text) return;
+    if (override ? emojiSending : chatSending) return;
+    if (override) emojiSending = true; else chatSending = true;
+    if (!override) {
+      input.value = '';
+      updateChatTyping();
+      setLocalTyping(true);   // 返事が来るまで「櫻井 が入力中...」を出す
+    }
     noteBetaActivity();
-    setLocalTyping(true);   // 返事が来るまで「櫻井 が入力中...」を出す
     try {
       const r = await post('api/beta/post', { text, name: betaName });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
         statusEl.textContent = j.error || '送れませんでした';
-        input.value = text;
-        updateChatTyping();
+        if (!override) { input.value = text; updateChatTyping(); }
         setLocalTyping(false);
         return;
       }
@@ -1696,11 +1735,10 @@
       betaPoll();   // 自分の発言と返事をチャット一覧にすぐ反映する（返事が来たら入力中表示も消える）
     } catch (_) {
       statusEl.textContent = '通信できませんでした';
-      input.value = text;
-      updateChatTyping();
+      if (!override) { input.value = text; updateChatTyping(); }
       setLocalTyping(false);
     } finally {
-      chatSending = false;
+      if (override) emojiSending = false; else chatSending = false;
       if (!emojiOpen) input.focus();   // 絵文字パネル表示中はキーボードを出さない（続けて送れるように）
     }
   }
@@ -1719,7 +1757,7 @@
   $('chatDown').onclick = () => scrollChatBottom(true);
 
   // ---- 絵文字パネル：入力バーの下からスライドアップするボトムシート ----
-  // タップで入力欄のカーソル位置に入る。絵文字だけ送れば、今まで通りリアクションになる
+  // タップした絵文字をそのまま送信する（絵文字1文字なのでリアクションとして数える）
   const EMOJIS = ['👍', '👏', '🎉', '😂', '❤️', '😀', '😁', '🤣', '😊', '😍', '😎', '🤔',
     '😴', '😭', '😡', '🥳', '🤯', '👀', '🙏', '💪', '🔥', '✨', '⭐', '💯',
     '🎵', '🍺', '🍣', '🍜', '🐱', '🐶', '🌸', '☀️', '🌙', '⚡', '💡', '📌',
@@ -1824,16 +1862,12 @@
     if (emojiOpen && !$('emojiPanel').contains(e.target) && !$('chatInputBar').contains(e.target)) closeEmojiPanel(false);
   });
   $('emojiGrid').addEventListener('click', e => {
-    const emoji = e.target.dataset && e.target.dataset.emoji;
+    // サーバー絵文字はボタンの中の img がタップ対象になる。e.target だけ見ると
+    // dataset が無くて何も起きないので、closest でボタンを拾う
+    const btn = e.target.closest ? e.target.closest('[data-emoji]') : null;
+    const emoji = btn && btn.dataset.emoji;
     if (!emoji) return;
-    const input = $('chatText');
-    const start = input.selectionStart ?? input.value.length;
-    const end = input.selectionEnd ?? input.value.length;
-    if (input.value.length - (end - start) + emoji.length > input.maxLength) return;
-    input.value = input.value.slice(0, start) + emoji + input.value.slice(end);
-    const pos = start + emoji.length;
-    try { input.setSelectionRange(pos, pos); } catch (_) {}
-    updateChatTyping();   // 送信ボタンを出す（パネルは開いたまま、続けて選べる）
+    sendChat(emoji);   // 押しただけで送信（パネルは開いたまま、続けて送れる）
   });
   // ドラッグハンドルで高さを変える（180〜420px）。小さく引いたら閉じてキーボードに戻る
   (() => {
@@ -1931,16 +1965,24 @@
     });
     card.hidden = false;
   }
-  // 字幕は、句読点で行を区切り、1行を約28字に収める。長い時は新しい方の3行だけ出す
+  // 字幕は1行を長めに（約24字）取り、文の切れ目で詰める。長い時は新しい方の3行だけ出す
   function showSubtitle(text) {
     const el = $('subtitle');
     if (!betaOn || !$('subtitleSwitch').checked || !text) { el.hidden = true; return; }
+    const MAX = 24;
     const lines = [];
-    for (const part of String(text).split(/(?<=[。！？!?])/)) {
+    let line = '';
+    for (const part of String(text).split(/(?<=[。！？!?、])/)) {
       let s = part.trim();
-      while (s.length > 28) { lines.push(s.slice(0, 28)); s = s.slice(28); }
-      if (s) lines.push(s);
+      while (s.length > MAX) {
+        if (line) { lines.push(line); line = ''; }
+        lines.push(s.slice(0, MAX)); s = s.slice(MAX);
+      }
+      if (!s) continue;
+      if (line && line.length + s.length > MAX) { lines.push(line); line = s; }
+      else line += s;
     }
+    if (line) lines.push(line);
     el.textContent = lines.slice(-3).join('\n');
     el.hidden = false;
   }

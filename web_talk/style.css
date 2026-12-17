@@ -186,10 +186,11 @@
   /* ===== β版：Discord風画面（試作v8の実測値を移植） =====
      最上部に16:9舞台、下にチャット一覧と入力ピル。通常版の見た目は変えない。 */
   .discord-login { display: block; text-align: center; font-size: 14px; color: var(--primary); }
+  /* width:max-content が無いと、left:50% から右端までの半分しか幅が取れず早く折り返す */
   #subtitle { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 9;
     background: rgba(0,0,0,.75); color: #fff; font-size: 15px; font-weight: 400; line-height: 1.5;
-    padding: 4px 10px; border-radius: 4px; text-align: center; white-space: pre-line;
-    max-width: 92%; pointer-events: none; }
+    padding: 4px 12px; border-radius: 4px; text-align: center; white-space: pre-line;
+    width: max-content; max-width: 94%; pointer-events: none; }
   #pollCard { position: absolute; left: 12px; top: 10px; z-index: 7; width: min(300px, 68%); max-height: calc(100% - 20px); overflow-y: auto;
     background: rgba(35,34,40,.94); border: 1px solid rgba(255,255,255,.12); border-radius: 12px;
     color: #fff; padding: 8px 10px; font-size: 13px; }

@@ -608,11 +608,36 @@ def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = Fa
     return entry
 
 
+_idle_names_cache: dict = {"etag": None, "names": []}
+
+
+def manifest_idle_names() -> list:
+    """manifest の idle 一覧（起動時に読んだもの。版が変わったときだけ読み直す）。"""
+    data = bot_drive.get_media("manifest.json")
+    if not data:
+        return []
+    etag = bot_drive.media_etag("manifest.json") or hashlib.sha256(data).hexdigest()
+    if _idle_names_cache["etag"] != etag:
+        try:
+            manifest = json.loads(data.decode("utf-8-sig"))
+            names = []
+            for n in manifest.get("idle") or []:
+                name = str(n.get("file") if isinstance(n, dict) else n or "").strip()
+                if name:
+                    names.append(name)
+        except Exception:
+            names = []
+        _idle_names_cache.update(etag=etag, names=names)
+    return _idle_names_cache["names"]
+
+
 def stage_snapshot() -> dict:
     now = time.time()
     return {"gauge": stage_state.gauge_value(now), "rough": stage_state.rough(now),
             "quiz": stage_state.quiz_view(now), "oogiri": stage_state.oogiri_view(now),
-            "poll": stage_state.poll_view(now)}
+            "poll": stage_state.poll_view(now),
+            # 待機動画はサーバー側で1つに決めて配る（各自ランダムにしない）
+            "idle": stage_state.idle_view(now, manifest_idle_names())}
 
 
 def stage_greet(name: str) -> str | None:
@@ -981,13 +1006,17 @@ async def beta_post(request: web.Request) -> web.Response:
         wait = post_limiter.retry_after(user_key, time.time())
         return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
 
-    # 絵文字だけ → リアクション（チャットには出さない。Discord 側と同じ）
+    # 絵文字ちょうど1文字 → リアクション。チャットにも出し、同期チャンネルへも書く
+    # （サーバー絵文字 <:name:id> もそのまま書けば Discord 側で絵文字として表示される）
     if stage_service.is_emoji_only(text):
         try:
             result = stage_react(user_key, name, text)
         except stage_service.StageError as e:
             return json_error(str(e), 429)
-        return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"]})
+        entry = chat_add(name, text, avatar=avatar, src="web")
+        await post_to_discord(name, text, avatar)
+        return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"],
+                                  "chat": entry})
 
     # 数字だけ → 疑似スパチャ
     if re.fullmatch(r"0|[1-9]\d{0,4}", text):

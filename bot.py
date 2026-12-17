@@ -600,17 +600,16 @@ async def sync_channel_reply(message: discord.Message) -> None:
         return
     user_key = f"discord:{message.author.id}"
 
-    # 絵文字だけの発言は、サイトに出して、元の発言は消す（bot は書き直さない）
+    # 絵文字ちょうど1文字の発言はリアクションとして数え、サイトのチャットにも出す。
+    # 元の発言は Discord 側にも残す（絵文字2文字以上・文字混じりは通常の発言として扱う）
     raw = message.content.strip()
     if is_emoji_only(raw):
         try:
             web_server.stage_react(user_key, name, raw)
         except StageError:
-            pass   # 連打はサイトに出さないが、発言は消す
-        try:
-            await message.delete()
-        except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。理由をログに出す
-            print(f"[同期] 絵文字の発言を消せませんでした: {e!r}", flush=True)
+            pass   # 連打はリアクションに数えない
+        web_server.chat_add(name, raw, avatar=str(message.author.display_avatar.url),
+                            src="discord", color=color, discord_id=message.id)
         return
 
     # 大喜利の受付中は、bot のお題に返信した発言を回答として集める
