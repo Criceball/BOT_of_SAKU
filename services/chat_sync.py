@@ -185,36 +185,82 @@ def embed_text(embeds):
 
 
 class AnnounceCoalescer:
-    """櫻井の Discord 投稿が連続しないよう、短時間の分を1件にまとめる判定。
+    """櫻井の Discord 投稿を、意味の切れ目で区切って順番に出すための判定。
 
-    add() で溜め、flush() でまとめた本文を返す。同じ文の二重投稿は
-    dedupe_seconds 以内なら捨てる（経路が重なっても並ばない）。
-    時刻は呼び出し側が渡すので単体でテストできる。
+    add() で溜め、flush_segments() で区切りごとの本文一覧を返す。
+    separate=True の発言（挨拶・返事・クイズ出題・結果発表など、意味の
+    まとまりが違うもの）は前後の発言と1件にまとめず、単独の区切りにする。
+    separate=False の断片だけが直前の区切りにくっつく。
+    同じ文の二重投稿は、直近の区切り全体を見て dedupe_seconds 以内なら
+    捨てる（経路が重なっても並ばない）。時刻は呼び出し側が渡す。
     """
 
     def __init__(self, dedupe_seconds=15.0):
         self.dedupe_seconds = dedupe_seconds
-        self.pending = []
-        self.last_text = ""
-        self.last_at = 0.0
+        self.groups = []        # 区切りごとの断片一覧（確定した区切り）
+        self.current = []       # いま溜めている区切り
+        self.recent = []        # (本文, 時刻) 二重投稿の判定用（新しい順に上限あり）
 
-    def add(self, text, now):
+    @property
+    def pending(self):
+        texts = [t for group in self.groups for t in group]
+        return texts + list(self.current)
+
+    def _is_duplicate(self, text, now):
+        if text in self.pending:
+            return True
+        return any(text == old and now - at < self.dedupe_seconds
+                   for old, at in self.recent)
+
+    def add(self, text, now, separate=False):
         text = str(text or "").strip()
-        if not text or text in self.pending:
+        if not text or self._is_duplicate(text, now):
             return False
-        if text == self.last_text and now - self.last_at < self.dedupe_seconds:
-            return False
-        self.pending.append(text)
+        if separate:
+            if self.current:
+                self.groups.append(self.current)
+                self.current = []
+            self.groups.append([text])
+        else:
+            self.current.append(text)
         return True
 
+    def reserve(self, text, now):
+        """直接投稿する経路用：二重でなければ「出した」ことにして True。
+
+        クイズ出題のようにリアクションを付けるため直接送る経路でも、
+        同じ文が別経路からもう一度出ないよう、ここで先に押さえる。
+        """
+        text = str(text or "").strip()
+        if not text or self._is_duplicate(text, now):
+            return False
+        self._remember(text, now)
+        return True
+
+    def _remember(self, text, now):
+        self.recent.append((text, now))
+        del self.recent[:-20]
+
+    def flush_segments(self, now):
+        """溜まっている分を区切りごとの本文一覧で返し、空にする。"""
+        groups = list(self.groups)
+        if self.current:
+            groups.append(self.current)
+        self.groups = []
+        self.current = []
+        segments = []
+        for group in groups:
+            text = "\n".join(group)[:2000]
+            if text:
+                segments.append(text)
+                for part in group:
+                    self._remember(part, now)
+                self._remember(text, now)
+        return segments
+
     def flush(self, now):
-        if not self.pending:
-            return None
-        text = "\n".join(self.pending)[:2000]
-        self.pending = []
-        self.last_text = text
-        self.last_at = now
-        return text
+        segments = self.flush_segments(now)
+        return "\n".join(segments)[:2000] if segments else None
 
 
 _VOTE_RE = re.compile(r"^[!！]投票[\s　]+(.+)$", re.S)

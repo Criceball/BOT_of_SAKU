@@ -243,6 +243,9 @@
        アクティビティ内はCSS幅が412より広く、固定pxだと全体が約4%小さく出て
        1行の文字数まで変わっていたため、文字まわりはこの単位でそろえる */
     --cu: clamp(0.85px, calc(100vw / 412), 1.1px);
+    /* 入力欄の下余白。Androidのナビゲーションバーに近すぎたので通常時は
+       20cuまで上げ、キーボード表示時だけ10cuに詰める（app.jsが切り替える） */
+    --input-bottom-pad: calc(var(--cu)*20 + env(safe-area-inset-bottom));
     -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
     font-family: "gg sans", "Figtree", Roboto, "Noto Sans CJK JP", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", sans-serif; }
   /* スクロールの滑らかさは scrollTo の behavior で都度指定する（初期表示は即時、新着は滑らかに） */
@@ -286,7 +289,7 @@
   .linkImg { display: block; width: 100%; max-height: calc(var(--cu)*220); object-fit: cover;
     border-radius: calc(var(--cu)*4); margin-top: calc(var(--cu)*10); }
   /* --below-chat は入力中表示・絵文字パネルの高さ（app.js が入れる）。↓と＋メニューが入力欄の上に付いてくる */
-  #chatDown { position: absolute; right: calc(var(--cu)*15); bottom: calc(var(--cu)*72 + var(--below-chat, 0px) + env(safe-area-inset-bottom));
+  #chatDown { position: absolute; right: calc(var(--cu)*15); bottom: calc(var(--input-bottom-pad) + var(--cu)*62 + var(--below-chat, 0px));
     width: calc(var(--cu)*37); height: calc(var(--cu)*37); border-radius: calc(var(--cu)*7); background: #252429; color: #adacb2; border: 0;
     display: grid; place-items: center; box-shadow: 0 4px 14px rgba(0,0,0,.5); z-index: 6; cursor: pointer; padding: 0;
     transition: bottom .28s cubic-bezier(.32,.72,0,1); }
@@ -301,7 +304,8 @@
   .typingDots i:nth-child(3) { animation-delay: .3s; }
   @keyframes typingBounce { 0%, 60%, 100% { transform: translateY(0); opacity: .45; } 30% { transform: translateY(-3px); opacity: 1; } }
   #chatDown svg { width: calc(var(--cu)*22); height: calc(var(--cu)*22); }
-  #chatInputBar { flex: none; padding: calc(var(--cu)*6) calc(var(--cu)*15) calc(var(--cu)*10 + env(safe-area-inset-bottom)) calc(var(--cu)*15); }
+  #chatInputBar { flex: none; padding: calc(var(--cu)*6) calc(var(--cu)*15) var(--input-bottom-pad) calc(var(--cu)*15); }
+  #chatPanel.keyboard-open { --input-bottom-pad: calc(var(--cu)*10 + env(safe-area-inset-bottom)); }
   .chatPill { display: flex; align-items: center; background: #252429; border-radius: calc(var(--cu)*15); padding: calc(var(--cu)*4) calc(var(--cu)*6); min-height: calc(var(--cu)*54); }
   .chatPlus { width: calc(var(--cu)*44); height: calc(var(--cu)*44); display: grid; place-items: center; flex: none; border-radius: 50%;
     background: none; border: 0; color: #adacb2; cursor: pointer; padding: 0; }
@@ -326,7 +330,7 @@
   .chatPill.typing #chatSend { opacity: 1; visibility: visible; transform: scale(1);
     transition: opacity .14s ease, transform .22s cubic-bezier(.34,1.56,.64,1), visibility 0s; }
   .chatPill.typing #chatSend:active { transform: scale(.9); }
-  #plusMenu { position: absolute; bottom: calc(96px + var(--below-chat, 0px) + env(safe-area-inset-bottom)); z-index: 40;
+  #plusMenu { position: absolute; bottom: calc(var(--input-bottom-pad) + 86px + var(--below-chat, 0px)); z-index: 40;
     background: #232228; border: 1px solid rgba(255,255,255,.09); border-radius: 14px; padding: 6px;
     box-shadow: 0 5px 20px rgba(0,0,0,.35); }
   #plusMenu { left: 14px; min-width: 190px; }
@@ -400,7 +404,7 @@
   }
 
   /* β版で見えるお知らせ（エラー等）。設定画面の中の status はβ版では見えないため */
-  #chatToast { position: absolute; left: 50%; bottom: calc(84px + var(--below-chat, 0px) + env(safe-area-inset-bottom));
+  #chatToast { position: absolute; left: 50%; bottom: calc(var(--input-bottom-pad) + 74px + var(--below-chat, 0px));
     transform: translateX(-50%); z-index: 8; max-width: 88%; padding: 8px 14px; border-radius: 999px;
     background: rgba(20,20,24,.92); color: #fff; font-size: 13.5px; text-align: center;
     box-shadow: 0 5px 20px rgba(0,0,0,.4); pointer-events: none; }
@@ -491,7 +495,7 @@
   /* S-coin：＋メニューから開くパネル（残高・履歴・ランキング・使い道）。
      Discord風画面の色に合わせ、メニューと同じ重なり順で出す */
   #scoinPanel { position: absolute; left: 14px; right: 14px;
-    bottom: calc(96px + var(--below-chat, 0px) + env(safe-area-inset-bottom)); z-index: 40;
+    bottom: calc(var(--input-bottom-pad) + 86px + var(--below-chat, 0px)); z-index: 40;
     max-height: 76%; overflow-y: auto; background: #232228; color: #dbdee1;
     border: 1px solid rgba(255,255,255,.09); border-radius: 14px; padding: 12px 14px;
     box-shadow: 0 5px 20px rgba(0,0,0,.35); font-size: calc(var(--cu)*14); }

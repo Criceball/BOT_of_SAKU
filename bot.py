@@ -518,8 +518,7 @@ async def _bridge_post_quiz_question(quiz) -> bool:
     channel = find_sync_channel()
     if channel is None:
         return False
-    await _post_quiz_question(channel, quiz)
-    return True
+    return await _post_quiz_question(channel, quiz)
 
 
 async def _bridge_finish_quiz(reason: str = "time") -> bool:
@@ -555,7 +554,13 @@ def register_web_bridge() -> None:
 
 
 async def _stage_post(channel, text: str, already_in_chat: bool = False) -> None:
-    """Discord に書き、サイトでも読み上げる。挨拶のように既にチャットへ入れた文は二重に出さない。"""
+    """Discord に書き、サイトでも読み上げる。挨拶のように既にチャットへ入れた文は二重に出さない。
+
+    直接投稿でも、サイト側の投稿キューと同じ二重判定を通す
+    （別経路から同じ文がもう一度出ないように）。
+    """
+    if not _stage_server().reserve_announce(text):
+        return
     if not already_in_chat:
         _stage_server().bot_say(text)
     sent = await channel.send(text, silent=_stage_server().discord_silent(),
@@ -569,22 +574,40 @@ def _stage_later(coro) -> None:
     task.add_done_callback(stage_tasks.discard)
 
 
-async def _post_quiz_question(channel, quiz) -> None:
-    """7問セットの1問をDiscordへ出し、番号リアクションを付ける。"""
+async def _add_quiz_reactions(sent) -> None:
+    """番号リアクションを後ろで付ける。失敗しても出題自体は済んでいる。"""
+    for emoji in NUMBER_EMOJIS:
+        try:
+            await asyncio.wait_for(sent.add_reaction(emoji), timeout=5)
+        except Exception as e:
+            print(f"[クイズ] リアクションを付けられませんでした: {e!r}", flush=True)
+            return
+
+
+async def _post_quiz_question(channel, quiz) -> bool:
+    """7問セットの1問をDiscordへ出す。送れたら True。
+
+    番号リアクションは後ろで付ける。出題メッセージが送れたあとに
+    リアクションで失敗しても、呼び出し側が同じ問題を出し直さないよう、
+    送信できた時点で True を返す。
+    """
     global stage_quiz_message_id
     web_server = _stage_server()
     lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
+    text = (f"クイズですよ〜！第{quiz['question_no']}問／{quiz['total_questions']}問"
+            f"（最大{quiz['max_points']}点）\n{quiz['q']}\n{lines}\n"
+            "20秒以内に、番号のリアクションで答えてくださいね〜。"
+            "速く正解するほど点が高くなりますよ〜。全員が選んだらそこで終わりますよ〜。")
+    if not web_server.reserve_announce(text):
+        return True   # 同じ出題が既に出ている（二重に出さない）
     sent = await channel.send(
-        f"クイズですよ〜！第{quiz['question_no']}問／{quiz['total_questions']}問"
-        f"（最大{quiz['max_points']}点）\n{quiz['q']}\n{lines}\n"
-        "20秒以内に、番号のリアクションで答えてくださいね〜。"
-        "速く正解するほど点が高くなりますよ〜。全員が選んだらそこで終わりますよ〜。",
+        text,
         silent=web_server.discord_silent(),
         allowed_mentions=discord.AllowedMentions.none())
     stage_quiz_message_id = sent.id
     web_server.note_own_post(sent.id)
-    for emoji in NUMBER_EMOJIS:
-        await sent.add_reaction(emoji)
+    _stage_later(_add_quiz_reactions(sent))
+    return True
 
 
 async def start_quiz(channel, starter_key=None) -> None:
@@ -592,7 +615,7 @@ async def start_quiz(channel, starter_key=None) -> None:
     web_server = _stage_server()
 
     async def post_question(quiz):
-        await _post_quiz_question(channel, quiz)
+        return await _post_quiz_question(channel, quiz)
 
     await web_server.start_quiz_from_web(starter_key, post_question=post_question)
 
@@ -871,7 +894,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
     if not web_server.model_budget.any_available(web_server.WEB_CHAIN):
         return
     greeting = web_server.stage_greet(name)   # 新しい発言者なら入室挨拶
-    # 挨拶は返事と1件にまとめて出す（櫻井の発言が連続しないように）
+    # 挨拶と返事は意味の切れ目で区切り、別メッセージで順番に出す
     try:
         async with message.channel.typing():
             reply_to = None
@@ -888,9 +911,10 @@ async def sync_channel_reply(message: discord.Message) -> None:
         if greeting:
             await _stage_post(message.channel, greeting, already_in_chat=True)
         return
-    body = f"{greeting}\n{entry['text']}" if greeting else entry["text"]
-    sent = await message.channel.send(body, allowed_mentions=discord.AllowedMentions.none())
-    web_server.note_own_post(sent.id)
+    # サイト側と同じ投稿キューを通す（区切り・順番・二重投稿を守る）
+    if greeting:
+        await web_server.announce_to_discord(greeting)
+    await web_server.announce_to_discord(entry["text"])
 
 
 @bot.event
