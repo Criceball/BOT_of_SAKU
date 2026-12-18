@@ -871,12 +871,18 @@ def announce_later(text: str) -> None:
         _announce_task.add_done_callback(_background_tasks.discard)
 
 
-def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = False) -> dict:
-    """舞台の出来事を1件記録する。speak=True のものは、サイトが読み上げる（bot が Discord に書いた文）。"""
+def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = False,
+                spoken_text: str | None = None) -> dict:
+    """舞台の出来事を1件記録する。speak=True のものは、サイトが読み上げる。
+
+    spoken_text を渡すと、表示文（text）と読み上げ文を分けられる
+    （クイズの解説は表示だけして読み上げない、など）。
+    """
     global stage_next_id
+    spoken = text if spoken_text is None else spoken_text
     entry = {"id": stage_next_id, "kind": kind, "text": text, "meta": meta or {},
              "crazy": kind == "gauge_full",
-             "sentences": [{"emotion": None, "text": text}] if speak else None}
+             "sentences": [{"emotion": None, "text": spoken}] if speak and spoken else None}
     stage_next_id += 1
     stage_log.append(entry)
     del stage_log[:-STAGE_LOG_LIMIT]
@@ -906,10 +912,28 @@ def manifest_idle_names() -> list:
     return _idle_names_cache["names"]
 
 
+_oogiri_result_view: dict | None = None
+
+
+def note_oogiri_result(prompt: str, result_text: str) -> None:
+    """大喜利の結果カードを、途中参加者にも少しの間見せられるよう覚える。"""
+    global _oogiri_result_view
+    _oogiri_result_view = {"prompt": prompt, "result_text": result_text,
+                           "until": time.time() + 9}
+
+
 def stage_snapshot() -> dict:
     now = time.time()
+    oogiri_result = None
+    if _oogiri_result_view and now < _oogiri_result_view["until"]:
+        oogiri_result = {**_oogiri_result_view,
+                         "ends_in": round(_oogiri_result_view["until"] - now, 1)}
+        del oogiri_result["until"]
     return {"gauge": stage_state.gauge_value(now), "rough": stage_state.rough(now),
-            "quiz": stage_state.quiz_view(now), "oogiri": stage_state.oogiri_view(now),
+            "quiz": stage_state.quiz_view(now),
+            "quiz_scoreboard": stage_state.quiz_scoreboard_view(now),
+            "oogiri": stage_state.oogiri_view(now),
+            "oogiri_result": oogiri_result,
             "poll": stage_state.poll_view(now),
             # 待機動画はサーバー側で1つに決めて配る（各自ランダムにしない）
             "idle": stage_state.idle_view(now, manifest_idle_names())}
@@ -941,7 +965,7 @@ async def beta_join(request: web.Request) -> web.Response:
     stage_state.note_presence(poster.user_key, poster.name, time.time())
     greeting = stage_greet(poster.name)
     chat = chat_buffer.snapshot()[-1] if greeting else None
-    # S-coin：Discordログイン済みなら口座を用意する（初回・デイリーボーナス込み）。
+    # S-coin：Discordログイン済みなら口座を用意する（初回100Sだけ。デイリーはなし）。
     # 匿名参加者は口座を持てない（名前・IPはなりすまし／共有があり得るため）
     await scoin.ledger.ensure_loaded()
     uid = scoin.discord_user_id(poster.user_key)
@@ -994,17 +1018,16 @@ def stage_superchat(user_key: str, name: str, amount, unit: str = "円") -> tupl
 # 口座は Discord ID がある人だけ。匿名参加者はイベントには参加できるが貯まらない。
 
 def scoin_view(poster) -> dict:  # poster は Poster（定義が後ろなので注釈なし）
-    """画面用のS-coin情報（残高・履歴・ランキング・賭け上限・保存先）。"""
+    """画面用のS-coin情報（残高・履歴・ランキング・保存先）。"""
     uid = scoin.discord_user_id(poster.user_key)
     view = {"eligible": uid is not None,
             "persistent": scoin.ledger.persistent() and not scoin.ledger.load_failed,
             "ranking": scoin.ledger.ranking(10)}
     if uid is None:
-        view.update(balance=None, history=[], bet_cap=0)
+        view.update(balance=None, history=[])
         return view
     balance = scoin.ledger.get_balance(uid)
-    view.update(balance=balance, history=scoin.ledger.history(uid, 10),
-                bet_cap=scoin.bet_cap(balance or 0))
+    view.update(balance=balance, history=scoin.ledger.history(uid, 10))
     return view
 
 
@@ -1012,44 +1035,42 @@ def _scoin_suffix(parts: list[str]) -> str:
     return f"（S-coin：{'、'.join(parts)}）" if parts else ""
 
 
-async def quiz_finish_text(quiz: dict, reason: str) -> str:
-    """クイズ終了文＋S-coinの配布・賭け確定（サイト経由でもDiscord経由でもここを通す）。
+def quiz_ranking_lines(ranking: list[dict], limit: int = 10) -> list[str]:
+    """順位カードと同じ内容を、Discord／チャット用の行にする。"""
+    lines = []
+    for row in ranking[:limit]:
+        delta = row.get("rank_delta") or 0
+        arrow = f" ▲{delta}" if delta > 0 else f" ▼{-delta}" if delta < 0 else ""
+        gained = f"（+{row['gained']}）" if row.get("gained") else ""
+        lines.append(f"{row['rank']}位 {row['name']}さん {row['score']}点{gained}{arrow}")
+    return lines
 
-    正解30S・参加5S（1日300Sまで）。賭けていた人は正解で賭け金の3倍が戻る。
-    二重配布はイベントID入りの冪等キーで防ぐので、再呼び出ししても増えない。
+
+async def quiz_set_payout(summary: dict) -> str:
+    """セット終了時に、総合スコアをそのままS-coinとして付与する。
+
+    付与は最終問のあとに1回だけ。冪等キーはセットID入りなので、
+    再呼び出ししても二重に増えない。匿名参加者は口座が無いので付かない。
     """
+    if not summary.get("final"):
+        return ""
     await scoin.ledger.ensure_loaded()
-    text = quiz_result_text(quiz, reason)
     now = time.time()
-    event_id = quiz.get("event_id") or f"quiz-unknown-{int(quiz.get('ends_at', now))}"
-    paid = False
-    for user_key, entry in (quiz.get("answers") or {}).items():
-        correct = entry.get("index") == quiz["answer"]
+    paid = []
+    for row in summary["ranking"]:
+        if not row["score"]:
+            continue
         result = scoin.ledger.award(
-            user_key, entry.get("name", ""), scoin.QUIZ_CORRECT if correct else scoin.QUIZ_PARTICIPATE,
-            "quiz_correct" if correct else "quiz_participate",
-            f"{event_id}:{user_key}:reward", now,
-            cap_category="quiz", event_id=event_id)
-        paid = paid or bool(result and result["delta"])
-    winners = [k for k, e in (quiz.get("answers") or {}).items()
-               if e.get("index") == quiz["answer"]]
-    settled = scoin.ledger.settle_bets("quiz", event_id, winners,
-                                       scoin.QUIZ_BET_MULTIPLIER, now)
-    parts = []
-    if paid:
-        parts.append(f"正解+{scoin.QUIZ_CORRECT}S・参加+{scoin.QUIZ_PARTICIPATE}S")
-    for bet in settled:
-        if bet["payout"]:
-            parts.append(f"{bet['name']}さんの賭け{bet['stake']}S→{bet['payout']}S")
-    return text + _scoin_suffix(parts)
+            row["user_key"], row["name"], row["score"], "quiz_score",
+            f"{summary['set_id']}:{row['user_key']}:score", now,
+            cap_category="quiz", event_id=summary["set_id"])
+        if result and result["delta"]:
+            paid.append(f"{row['name']}さん+{result['delta']}S")
+    return _scoin_suffix(paid)
 
 
 async def oogiri_finish_text(oogiri: dict) -> str:
-    """大喜利終了文＋S-coinの配布・賭け確定。参加10S・入賞+50S（1日200Sまで）。
-
-    賭けは自分の回答が一番良かったら賭け金の4倍。回答が3件未満なら
-    賭けは不成立で全額返金する（1人だけなら必ず当たってしまうため）。
-    """
+    """大喜利終了文＋S-coinの配布。参加10S・入賞+50S（1日200Sまで）。"""
     await scoin.ledger.ensure_loaded()
     text, best_key = await oogiri_result(oogiri)
     now = time.time()
@@ -1068,18 +1089,7 @@ async def oogiri_finish_text(oogiri: dict) -> str:
                 "oogiri_best", f"{event_id}:{user_key}:best", now,
                 cap_category="oogiri", event_id=event_id)
             paid = paid or bool(result and result["delta"])
-    settled = scoin.ledger.settle_bets(
-        "oogiri", event_id, [best_key] if best_key else [],
-        scoin.OOGIRI_BET_MULTIPLIER, now,
-        refund_all=len(answers) < scoin.OOGIRI_BET_MIN_ANSWERS)
-    parts = []
-    if paid:
-        parts.append(f"参加+{scoin.OOGIRI_PARTICIPATE}S・入賞+{scoin.OOGIRI_BEST}S")
-    for bet in settled:
-        if bet.get("refunded"):
-            parts.append(f"{bet['name']}さんの賭け{bet['stake']}Sは返金")
-        elif bet["payout"]:
-            parts.append(f"{bet['name']}さんの賭け{bet['stake']}S→{bet['payout']}S")
+    parts = [f"参加+{scoin.OOGIRI_PARTICIPATE}S・入賞+{scoin.OOGIRI_BEST}S"] if paid else []
     return text + _scoin_suffix(parts)
 
 
@@ -1088,10 +1098,14 @@ def stage_comment(name: str, text: str) -> None:
     stage_event("comment", text[:60], {"name": name, "src": "discord"})
 
 
-def bot_say(text: str, kind: str = "bot", meta: dict | None = None) -> dict:
-    """Discord に bot が書いた文を、サイトでも読み上げ、チャット一覧にも出す。"""
+def bot_say(text: str, kind: str = "bot", meta: dict | None = None,
+            spoken_text: str | None = None) -> dict:
+    """Discord に bot が書いた文を、サイトでも読み上げ、チャット一覧にも出す。
+
+    spoken_text で読み上げだけ変えられる（解説は表示だけ、など）。
+    """
     chat = chat_add(ai_display_name(), text, app=True, src="discord")
-    entry = stage_event(kind, text, meta, speak=True)
+    entry = stage_event(kind, text, meta, speak=True, spoken_text=spoken_text)
     entry["chat"] = chat   # 大喜利のお題など、返信先にしたい発言を呼び出し側が使えるように
     return entry
 
@@ -1312,8 +1326,7 @@ async def beta_feed(request: web.Request) -> web.Response:
         _uid = scoin.discord_user_id(f"discord:{_ident['id']}")
         _balance = scoin.ledger.get_balance(_uid) if _uid else None
         if _balance is not None:
-            scoin_info = {"eligible": True, "balance": _balance,
-                          "bet_cap": scoin.bet_cap(_balance)}
+            scoin_info = {"eligible": True, "balance": _balance}
     typing = beta_typing_view()   # 「◯◯ が入力中...」用（返事を作っている間だけ）
     if since < 0:
         # 途中参加者には、直近のチャット一覧を渡す（読み上げはしない）。
@@ -1426,68 +1439,161 @@ async def poster_identity_async(request: web.Request, data: dict) -> Poster:
                   f"web:{client_id(request)}", None)
 
 
-def quiz_result_text(quiz: dict, reason: str) -> str:
-    """クイズ終了後の櫻井のメッセージ（正解・解説・正解者は終了後にだけ出す）。"""
+def quiz_result_text(quiz: dict, reason: str, summary: dict | None = None) -> str:
+    """1問終了後の表示文（正解・解説・順位）。解説は表示だけして読み上げない。"""
     right = quiz["answer"]
-    result = stage_state.quiz_result(quiz)
-    # 「時間切れですね〜。」は、誰も選ばずに時間が来たときだけ。
-    # 誰か選んで時間切れ／全員選択で終了したときは、そのまま正解発表にする
+    result = summary["result"] if summary else stage_state.quiz_result(quiz)
+    # 「時間切れですね〜。」は、誰も選ばずに時間が来たときだけ
     head = "時間切れですね〜。" if reason == "time" and not result["answered"] else ""
-    text = f"{head}正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}"
+    no = quiz.get("question_no", 1)
+    total = quiz.get("total_questions", stage_service.QUIZ_SET_QUESTIONS)
+    text = (f"{head}第{no}問／{total}問、正解は {right + 1}番「{quiz['options'][right]}」でした。"
+            f"{quiz['why']}")
     if result["correct_names"]:
         text += f" 正解は{'、'.join(result['correct_names'])}さんですよ〜！"
     elif result["answered"]:
         text += " 正解者はいませんでしたね〜。"
+    if summary:
+        title = "最終ランキング" if summary["final"] else "現在の順位"
+        lines = quiz_ranking_lines(summary["ranking"])
+        if lines:
+            text += f"\n{title}：\n" + "\n".join(lines)
     return text
 
 
-def quiz_finish_meta(quiz: dict, reason: str) -> dict:
-    result = stage_state.quiz_result(quiz)
-    # 画面へは選択肢ごとに選んだ人（速さ順）だけ渡す。人数は出さない
+def quiz_spoken_text(quiz: dict, reason: str, summary: dict | None = None) -> str:
+    """読み上げ文。解説（why）は入れない。"""
+    right = quiz["answer"]
+    result = summary["result"] if summary else stage_state.quiz_result(quiz)
+    head = "時間切れですね〜。" if reason == "time" and not result["answered"] else ""
+    text = f"{head}正解は {right + 1}番「{quiz['options'][right]}」でした。"
+    if result["correct_names"]:
+        text += f" 正解は{'、'.join(result['correct_names'])}さんですよ〜！"
+    elif result["answered"]:
+        text += " 正解者はいませんでしたね〜。"
+    if summary and summary["ranking"]:
+        top = summary["ranking"][0]
+        if summary["final"]:
+            text += f" 最終結果は、{top['name']}さんが{top['score']}点で優勝ですよ〜！"
+        else:
+            text += f" 現在の1位は{top['name']}さん、{top['score']}点ですよ〜。"
+    return text
+
+
+def quiz_finish_meta(summary: dict) -> dict:
+    """1問終了時の画面用データ（正解・解説・順位カード）。"""
+    quiz = summary["quiz"]
+    result = summary["result"]
     return {"on": False, "q": quiz["q"], "options": quiz["options"],
-            "answer": quiz["answer"], "why": quiz["why"], "reason": reason,
-            "choices": result["choices"]}
+            "answer": quiz["answer"], "why": quiz["why"],
+            "reason": summary["reason"], "choices": result["choices"],
+            "set_id": summary["set_id"],
+            "question_no": summary["question_no"],
+            "total_questions": summary["total_questions"],
+            "max_points": summary["max_points"], "final": summary["final"],
+            "ranking": [{k: v for k, v in row.items() if k != "user_key"}
+                        for row in summary["ranking"]],
+            "next_in": summary["next_in"]}
 
 
-async def start_quiz_from_web(user_key: str | None = None) -> None:
-    """クイズ開始。bot がいれば同期チャンネルで、無ければサイト内だけで出題する。"""
-    start = discord_bridge.get("start_quiz")
-    if start and await start(user_key):
-        return
+def quiz_question_text(quiz: dict) -> str:
+    lines = "\n".join(f"{i + 1}番 {o}" for i, o in enumerate(quiz["options"]))
+    return (f"クイズですよ〜！第{quiz['question_no']}問／{quiz['total_questions']}問"
+            f"（最大{quiz['max_points']}点）\n{quiz['q']}\n{lines}\n"
+            "20秒以内に答えてくださいね〜。速く正解するほど点が高くなりますよ〜。")
+
+
+# クイズの出題先（Discordへ問題を出す関数）。セットの間だけ保持する。
+_quiz_post_question = None
+_quiz_finish_lock = asyncio.Lock()
+
+
+async def _announce_quiz_question(quiz: dict) -> None:
+    """1問をサイトとDiscordへ出す。読み上げは問題と選択肢だけ。"""
+    spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
+    bot_say(quiz_question_text(quiz),
+            spoken_text=f"第{quiz['question_no']}問ですよ〜。{quiz['q']} {spoken}")
+    stage_event("quiz", "", {"on": True, **stage_state.quiz_view(time.time())})
+    post = _quiz_post_question or discord_bridge.get("post_quiz_question")
+    if post:
+        try:
+            await post(quiz)
+            return
+        except Exception as e:
+            print(f"[クイズ] Discordへの出題に失敗しました: {e!r}", flush=True)
+    await announce_to_discord(quiz_question_text(quiz))
+
+
+async def start_quiz_from_web(user_key: str | None = None, post_question=None) -> dict:
+    """7問セットを開始する。Discord経由でもサイト経由でもここを通す。"""
+    global _quiz_post_question
     items = stage_service.parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
     now = time.time()
-    quiz = stage_state.start_quiz(now, items,
-                                  participants=stage_state.participants(now, [user_key]))
-    spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
-    bot_say(f"クイズですよ〜。{quiz['q']} {spoken}")
-    stage_event("quiz", "", {"on": True, **stage_state.quiz_view(time.time())})
-    asyncio.create_task(_finish_quiz_local(quiz["ends_at"] - time.time()))
+    quiz = stage_state.start_quiz_set(
+        now, items, participants=stage_state.participants(now, [user_key]))
+    _quiz_post_question = post_question
+    await _announce_quiz_question(quiz)
+    _schedule_quiz_finish(quiz)
+    return quiz
+
+
+def _schedule_quiz_finish(quiz: dict) -> None:
+    task = asyncio.create_task(
+        _finish_quiz_later(quiz["set_id"], quiz["question_no"],
+                           quiz["ends_at"] - time.time()))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+async def _finish_quiz_later(set_id: str, question_no: int, delay: float) -> None:
+    await asyncio.sleep(max(delay, 0))
+    quiz = stage_state.quiz
+    if quiz and quiz.get("set_id") == set_id and quiz.get("question_no") == question_no:
+        await finish_quiz_now("time")
 
 
 async def finish_quiz_now(reason: str = "time") -> bool:
-    """クイズを終わらせて結果を出す。bot 経由で始めた分は bot 側に任せる（二重発表防止）。"""
-    finish = discord_bridge.get("finish_quiz")
-    if finish:
-        return bool(await finish(reason))
-    return await _finish_quiz_now_local(reason)
+    """いまの1問を締めて正解と順位を出し、5秒後に次問へ進める。"""
+    async with _quiz_finish_lock:
+        summary = stage_state.finish_quiz_question(time.time(), reason)
+        if not summary:
+            return False
+        quiz = summary["quiz"]
+        stage_event("quiz", "", quiz_finish_meta(summary))
+        text = quiz_result_text(quiz, reason, summary)
+        if summary["final"]:
+            text += await quiz_set_payout(summary)
+        bot_say(text, spoken_text=quiz_spoken_text(quiz, reason, summary))
+        await announce_to_discord(text)
+        if summary["final"]:
+            task = asyncio.create_task(_close_quiz_set_later(summary["set_id"]))
+        else:
+            task = asyncio.create_task(_advance_quiz_later(summary["set_id"]))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+        return True
 
 
-async def _finish_quiz_now_local(reason: str = "time") -> bool:
-    quiz = stage_state.end_quiz(time.time())
-    if not quiz:
-        return False
-    stage_event("quiz", "", quiz_finish_meta(quiz, reason))
-    text = await quiz_finish_text(quiz, reason)
-    bot_say(text)
-    await announce_to_discord(text)
-    return True
+async def _advance_quiz_later(set_id: str) -> None:
+    """合間の5秒（順位カード）が過ぎたら次の問題を出す。"""
+    await asyncio.sleep(stage_service.QUIZ_INTERMISSION_SECONDS)
+    quiz_set = stage_state.quiz_set
+    if not quiz_set or quiz_set["event_id"] != set_id:
+        return
+    quiz = stage_state.advance_quiz_set(time.time())
+    if quiz:
+        await _announce_quiz_question(quiz)
+        _schedule_quiz_finish(quiz)
 
 
-async def _finish_quiz_local(delay: float) -> None:
-    await asyncio.sleep(max(delay, 0))
-    # 全員選択で既に終わっていたら、end_quiz が None を返して何もしない
-    if stage_state.quiz:
-        await _finish_quiz_now_local("time")
+async def _close_quiz_set_later(set_id: str) -> None:
+    """最終ランキングを見せ終わったらセットを閉じる。"""
+    global _quiz_post_question
+    await asyncio.sleep(stage_service.QUIZ_REVEAL_SECONDS)
+    quiz_set = stage_state.quiz_set
+    if quiz_set and quiz_set["event_id"] == set_id:
+        stage_state.advance_quiz_set(time.time())
+        _quiz_post_question = None
 
 
 def maybe_finish_quiz_early() -> None:
@@ -1547,8 +1653,10 @@ async def _finish_oogiri_now_local(reason: str = "time") -> bool:
     oogiri = stage_state.end_oogiri()
     if not oogiri:
         return False
-    stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"], "reason": reason})
     text = await oogiri_finish_text(oogiri)
+    note_oogiri_result(oogiri["prompt"], text)
+    stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"],
+                               "reason": reason, "result_text": text})
     bot_say(text)
     await announce_to_discord(text)
     return True
@@ -1861,34 +1969,15 @@ async def _stage_action_poll_vote(poster: Poster, data: dict) -> web.Response:
 
 
 async def _stage_action_quiz_answer(poster: Poster, data: dict) -> web.Response:
+    # クイズはKahoot式スコア自体がS-coin報酬（賭ける要素はない）
     index = int(data.get("index", -1))
-    bet = int(data.get("bet") or 0)
-    quiz = stage_state.quiz
-    if bet:
-        # 賭けは回答と同時だけ受け付ける（答えた後・終了間際の後出しを防ぐ）。
-        # 賭け金はその場で引き落とし、正解なら終了時に3倍が戻る
-        if not quiz or time.time() >= quiz["ends_at"]:
-            return json_error("答えは受け付けていませんね〜", 409)
-        if poster.user_key in quiz.get("answers", {}):
-            return json_error("答えは受け付けていませんね〜", 409)
-        await scoin.ledger.ensure_loaded()
-        try:
-            scoin.ledger.place_bet(poster.user_key, poster.name, "quiz",
-                                   quiz.get("event_id") or "quiz-unknown",
-                                   bet, time.time())
-        except scoin.ScoinError as e:
-            return json_error(str(e), 409)
     accepted = stage_state.answer_quiz(poster.user_key, poster.name, index,
                                        time.time(), avatar=poster.avatar)
     if not accepted:
-        if bet and quiz:   # 回答が弾かれたら賭け金は戻す
-            scoin.ledger.cancel_bet(poster.user_key, "quiz",
-                                    quiz.get("event_id") or "quiz-unknown",
-                                    time.time())
         return json_error("答えは受け付けていませんね〜", 409)
     # 正解かどうかは終了後にだけ出す（回答中に漏らさない）
     maybe_finish_quiz_early()   # 全員選択なら制限時間を待たずに終了
-    return web.json_response({"ok": True, "selected": index, "bet": bet,
+    return web.json_response({"ok": True, "selected": index,
                               "stage": stage_snapshot(),
                               "scoin": scoin_view(poster)})
 
@@ -1900,25 +1989,6 @@ async def _stage_action_scoin_me(poster: Poster, data: dict) -> web.Response:
     if uid:
         scoin.ledger.ensure_account(uid, poster.name, time.time())
     return web.json_response({"ok": True, "scoin": scoin_view(poster)})
-
-
-async def _stage_action_scoin_bet_oogiri(poster: Poster, data: dict) -> web.Response:
-    """大喜利で自分の回答に賭ける（回答済みの人だけ。当たれば4倍）。"""
-    oogiri = stage_state.oogiri
-    if not oogiri or time.time() >= oogiri["ends_at"]:
-        return json_error("今は大喜利の受付中ではありませんね〜", 409)
-    if poster.user_key not in oogiri.get("answers", {}):
-        return json_error("先に大喜利へ回答してくださいね〜", 409)
-    await scoin.ledger.ensure_loaded()
-    try:
-        result = scoin.ledger.place_bet(
-            poster.user_key, poster.name, "oogiri",
-            oogiri.get("event_id") or "oogiri-unknown",
-            int(data.get("amount") or 0), time.time())
-    except scoin.ScoinError as e:
-        return json_error(str(e), 409)
-    return web.json_response({"ok": True, "bet": result["stake"],
-                              "scoin": scoin_view(poster)})
 
 
 async def _stage_action_superchat_scoin(poster: Poster, data: dict) -> web.Response:
@@ -1955,7 +2025,6 @@ _STAGE_ACTION_HANDLERS = {
     "poll_vote": _stage_action_poll_vote,
     "quiz_answer": _stage_action_quiz_answer,
     "scoin_me": _stage_action_scoin_me,
-    "scoin_bet_oogiri": _stage_action_scoin_bet_oogiri,
     "superchat_scoin": _stage_action_superchat_scoin,
 }
 
@@ -2353,7 +2422,7 @@ async def _make_filler() -> None:
 async def load_filler(app: web.Application) -> None:
     # 再起動の後も、今日の使用量を続きから数えられるように、保存された値を読み直す
     await model_budget.load_today(WEB_CHAIN)
-    # S-coinの保存分も読む（未確定の賭け金はこのとき返金される）
+    # S-coinの保存分も読む（旧仕様の未確定分はこのとき返金される）
     await scoin.ledger.ensure_loaded()
     # 相づちの音声は、後ろで作る。終わるのを待つと、画面が開くまで時間がかかるため
     app["filler_task"] = asyncio.create_task(_make_filler())

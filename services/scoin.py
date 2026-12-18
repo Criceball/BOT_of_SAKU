@@ -15,7 +15,7 @@
   書けないときはメモリ内だけに残り、再起動で消える。その場合は
   persistent() が False を返すので、画面やコマンドで明記できる。
 - 稼ぐ量には理由ごとの日次上限がある（連打・談合で無限に稼げない）。
-  賭けの払い戻しは日次上限の対象外（賭け金というリスクを負っている）。
+- 賭ける要素はない。クイズのスコア等で稼ぎ、スパチャ等で使う。
 
 将来の換金所（S-coin ⇔ 他botの好感度など）への受け口:
 外部連携はこのモジュールの関数だけを通すこと。HTTP で無認証に公開
@@ -47,10 +47,7 @@ from services.common import JST
 log = logging.getLogger(__name__)
 
 # ---- 金額の決めごと（ここを変えれば全体に効く） ----
-WELCOME_BONUS = 100        # 口座を作ったときの初回分（賭けの元手・破産防止）
-DAILY_BONUS = 20           # 1日1回、その日最初に触れたとき（残高0からでも戻れる）
-QUIZ_CORRECT = 30          # クイズ正解
-QUIZ_PARTICIPATE = 5       # クイズに答えた（不正解でも）
+WELCOME_BONUS = 100        # 口座を作ったときの初回分だけ（デイリーはなし）
 OOGIRI_PARTICIPATE = 10    # 大喜利に回答した
 OOGIRI_BEST = 50           # 大喜利で一番良かった回答（参加分に上乗せ）
 POLL_VOTE = 5              # 投票に参加した（1つの投票で1回だけ）
@@ -58,34 +55,31 @@ REACTION = 1               # 絵文字リアクション（下の間隔と日次
 REACTION_INTERVAL = 60     # リアクションで稼げるのは60秒に1回まで
 
 # 理由ごとの「稼ぎ」の日次上限（JSTの日付で切り替わる）。
-# 賭けの払い戻し・初回・デイリー・換金・管理者調整は対象外。
+# 初回・換金・管理者調整は対象外。
+# クイズは7問セットの総合スコアをそのまま付与する（満点400S）。
 DAILY_CAPS = {
-    "quiz": 300,       # クイズ（正解・参加の合計）
+    "quiz": 1000,      # クイズ7問セットの総合スコア
     "oogiri": 200,     # 大喜利（参加・入賞の合計）
     "poll": 50,        # 投票
     "reaction": 10,    # リアクション
 }
 
-BET_MIN = 10
-BET_MAX = 50               # 1回の賭け金の上限。さらに残高の半分まで（下記 bet_cap）
-QUIZ_BET_MULTIPLIER = 3    # クイズ正解で賭け金の3倍を払い戻す（純益は2倍）
-OOGIRI_BET_MULTIPLIER = 4  # 大喜利で一番良かったら4倍（純益は3倍）
-OOGIRI_BET_MIN_ANSWERS = 3  # 回答がこれ未満なら賭けは不成立で全額返金（1人だけなら必ず当たるため）
 SUPERCHAT_AMOUNTS = (10, 50, 100)  # S-coinスパチャで選べる額
 
 # 理由コード → 表示名。履歴・換金所・管理者調整はこのコードで記録する。
 REASON_LABELS = {
     "welcome": "初回ボーナス",
-    "daily_bonus": "デイリーボーナス",
-    "quiz_correct": "クイズ正解",
-    "quiz_participate": "クイズ参加",
+    "daily_bonus": "デイリーボーナス",   # 旧履歴の表示用（新規付与はしない）
+    "quiz_score": "クイズのスコア",
+    "quiz_correct": "クイズ正解",        # 旧履歴の表示用
+    "quiz_participate": "クイズ参加",    # 旧履歴の表示用
     "oogiri_participate": "大喜利参加",
     "oogiri_best": "大喜利入賞",
     "poll_vote": "投票参加",
     "reaction": "リアクション",
-    "bet_quiz_stake": "クイズの賭け金",
+    "bet_quiz_stake": "クイズの賭け金",   # 旧履歴の表示用
     "bet_quiz_payout": "クイズの払い戻し",
-    "bet_oogiri_stake": "大喜利の賭け金",
+    "bet_oogiri_stake": "大喜利の賭け金", # 旧履歴の表示用
     "bet_oogiri_payout": "大喜利の払い戻し",
     "bet_refund": "賭け金の返金",
     "superchat_scoin": "S-coinスパチャ",
@@ -105,7 +99,7 @@ class ScoinError(ValueError):
 
 
 def day_of(now: float) -> str:
-    """JSTでの日付（日次上限・デイリーボーナスの切り替え）。"""
+    """JSTでの日付（日次上限の切り替え）。"""
     return datetime.fromtimestamp(now, JST).strftime("%Y-%m-%d")
 
 
@@ -120,16 +114,6 @@ def discord_user_id(user_key) -> str | None:
     return None
 
 
-def bet_cap(balance: int) -> int:
-    """1回に賭けられる上限。最大50S、かつ残高の半分まで（負けても破産しない）。
-
-    残高が20S未満のときは最低賭け金10Sだけ許す（残高が10S未満なら賭けられない）。
-    """
-    if balance < BET_MIN:
-        return 0
-    return min(BET_MAX, max(BET_MIN, balance // 2))
-
-
 class _Account:
     __slots__ = ("user_id", "name", "balance", "history", "daily",
                  "processed", "pending_bets", "last_credit_at")
@@ -141,7 +125,7 @@ class _Account:
         self.history: list[dict] = []          # 古い順
         self.daily: dict[str, dict[str, int]] = {}   # 日付 -> 分類 -> 稼いだ額
         self.processed: list[str] = []         # 冪等キー（古い順）
-        self.pending_bets: dict[str, dict] = {}  # "quiz:<event_id>" -> {stake, at}
+        self.pending_bets: dict[str, dict] = {}  # 旧仕様の未確定分（読み込み時に返金して消す）
         self.last_credit_at: dict[str, float] = {}  # 理由 -> 最後に稼いだ時刻
 
     def to_json(self) -> str:
@@ -207,8 +191,8 @@ class ScoinLedger:
     async def ensure_loaded(self) -> None:
         """Upstash に保存済みの口座を読み込む（1回だけ。失敗したら次回再試行）。
 
-        イベント（クイズ等）の状態は再起動で消えるので、読み込んだ時点で
-        未確定の賭け金は全部返金する（賭けっぱなしで消えないように）。
+        賭ける要素は廃止したので、旧仕様で残っていた未確定分は
+        読み込んだ時点で全部返金する（取りっぱなしにしない）。
         """
         if self._loaded or not self.persistent():
             return
@@ -232,7 +216,7 @@ class ScoinLedger:
         now = time.time()
         for acct in list(self.accounts.values()):
             for bet_key in list(acct.pending_bets):
-                self._refund_bet(acct, bet_key, now, "再起動のため返金")
+                self._refund_legacy_bet(acct, bet_key, now)
 
     def _schedule_persist(self, user_id: str) -> None:
         if not self.persistent():
@@ -273,11 +257,9 @@ class ScoinLedger:
         return acct
 
     def ensure_account(self, user_id, name: str, now: float) -> _Account:
-        """口座を用意する。初回は初回ボーナス、その日最初ならデイリーボーナス。"""
+        """口座を用意する。初回だけ100S（デイリーはなし）。"""
         acct = self._account(user_id, name)
         self._apply(acct, WELCOME_BONUS, "welcome", f"welcome:{acct.user_id}", now)
-        self._apply(acct, DAILY_BONUS, "daily_bonus",
-                    f"daily:{day_of(now)}:{acct.user_id}", now)
         return acct
 
     def get_balance(self, user_id) -> int | None:
@@ -384,93 +366,15 @@ class ScoinLedger:
                                 event_id=event_id, cap_category=cap_category,
                                 min_interval=min_interval)
 
-    # ---- 賭け ----
-    def place_bet(self, user_key, name: str, kind: str, event_id: str,
-                  amount, now: float) -> dict:
-        """クイズ／大喜利への賭け金を受け付ける（その場で引き落とし、未確定として保持）。
-
-        1つのイベントに1人1回だけ。金額は10〜50S、かつ残高の半分まで。
-        """
-        uid = discord_user_id(user_key)
-        if uid is None:
-            raise ScoinError("S-coinを賭けるにはDiscordログインが必要ですよ〜")
-        if kind not in ("quiz", "oogiri"):
-            raise ScoinError("知らない賭けです")
-        try:
-            stake = int(amount)
-        except (TypeError, ValueError):
-            raise ScoinError("賭け金は数字で送ってくださいね〜") from None
-        acct = self.ensure_account(uid, name, now)
-        bet_key = f"{kind}:{event_id}"
-        if bet_key in acct.pending_bets:
-            raise ScoinError("このイベントにはもう賭けていますよ〜")
-        cap = bet_cap(acct.balance)
-        if not BET_MIN <= stake <= cap:
-            raise ScoinError(
-                f"賭け金は{BET_MIN}〜{cap} Sまでですよ〜（残高 {acct.balance} S）"
-                if cap else f"S-coinが足りませんね〜（残高 {acct.balance} S）")
-        result = self._apply(acct, -stake, f"bet_{kind}_stake",
-                             f"bet:{bet_key}:{uid}:stake", now, event_id=str(event_id))
-        acct.pending_bets[bet_key] = {"stake": stake, "at": int(now)}
-        self._schedule_persist(uid)
-        return {"stake": stake, "balance": result["balance"], "cap": cap}
-
-    def _refund_bet(self, acct: _Account, bet_key: str, now: float,
-                    detail: str) -> dict | None:
+    def _refund_legacy_bet(self, acct: _Account, bet_key: str, now: float) -> None:
+        """旧仕様の未確定分を返金する（賭ける要素の廃止に伴う移行処理だけ）。"""
         bet = acct.pending_bets.pop(bet_key, None)
         if not bet:
-            return None
-        kind, _, event_id = bet_key.partition(":")
-        return self._apply(acct, int(bet["stake"]), "bet_refund",
-                           f"bet:{bet_key}:{acct.user_id}:refund", now,
-                           detail=detail, event_id=event_id or None)
-
-    def cancel_bet(self, user_key, kind: str, event_id: str, now: float) -> bool:
-        """受け付けられなかった賭けを戻す（回答が弾かれたときなど）。"""
-        uid = discord_user_id(user_key)
-        acct = self.accounts.get(uid or "")
-        if not acct:
-            return False
-        return self._refund_bet(acct, f"{kind}:{event_id}", now, "受付取消") is not None
-
-    def settle_bets(self, kind: str, event_id: str, winner_user_keys,
-                    multiplier: int, now: float, *, refund_all: bool = False) -> list[dict]:
-        """イベント終了時の賭け確定。当たった人に賭け金×倍率を払い戻す。
-
-        refund_all のときは全員に賭け金を返す（大喜利の回答が少なすぎた等）。
-        外れた人の賭け金はそのまま（引き落とし済み）。二重確定は冪等キーで防ぐ。
-        戻り値は [{user_id, name, stake, payout}]（賭けていた人だけ）。
-        """
-        winners = {discord_user_id(k) for k in winner_user_keys}
-        bet_key = f"{kind}:{event_id}"
-        settled = []
-        for acct in list(self.accounts.values()):
-            bet = acct.pending_bets.get(bet_key)
-            if not bet:
-                continue
-            stake = int(bet["stake"])
-            if refund_all:
-                self._refund_bet(acct, bet_key, now, "賭け不成立のため返金")
-                settled.append({"user_id": acct.user_id, "name": acct.name,
-                                "stake": stake, "payout": stake, "refunded": True})
-                continue
-            del acct.pending_bets[bet_key]
-            payout = stake * multiplier if acct.user_id in winners else 0
-            if payout:
-                self._apply(acct, payout, f"bet_{kind}_payout",
-                            f"bet:{bet_key}:{acct.user_id}:payout", now,
-                            event_id=str(event_id))
-            else:
-                self._schedule_persist(acct.user_id)
-            settled.append({"user_id": acct.user_id, "name": acct.name,
-                            "stake": stake, "payout": payout, "refunded": False})
-        return settled
-
-    def pending_bet(self, user_key, kind: str, event_id: str) -> int | None:
-        uid = discord_user_id(user_key)
-        acct = self.accounts.get(uid or "")
-        bet = acct.pending_bets.get(f"{kind}:{event_id}") if acct else None
-        return int(bet["stake"]) if bet else None
+            return
+        _, _, event_id = bet_key.partition(":")
+        self._apply(acct, int(bet.get("stake") or 0), "bet_refund",
+                    f"bet:{bet_key}:{acct.user_id}:refund", now,
+                    detail="賭ける要素の廃止のため返金", event_id=event_id or None)
 
     # ---- スパチャ・管理者調整・換金所の受け口 ----
     def spend_superchat(self, user_key, name: str, amount, now: float,

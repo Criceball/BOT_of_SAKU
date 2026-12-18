@@ -37,9 +37,14 @@ REACTION_COOLDOWN_SECONDS = 2
 SUPERCHAT_COOLDOWN_SECONDS = 30
 SUPERCHAT_MAX = 50000
 SUPERCHAT_CARD_SECONDS = 9     # スパチャのカードを出す時間（この間は他のイベントを始めない）
-QUIZ_REVEAL_SECONDS = 12       # 正解を見せている時間（この間は他のイベントを始めない）
+QUIZ_REVEAL_SECONDS = 12       # 最終ランキングを見せている時間（この間は他のイベントを始めない）
 QUIZ_SECONDS = 20              # クイズの制限時間（全員が選んだら、この前でも終わる）
 QUIZ_COUNTDOWN_SHOW_SECONDS = 15  # カウントダウンは残り15秒から表示する
+QUIZ_SET_QUESTIONS = 7         # ミリオネア要素として1セット7問
+QUIZ_MAX_POINTS = 50           # 通常問題の最大ポイント（Kahoot式の速さ計算）
+QUIZ_FINAL_MAX_POINTS = 100    # 最後の問題だけ最大ポイントを倍にする
+QUIZ_INTERMISSION_SECONDS = 5  # 各問の終了から次の問題まで（順位カードを見せる）
+QUIZ_STALE_GRACE_SECONDS = 30  # 進行タスクが止まっても、期限からこれだけ過ぎたら片付ける
 OOGIRI_SECONDS = 120           # 大喜利の制限時間（全員が答えたら、この前でも終わる）
 PRESENCE_TTL_SECONDS = 20      # この秒数以内にサイトを見ていた人を「舞台にいる人」とみなす
 EVENT_LABELS = {"quiz": "クイズ", "oogiri": "大喜利", "poll": "投票", "superchat": "スパチャ"}
@@ -107,6 +112,18 @@ def oogiri_plain(prompt: str) -> str:
     return str(prompt or "").replace("\\n", "").replace("\n", "").strip()
 
 
+def quiz_score(max_points: int, elapsed: float, duration: float) -> int:
+    """Kahoot式スコア。
+
+    ポイント = 四捨五入(最大ポイント × (1 - (回答時間 ÷ 制限時間) ÷ 2))。
+    即答で最大、制限時間いっぱいで最大の半分になる。
+    """
+    if max_points <= 0 or duration <= 0:
+        return 0
+    ratio = min(1.0, max(0.0, float(elapsed) / float(duration)))
+    return int(round(max_points * (1 - ratio / 2)))
+
+
 class Stage:
     def __init__(self):
         self.gauge = 0.0
@@ -116,7 +133,9 @@ class Stage:
         self.seen = {}             # 名前 → 最後に挨拶した時刻
         self.reaction_last = {}    # (利用者, 絵文字) → 時刻
         self.superchat_last = {}   # 利用者 → 時刻
-        self.quiz = None           # 出題中のクイズ
+        self.quiz = None           # 出題中のクイズ（7問セットのうちの1問）
+        self.quiz_set = None       # 進行中の7問セット（問題・参加者・総合スコア）
+        self.quiz_scoreboard = None  # 各問終了後〜次問／最終ランキングの表示内容
         self.oogiri = None         # 受付中の大喜利
         self.poll = None           # 受付中の投票
         self.idle_name = None      # サーバーが決めた現在の待機動画（全員で同じものを見る）
@@ -127,7 +146,7 @@ class Stage:
         self.event_seq = 0         # イベントIDの連番（S-coinの二重加算防止に使う）
 
     def _next_event_id(self, kind, now):
-        """イベント1回ごとに一意なID。S-coinの報酬・賭けの冪等キーになる。"""
+        """イベント1回ごとに一意なID。S-coinの報酬の冪等キーになる。"""
         self.event_seq += 1
         return f"{kind}-{int(now)}-{self.event_seq}"
 
@@ -258,6 +277,16 @@ class Stage:
         クイズは正解表示中、スパチャはカード表示中も「発生中」とみなす
         （画面で重なって見えるため）。
         """
+        if self.quiz_set:
+            # 進行タスクが止まったまま期限を大きく過ぎたら、詰まらないよう片付ける
+            deadline = (self.quiz["ends_at"] if self.quiz else
+                        self.quiz_set.get("next_at") or self.quiz_reveal_until)
+            if deadline and now > deadline + QUIZ_STALE_GRACE_SECONDS:
+                self.quiz = None
+                self.quiz_set = None
+                self.quiz_scoreboard = None
+            else:
+                return "quiz"   # 出題中も、問題の合間（順位カード）もセット進行中
         if self.quiz and now < self.quiz["ends_at"]:
             return "quiz"
         if now < self.quiz_reveal_until:
@@ -334,25 +363,107 @@ class Stage:
                 keys.add(str(k))
         return keys
 
-    # ---- クイズ（出題と答えの判定は bot が行う。ここは出題中の状態だけ） ----
-    def start_quiz(self, now, items, duration=QUIZ_SECONDS, participants=None):
-        self.ensure_event_free("quiz", now)
-        if (self.quiz and now < self.quiz["ends_at"]) or now < self.quiz_reveal_until:
-            raise StageError("今のクイズが終わるまで待ってくださいね〜")
-        if not items:
-            raise StageError("クイズの問題（quiz.csv）が見つかりませんでした〜")
-        self.quiz = {**random.choice(items), "event_id": self._next_event_id("quiz", now),
-                     "ends_at": now + duration,
-                     "duration": duration, "answers": {},
-                     "participants": set(participants) if participants is not None
-                     else self.participants(now)}
+    # ---- クイズ（7問セット。Kahoot式スコア＋ミリオネア式の見せ方） ----
+    def _quiz_player(self, user_key, name="", avatar=None):
+        """セット参加者を登録／更新する。画面用の player_id はセット内でだけ使う。"""
+        quiz_set = self.quiz_set
+        key = str(user_key)
+        player = quiz_set["players"].get(key)
+        if player is None:
+            quiz_set["player_seq"] += 1
+            player = {"player_id": f"p{quiz_set['player_seq']}",
+                      "name": _clean(name, 12) or "参加者",
+                      "avatar": _clean(avatar, 300) or None,
+                      "score": 0, "gained": 0, "correct": 0,
+                      "answer_time": 0.0, "prev_rank": None}
+            quiz_set["players"][key] = player
+        else:
+            if name:
+                player["name"] = _clean(name, 12) or player["name"]
+            if avatar:
+                player["avatar"] = _clean(avatar, 300) or player["avatar"]
+        quiz_set["participants"].add(key)
+        return player
+
+    def _quiz_ranking(self):
+        """総合スコア順の順位表。同点は正解数、合計回答時間、名前の順で安定させる。"""
+        players = list((self.quiz_set or {}).get("players", {}).items())
+        players.sort(key=lambda kv: (-kv[1]["score"], -kv[1]["correct"],
+                                     kv[1]["answer_time"], kv[1]["name"], kv[0]))
+        ranking = []
+        for i, (key, player) in enumerate(players):
+            rank = i + 1
+            if i and players[i - 1][1]["score"] == player["score"]:
+                rank = ranking[-1]["rank"]   # 同点は同順位
+            prev = player.get("prev_rank")
+            ranking.append({
+                "player_id": player["player_id"], "user_key": key,
+                "name": player["name"], "avatar": player["avatar"],
+                "rank": rank, "prev_rank": prev,
+                "rank_delta": (prev - rank) if prev else 0,
+                "score": player["score"], "gained": player["gained"],
+                "correct": player["correct"]})
+        return ranking
+
+    def _start_quiz_question(self, now):
+        quiz_set = self.quiz_set
+        index = quiz_set["index"]
+        item = quiz_set["items"][index]
+        final = index == quiz_set["total"] - 1
+        self.quiz = {**item,
+                     "event_id": f"{quiz_set['event_id']}:q{index + 1}",
+                     "set_id": quiz_set["event_id"],
+                     "question_no": index + 1, "total_questions": quiz_set["total"],
+                     "max_points": QUIZ_FINAL_MAX_POINTS if final else QUIZ_MAX_POINTS,
+                     "started_at": now, "ends_at": now + quiz_set["duration"],
+                     "duration": quiz_set["duration"], "answers": {},
+                     "participants": set(quiz_set["participants"])}
+        self.quiz_scoreboard = None
         return self.quiz
 
-    def answer_quiz(self, user_key, name, index, now, avatar=None):
-        """番号（0始まり）を受け付ける。その人の最初の答えだけ (名前, 番号) を返す。2回目以降と時間切れは None。
+    def start_quiz_set(self, now, items, duration=QUIZ_SECONDS, participants=None,
+                       participant_names=None):
+        """7問セットを始めて1問目を返す。問題が7問未満なら重複を避けつつ循環する。"""
+        self.ensure_event_free("quiz", now)
+        if self.quiz_set or (self.quiz and now < self.quiz["ends_at"]) \
+                or now < self.quiz_reveal_until:
+            raise StageError("今のクイズが終わるまで待ってくださいね〜")
+        items = list(items or [])
+        if not items:
+            raise StageError("クイズの問題（quiz.csv）が見つかりませんでした〜")
+        chosen = []
+        while len(chosen) < QUIZ_SET_QUESTIONS:
+            pool = list(items)
+            random.shuffle(pool)
+            # 循環の境目で同じ問題が連続しないようにする
+            if chosen and len(pool) > 1 and pool[0] is chosen[-1]:
+                pool[0], pool[1] = pool[1], pool[0]
+            chosen.extend(pool)
+        people = set(participants) if participants is not None else self.participants(now)
+        self.quiz_set = {"event_id": self._next_event_id("quiz", now),
+                         "items": chosen[:QUIZ_SET_QUESTIONS],
+                         "index": 0, "total": QUIZ_SET_QUESTIONS,
+                         "duration": duration, "participants": set(),
+                         "players": {}, "player_seq": 0, "phase": "question",
+                         "next_at": None, "paid": False}
+        names = participant_names or {}
+        for key in people:
+            name = names.get(key, "")
+            if not name and key in self.presence:
+                name = self.presence[key][0]
+            self._quiz_player(key, name)
+        return self._start_quiz_question(now)
 
-        選択した時刻と順番（seq）も残す。正解発表で、選んだ人を選択した
-        速さ順に並べるため。avatar は呼び出し側で検証済みのアイコンURL。
+    def start_quiz(self, now, items, duration=QUIZ_SECONDS, participants=None):
+        """互換用の入口。今は7問セットの1問目を返す。"""
+        return self.start_quiz_set(now, items, duration=duration,
+                                   participants=participants)
+
+    def answer_quiz(self, user_key, name, index, now, avatar=None):
+        """番号（0始まり）を受け付ける。その人の最初の答えだけ (名前, 番号) を返す。
+
+        回答にかかった時間も残す（Kahoot式スコアと、発表時の速さ順表示用）。
+        途中参加者は答えた時点でセット参加者に入る。
         """
         if not self.quiz or now >= self.quiz["ends_at"] or not 0 <= index < len(self.quiz["options"]):
             return None
@@ -360,10 +471,12 @@ class Stage:
             return None   # 選び直しはできない（1人1回）
         entry = {"name": _clean(name, 12) or "参加者", "index": index,
                  "avatar": _clean(avatar, 300) or None, "at": now,
+                 "elapsed": max(0.0, now - self.quiz.get("started_at", now)),
                  "seq": len(self.quiz["answers"])}
         self.quiz["answers"][str(user_key)] = entry
-        # Discord 側だけの人・途中参加者は、答えた時点で参加者に入る
         self.quiz.setdefault("participants", set()).add(str(user_key))
+        if self.quiz_set:
+            self._quiz_player(user_key, name, avatar)
         return (entry["name"], index)
 
     def quiz_all_answered(self, now):
@@ -374,32 +487,106 @@ class Stage:
         return bool(people) and people <= set(self.quiz["answers"])
 
     def quiz_result(self, quiz):
-        """終了したクイズの集計（選択肢ごとに選んだ人・正解者・不正解者）。
-
-        choices は選択肢ごとに、選んだ人を選択した速さ順（時刻→受付順）で
-        並べたもの。正解発表でアイコンをその順に出す。人数そのものは
-        画面に出さない方針なので、集計は内部用にだけ持つ。
-        """
+        """終了した1問の集計（選択肢ごとに選んだ人・正解者・不正解者・獲得ポイント）。"""
         counts = [0] * len(quiz["options"])
         choices = [[] for _ in quiz["options"]]
-        correct, wrong = [], []
-        entries = sorted(quiz.get("answers", {}).values(),
-                         key=lambda e: (e.get("at", 0), e.get("seq", 0)))
-        for entry in entries:
+        correct, wrong, points = [], [], {}
+        entries = sorted(quiz.get("answers", {}).items(),
+                         key=lambda kv: (kv[1].get("at", 0), kv[1].get("seq", 0)))
+        for key, entry in entries:
             name, index = entry["name"], entry["index"]
+            gained = quiz_score(quiz.get("max_points", QUIZ_MAX_POINTS),
+                                entry.get("elapsed", quiz.get("duration", QUIZ_SECONDS)),
+                                quiz.get("duration", QUIZ_SECONDS)) \
+                if index == quiz["answer"] else 0
+            points[key] = gained
             if 0 <= index < len(counts):
                 counts[index] += 1
-                choices[index].append({"name": name, "avatar": entry.get("avatar")})
+                choices[index].append({"name": name, "avatar": entry.get("avatar"),
+                                       "points": gained})
             (correct if index == quiz["answer"] else wrong).append(name)
-        return {"counts": counts, "choices": choices,
+        return {"counts": counts, "choices": choices, "points": points,
                 "correct_names": correct, "wrong_names": wrong,
                 "answered": len(quiz.get("answers", {})),
                 "total": len(quiz.get("participants") or set())}
 
+    def finish_quiz_question(self, now, reason="time"):
+        """いまの1問を締めてスコアを加算し、順位カード用のまとめを返す。
+
+        最終問でなければ phase は intermission になり、next_at（5秒後）に
+        advance_quiz_set() で次問へ進む。最終問では phase が final になる。
+        """
+        if not self.quiz or not self.quiz_set:
+            return None
+        quiz, self.quiz = self.quiz, None
+        quiz_set = self.quiz_set
+        result = self.quiz_result(quiz)
+        # 前問終了時点の順位を覚えて、順位の移行（上がった／下がった）を出す
+        for row in self._quiz_ranking():
+            quiz_set["players"][row["user_key"]]["prev_rank"] = row["rank"]
+        for player in quiz_set["players"].values():
+            player["gained"] = 0
+        for key, entry in quiz.get("answers", {}).items():
+            player = self._quiz_player(key, entry.get("name"), entry.get("avatar"))
+            gained = result["points"].get(key, 0)
+            player["gained"] = gained
+            player["score"] += gained
+            player["answer_time"] += entry.get("elapsed", quiz["duration"])
+            if entry.get("index") == quiz["answer"]:
+                player["correct"] += 1
+        final = quiz["question_no"] >= quiz_set["total"]
+        quiz_set["phase"] = "final" if final else "intermission"
+        quiz_set["next_at"] = None if final else now + QUIZ_INTERMISSION_SECONDS
+        ranking = self._quiz_ranking()
+        summary = {"quiz": quiz, "result": result, "reason": reason,
+                   "set_id": quiz_set["event_id"],
+                   "question_no": quiz["question_no"],
+                   "total_questions": quiz_set["total"],
+                   "max_points": quiz["max_points"], "final": final,
+                   "ranking": ranking,
+                   "next_in": 0 if final else QUIZ_INTERMISSION_SECONDS}
+        self.quiz_scoreboard = {**summary, "shown_at": now,
+                                "until": now + (QUIZ_REVEAL_SECONDS if final
+                                                else QUIZ_INTERMISSION_SECONDS)}
+        if final:
+            self.quiz_reveal_until = now + QUIZ_REVEAL_SECONDS
+        return summary
+
+    def advance_quiz_set(self, now):
+        """合間の5秒が過ぎたら次問を始める。最終問のあとはセットを閉じて None。"""
+        quiz_set = self.quiz_set
+        if not quiz_set or self.quiz:
+            return None
+        if quiz_set["phase"] == "final":
+            if now < self.quiz_reveal_until:
+                return None
+            self.quiz_set = None
+            self.quiz_scoreboard = None
+            return None
+        if quiz_set["phase"] != "intermission" or now < (quiz_set["next_at"] or 0):
+            return None
+        quiz_set["index"] += 1
+        quiz_set["phase"] = "question"
+        quiz_set["next_at"] = None
+        return self._start_quiz_question(now)
+
+    def quiz_scoreboard_view(self, now):
+        """順位カードの表示内容（合間と最終ランキング。途中参加者にも出す）。"""
+        board = self.quiz_scoreboard
+        if not board or now >= board["until"]:
+            return None
+        return {"set_id": board["set_id"], "question_no": board["question_no"],
+                "total_questions": board["total_questions"],
+                "final": board["final"], "ranking": board["ranking"],
+                "ends_in": round(max(0.0, board["until"] - now), 1)}
+
     def end_quiz(self, now=None):
+        """互換用：いまの1問を締める。セット進行は finish_quiz_question() が正。"""
+        if self.quiz and self.quiz_set:
+            summary = self.finish_quiz_question(now or self.quiz["ends_at"])
+            return summary["quiz"] if summary else None
         quiz, self.quiz = self.quiz, None
         if quiz is not None and now is not None:
-            # 正解表示が消えるまでは次のイベントを始めない（画面で重なるため）
             self.quiz_reveal_until = now + QUIZ_REVEAL_SECONDS
         return quiz
 
@@ -411,7 +598,11 @@ class Stage:
         return {"q": self.quiz["q"], "options": list(self.quiz["options"]),
                 "ends_in": round(max(0.0, self.quiz["ends_at"] - now), 1),
                 "duration": self.quiz.get("duration", QUIZ_SECONDS),
-                "countdown_show": QUIZ_COUNTDOWN_SHOW_SECONDS}
+                "countdown_show": QUIZ_COUNTDOWN_SHOW_SECONDS,
+                "set_id": self.quiz.get("set_id"),
+                "question_no": self.quiz.get("question_no", 1),
+                "total_questions": self.quiz.get("total_questions", QUIZ_SET_QUESTIONS),
+                "max_points": self.quiz.get("max_points", QUIZ_MAX_POINTS)}
 
     def oogiri_view(self, now):
         """サイト表示用の大喜利（受付中だけ）。"""

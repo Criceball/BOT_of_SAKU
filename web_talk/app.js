@@ -1421,10 +1421,9 @@
     }
   }
 
-  // ---- S-coin（残高・履歴・ランキング・賭け・S-coinスパチャ） ----
+  // ---- S-coin（残高・履歴・ランキング・S-coinスパチャ。賭ける要素はない） ----
   // 口座はDiscordログイン済みの人だけ。匿名の人はパネルでその旨を見せる。
   let scoinInfo = null;   // サーバーから受けた最新の残高まわり
-  let quizBet = 0;        // クイズで選んでいる賭け金（答えるときに一緒に送る）
   function updateScoin(info) {
     if (!info) return;
     scoinInfo = { ...(scoinInfo || {}), ...info };
@@ -1434,7 +1433,6 @@
         ? `S-coin（${scoinInfo.balance.toLocaleString()} S）` : 'S-coin';
     }
     if (!$('scoinPanel').hidden) renderScoinPanel();
-    renderQuizBet();
   }
   function scoinRow(left, right, cls) {
     const row = document.createElement('div');
@@ -1471,10 +1469,10 @@
       }
       const earn = document.createElement('p');
       earn.className = 'scoinNote';
-      earn.textContent = '稼ぎ方：初回100S・毎日20S・クイズ正解30S（参加5S）・'
+      earn.textContent = '稼ぎ方：初回100S。クイズは7問セットの総合スコアがそのままS-coinになります'
+        + '（速く正解するほど高得点、最後の問題は最大100点）。'
         + '大喜利参加10S（入賞+50S）・投票5S・リアクション1S。1日の上限がありますよ〜。'
-        + 'クイズは答える前に賭けると正解で3倍、大喜利は自分の回答に賭けて入賞で4倍ですよ〜'
-        + '（賭け金は10〜50S、残高の半分まで）。';
+        + '貯めたS-coinはスパチャ等で使えますよ〜。';
       body.appendChild(earn);
       const scHead = document.createElement('div');
       scHead.className = 'scoinSection'; scHead.textContent = 'S-coinでスパチャ';
@@ -1487,19 +1485,6 @@
         scBtns.appendChild(btn);
       }
       body.append(scHead, scBtns);
-      const betHead = document.createElement('div');
-      betHead.className = 'scoinSection';
-      betHead.textContent = oogiriOn ? '大喜利の自分の回答に賭ける（入賞で4倍）'
-        : '大喜利の賭け（大喜利の受付中に、回答してから賭けられます）';
-      const betBtns = document.createElement('div'); betBtns.className = 'scoinBtns';
-      for (const amount of [10, 30, 50]) {
-        const btn = document.createElement('button');
-        btn.type = 'button'; btn.textContent = `${amount} S`;
-        btn.dataset.scoinBetOogiri = String(amount);
-        btn.disabled = !oogiriOn || amount > Number(info.bet_cap || 0);
-        betBtns.appendChild(btn);
-      }
-      body.append(betHead, betBtns);
       if ((info.history || []).length) {
         const head = document.createElement('div');
         head.className = 'scoinSection'; head.textContent = '直近の増減';
@@ -1520,28 +1505,6 @@
       });
     }
   }
-  function renderQuizBet() {
-    const bar = $('quizBet');
-    if (!bar) return;
-    const cap = scoinInfo && scoinInfo.eligible ? Number(scoinInfo.bet_cap || 0) : 0;
-    const show = quizOn && myQuizChoice === null && cap >= 10;
-    bar.hidden = !show;
-    if (!show) return;
-    bar.textContent = '';
-    const label = document.createElement('span');
-    label.textContent = `賭ける（正解で3倍・残高${Number(scoinInfo.balance || 0).toLocaleString()}S）`;
-    bar.appendChild(label);
-    for (const amount of [0, 10, 30, 50]) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.textContent = amount ? `${amount}S` : 'なし';
-      btn.dataset.quizBet = String(amount);
-      btn.classList.toggle('on', quizBet === amount);
-      btn.disabled = amount > cap;
-      bar.appendChild(btn);
-    }
-  }
-
   // ---- 舞台：狂気ゲージ・リアクション・スパチャ・コメント（Discord の出来事をサイトで見せる） ----
   let stageSince = -1;
   function loadSwitch(key, fallback) {
@@ -1587,8 +1550,12 @@
       if (changed) switchIdleTo(serverIdleName);
     }
     // 途中から入った人にも、いま出ているクイズ・大喜利を出す（同じものは出し直さない）
-    if (stage.quiz && stage.quiz.q !== quizShownQ) showQuiz(stage.quiz);
+    if (stage.quiz && (stage.quiz.q !== quizShownQ || stage.quiz.question_no !== quizShownNo)) showQuiz(stage.quiz);
     else if (stage.quiz) syncQuiz(stage.quiz);   // カウントダウンをサーバーに合わせる
+    if (!stage.quiz && stage.quiz_scoreboard) showQuizScoreboard(stage.quiz_scoreboard, true);
+    else if (!stage.quiz && !stage.quiz_scoreboard && !$('quizScoreboard').hidden
+             && Date.now() > quizRevealUntil) hideQuizScoreboard();
+    if (!stage.oogiri && stage.oogiri_result) showOogiriResult(stage.oogiri_result);
     if (stage.oogiri && stage.oogiri.prompt !== oogiriShownPrompt) showOogiri(stage.oogiri);
     else if (stage.oogiri) syncOogiri(stage.oogiri);
     updateOogiriAnswerBar(stage.oogiri || null);
@@ -1670,7 +1637,8 @@
   }
 
   // ---- クイズ表示：映像の下部に問題と4択の青いバーを重ねる ----
-  let quizShownQ = null, quizHideTimer = null;
+  let quizShownQ = null, quizShownNo = null, quizHideTimer = null, quizScoreTimer = null;
+  let quizRevealKey = null, quizRevealUntil = 0;   // 正解表示中は順位カードを先に出さない
   let quizView = null;   // Canvas合成PiP用に、いまのクイズ表示を覚えておく
   let myQuizChoice = null;   // 自分が選んだ選択肢（黄色く光らせる。本人の画面だけ）
   let quizEndsAt = 0, quizCountTimer = null;
@@ -1747,6 +1715,9 @@
         renderQuizPicks(el, []);
       }
     });
+    const metaEl = $('quizMeta');
+    if (metaEl) metaEl.textContent = meta.question_no
+      ? `第${meta.question_no}問／${meta.total_questions || 7}問・最大${meta.max_points || 50}点` : '';
     const why = $('quizWhy');
     why.hidden = !(answer != null && meta.why);
     why.textContent = meta.why ? `解説：${meta.why}` : '';
@@ -1761,11 +1732,16 @@
   function showQuiz(meta) {
     quizOn = true;
     quizShownQ = meta.q || null;
+    quizShownNo = meta.question_no || null;
     myQuizChoice = null;
-    quizBet = 0;
-    renderQuizBet();
     clearTimeout(quizHideTimer);
+    clearTimeout(quizScoreTimer);
+    $('quizScoreboard').hidden = true;
     renderQuiz(meta, null);
+    const overlay = $('quizOverlay');
+    overlay.classList.remove('enter', 'reveal');
+    void overlay.offsetWidth;   // 選択肢の入場アニメーションを毎問再生する
+    overlay.classList.add('enter');
     syncQuiz(meta);
     clearInterval(quizCountTimer);
     quizCountTimer = setInterval(tickQuizCount, 200);
@@ -1775,26 +1751,150 @@
     quizTimer = setTimeout(() => finishQuiz({}), wait);
     showQuizVideo();   // 読み上げ中でも待たずに司会者姿へ（idle の切り替え待ちにしない）
   }
+  // ---- 順位カード：Kahoot風の並び替えを、ミリオネアの青と金で見せる ----
+  // 動きは Premium 寄り（350〜600ms、オーバーシュートなし、ずらしは合計500ms以内）。
+  // 位置は FLIP（transform）だけで動かし、レイアウト計算を増やさない。
+  let quizScoreShownKey = null;
+  let quizScoreboardView = null;   // Canvas合成PiP用
+  function countUpScore(el, from, to) {
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (from === to || reduced) { el.textContent = `${to}点`; return; }
+    const started = performance.now(), span = 550;
+    const step = now => {
+      const t = Math.min(1, (now - started) / span);
+      const eased = 1 - Math.pow(1 - t, 3);   // ease-out
+      el.textContent = `${Math.round(from + (to - from) * eased)}点`;
+      if (t < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+  function showQuizScoreboard(board, fromSnapshot = false) {
+    if (!board || !Array.isArray(board.ranking)) return;
+    const key = `${board.set_id || ''}:${board.question_no}:${board.final ? 'f' : 'q'}`;
+    if (fromSnapshot && key === quizRevealKey && Date.now() < quizRevealUntil) return;
+    if (fromSnapshot && key === quizScoreShownKey && !$('quizScoreboard').hidden) return;
+    quizScoreShownKey = key;
+    quizScoreboardView = board;
+    const box = $('quizScoreboard'), rows = $('quizScoreRows');
+    $('quizScoreTitle').textContent = board.final ? '最終ランキング' : '現在の順位';
+    $('quizScoreSub').textContent = board.final
+      ? '総合スコアがそのままS-coinになりますよ〜'
+      : `第${board.question_no}問／${board.total_questions}問 終了・次へ進みますよ〜`;
+    // 既存カードの位置を覚えてから並び替え、差分だけ transform で滑らせる（FLIP）
+    const before = new Map();
+    [...rows.children].forEach(el => before.set(el.dataset.playerId, el.getBoundingClientRect().top));
+    const existing = new Map([...rows.children].map(el => [el.dataset.playerId, el]));
+    const next = board.ranking.slice(0, 8).map((row, i) => {
+      let el = existing.get(row.player_id);
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'quizScoreRow';
+        el.dataset.playerId = row.player_id;
+        el.innerHTML = '<span class="quizScoreRank"></span>'
+          + '<span class="quizScoreAvatar"></span>'
+          + '<span class="quizScoreName"></span>'
+          + '<span class="quizScoreDelta"></span>'
+          + '<span class="quizScoreGain"></span>'
+          + '<span class="quizScorePoints"></span>';
+      }
+      el.classList.toggle('top', row.rank === 1);
+      el.style.setProperty('--stagger', `${Math.min(i * 60, 420)}ms`);
+      el.querySelector('.quizScoreRank').textContent = `${row.rank}位`;
+      const avatar = el.querySelector('.quizScoreAvatar');
+      avatar.textContent = '';
+      if (row.avatar && /^https:\/\/cdn\.discordapp\.com\//.test(row.avatar)) {
+        const img = document.createElement('img');
+        img.src = row.avatar; img.alt = '';
+        img.onerror = () => { img.remove(); avatar.textContent = [...(row.name || '参')][0]; };
+        avatar.appendChild(img);
+      } else avatar.textContent = [...(row.name || '参')][0];
+      el.querySelector('.quizScoreName').textContent = row.name || '参加者';
+      const delta = row.rank_delta || 0;
+      const deltaEl = el.querySelector('.quizScoreDelta');
+      deltaEl.textContent = delta > 0 ? `▲${delta}` : delta < 0 ? `▼${-delta}` : '';
+      deltaEl.className = `quizScoreDelta ${delta > 0 ? 'up' : delta < 0 ? 'down' : ''}`;
+      el.querySelector('.quizScoreGain').textContent = row.gained ? `+${row.gained}` : '';
+      const points = el.querySelector('.quizScorePoints');
+      const fromScore = Number(el.dataset.score || 0);
+      el.dataset.score = row.score;
+      countUpScore(points, fromScore, row.score);
+      return el;
+    });
+    rows.textContent = '';
+    next.forEach(el => rows.appendChild(el));
+    $('quizOverlay').hidden = true;
+    box.hidden = false;
+    setStageRatio(1280, 720);
+    if (fromSnapshot && typeof board.ends_in === 'number') {
+      clearTimeout(quizHideTimer);
+      quizHideTimer = setTimeout(() => {
+        hideQuizScoreboard();
+        quizShownQ = null; quizShownNo = null; myQuizChoice = null;
+        if (!speaking) showIdle();
+      }, Math.max(0, board.ends_in * 1000));
+    }
+    // FLIP：前の位置から新しい位置へ、オーバーシュートなしで滑らせる
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!reduced) next.forEach(el => {
+      const oldTop = before.get(el.dataset.playerId);
+      if (oldTop == null) return;
+      const dy = oldTop - el.getBoundingClientRect().top;
+      if (!dy) return;
+      el.animate([{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }],
+                 { duration: 550, easing: 'cubic-bezier(0.4, 0, 0.2, 1)' });
+    });
+  }
+  function hideQuizScoreboard() {
+    quizRevealKey = null; quizRevealUntil = 0;
+    $('quizScoreboard').hidden = true;
+    $('quizScoreRows').textContent = '';
+    quizScoreShownKey = null;
+    quizScoreboardView = null;
+  }
   function finishQuiz(meta) {
     quizOn = false;
-    renderQuizBet();
     clearTimeout(quizTimer);
     clearInterval(quizCountTimer);
     $('quizCount').textContent = ''; $('quizCount').classList.remove('show', 'warning', 'urgent', 'tick');
     if (meta && typeof meta.answer === 'number' && meta.q) {
       quizShownQ = meta.q;
-      renderQuiz(meta, meta.answer);   // 正解は緑・間違いは赤で、しばらく見せてから消す
+      quizShownNo = meta.question_no || quizShownNo;
+      renderQuiz(meta, meta.answer);   // 正解は緑・間違いは赤で短く見せてから順位カードへ
+      $('quizOverlay').classList.remove('enter');
+      $('quizOverlay').classList.add('reveal');
       clearTimeout(quizHideTimer);
-      quizHideTimer = setTimeout(() => { $('quizOverlay').hidden = true; quizShownQ = null; myQuizChoice = null; }, 12000);
+      clearTimeout(quizScoreTimer);
+      const board = { set_id: meta.set_id, question_no: meta.question_no,
+                      total_questions: meta.total_questions, final: meta.final,
+                      ranking: meta.ranking || [] };
+      // 各問：正解表示のあと順位カードを出し、合計5秒で次問へ。
+      // 最終問：正解表示のあと最終ランキングを長めに見せる。
+      const revealMs = meta.final ? 2500 : 1800;
+      quizRevealKey = `${meta.set_id || ''}:${meta.question_no}:${meta.final ? 'f' : 'q'}`;
+      quizRevealUntil = Date.now() + revealMs;
+      const boardMs = meta.final ? 9500 : Math.max(0, (meta.next_in || 5) * 1000 - revealMs);
+      quizScoreTimer = setTimeout(() => {
+        $('quizOverlay').hidden = true;
+        showQuizScoreboard(board);
+      }, revealMs);
+      quizHideTimer = setTimeout(() => {
+        $('quizOverlay').hidden = true;
+        hideQuizScoreboard();
+        quizShownQ = null; quizShownNo = null; myQuizChoice = null;
+        if (!speaking) showIdle();
+      }, revealMs + boardMs);
     } else {
       $('quizOverlay').hidden = true;
+      hideQuizScoreboard();
       quizShownQ = null;
+      quizShownNo = null;
       myQuizChoice = null;
+      if (!speaking) showIdle();
     }
-    if (!speaking) showIdle();
   }
   // ---- 大喜利表示：背景画像を全面に出し、中央の画面にお題を重ねる ----
   let oogiriOn = false, oogiriShownPrompt = null, oogiriBgUrl = null, oogiriTimer = null;
+  let oogiriResultKey = null;
   let oogiriPromptChat = null;   // お題メッセージ（返信先）
   function syncOogiri(meta) {
     if (meta.prompt_chat) oogiriPromptChat = meta.prompt_chat;
@@ -1818,26 +1918,56 @@
   }
   function showOogiri(meta) {
     oogiriOn = true;
+    if (!meta.result_text) oogiriResultKey = null;
     oogiriShownPrompt = meta.prompt || null;
     syncOogiri(meta);
     // お題の改行位置は oogiri.txt 側で決めてある（\n）。無い古いお題だけ句点で改行する
     const promptText = String(meta.prompt || '').replace(/\\n/g, '\n');
     $('oogiriPrompt').textContent = promptText.includes('\n') ? promptText : promptText.replace(/。(?=.)/g, '。\n');
+    $('oogiriResult').hidden = true;
+    $('oogiriResult').textContent = '';
+    $('quizOverlay').hidden = true;
+    hideQuizScoreboard();
     $('oogiriOverlay').hidden = false;
+    $('oogiriOverlay').classList.remove('enter', 'reveal');
+    void $('oogiriOverlay').offsetWidth;   // お題カードの入場を毎回再生する
+    $('oogiriOverlay').classList.add('enter');
     setStageRatio(1280, 720);
     loadOogiriBg().then(url => { if (url) $('oogiriBg').src = url; });
     clearTimeout(oogiriTimer);
     const wait = (typeof meta.ends_in === 'number' ? meta.ends_in + 15 : 135) * 1000;
     oogiriTimer = setTimeout(() => finishOogiri(), wait);
   }
-  function finishOogiri() {
+  function showOogiriResult(meta) {
+    const key = `${meta.prompt || ''}\n${meta.result_text || ''}`;
+    if (key === oogiriResultKey && !$('oogiriOverlay').hidden) return;
+    // 途中参加者向け：お題と結果カードだけを出す
+    showOogiri({ prompt: meta.prompt, ends_in: meta.ends_in || 9 });
+    finishOogiri(meta);
+  }
+  function finishOogiri(meta = {}) {
     oogiriOn = false;
     oogiriShownPrompt = null;
     oogiriPromptChat = null;
     updateOogiriAnswerBar(null);
     clearTimeout(oogiriTimer);
-    $('oogiriOverlay').hidden = true;
-    if (!speaking) showIdle();
+    if (meta && meta.result_text) {
+      oogiriResultKey = `${meta.prompt || ''}\n${meta.result_text || ''}`;
+      // 結果カードを少し見せてから消す（採点発表の間）
+      const result = $('oogiriResult');
+      result.textContent = meta.result_text;
+      result.hidden = false;
+      $('oogiriOverlay').classList.add('reveal');
+      oogiriTimer = setTimeout(() => {
+        $('oogiriOverlay').hidden = true;
+        $('oogiriOverlay').classList.remove('enter', 'reveal');
+        if (!speaking) showIdle();
+      }, 9000);
+    } else {
+      $('oogiriOverlay').hidden = true;
+      $('oogiriOverlay').classList.remove('enter', 'reveal');
+      if (!speaking) showIdle();
+    }
   }
   let scTimer = null;
   function superchatCard(meta) {
@@ -1869,7 +1999,7 @@
       return;
     }
     if (e.kind === 'oogiri') {   // 大喜利の開始・終了（背景画像の中央にお題を出す）
-      if (meta.on) showOogiri(meta); else finishOogiri();
+      if (meta.on) showOogiri(meta); else finishOogiri(meta);
       return;
     }
     if (e.kind === 'poll') { renderPoll(meta.on ? meta : null); if (meta.on) return; }
@@ -2594,22 +2724,11 @@
   $('scoinPanel').addEventListener('pointerdown', e => e.preventDefault());
   $('scoinPanel').addEventListener('click', async e => {
     const sc = e.target.closest ? e.target.closest('[data-scoin-superchat]') : null;
-    const bet = e.target.closest ? e.target.closest('[data-scoin-bet-oogiri]') : null;
     if (sc) {
       const j = await stageAction({ action: 'superchat_scoin',
         amount: Number(sc.dataset.scoinSuperchat) });
       if (j && j.ok) { $('scoinPanel').hidden = true; showToast('S-coinスパチャを送りましたよ〜'); }
-    } else if (bet) {
-      const j = await stageAction({ action: 'scoin_bet_oogiri',
-        amount: Number(bet.dataset.scoinBetOogiri) });
-      if (j && j.ok) showToast(`${j.bet}Sを賭けましたよ〜。入賞で4倍ですよ〜`);
     }
-  });
-  $('quizBet').addEventListener('click', e => {
-    const btn = e.target.closest ? e.target.closest('[data-quiz-bet]') : null;
-    if (!btn || btn.disabled) return;
-    quizBet = Number(btn.dataset.quizBet) || 0;
-    renderQuizBet();
   });
   // クイズの選択肢を押して答える（β版のみ）
   document.querySelectorAll('.quizOption').forEach((el, i) => {
@@ -2617,14 +2736,11 @@
       if (!betaOn || !quizOn || myQuizChoice !== null) return;
       myQuizChoice = i;   // 自分の選択はすぐ黄色く光らせる（選び直しはできない）
       if (quizView) renderQuiz(quizView.meta, null);
-      renderQuizBet();   // 答えたら賭けチップは消す
-      const j = await stageAction({ action: 'quiz_answer', index: i, bet: quizBet });
+      const j = await stageAction({ action: 'quiz_answer', index: i });
       if (!j || j.selected !== i) {   // 受け付けられなかったら戻す
         myQuizChoice = null;
         if (quizView && quizOn) renderQuiz(quizView.meta, null);
-        renderQuizBet();
-      } else if (quizBet) {
-        showToast(`${quizBet}Sを賭けましたよ〜。正解で3倍ですよ〜`);
+        if (j && j.error) showToast(j.error);
       }
     });
   });
@@ -2822,6 +2938,12 @@
     const whyLines = why ? wrapLines(why, bw * 0.9) : [];
     const whyH = whyLines.length ? whyLines.length * 24 + 6 : 0;
     let y = CP_H - CP_H * 0.035 - (qH + 10 + oH * 2 + 8 + whyH);
+    if (meta.question_no) {
+      cpCtx.textAlign = 'center'; cpCtx.font = '700 18px sans-serif'; cpCtx.fillStyle = '#ffd75e';
+      cpCtx.shadowColor = '#000'; cpCtx.shadowBlur = 4;
+      cpCtx.fillText(`第${meta.question_no}問／${meta.total_questions || 7}問・最大${meta.max_points || 50}点`, CP_W / 2, y - 18);
+      cpCtx.shadowBlur = 0;
+    }
     drawQuizBar(bx, y, bw, qH, null);
     cpCtx.fillStyle = '#fff'; cpCtx.textAlign = 'center'; cpCtx.font = '700 25px sans-serif';
     qLines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, y + qH / 2 + (i - (qLines.length - 1) / 2) * 32));
@@ -2875,10 +2997,52 @@
     cpCtx.fillStyle = '#1a1a1a'; cpCtx.font = '700 32px sans-serif';
     const lines = wrapLines($('oogiriPrompt').textContent || '', CP_W * 0.54);
     lines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, CP_H * 0.255 + 24 + i * 46));
+    const result = $('oogiriResult');
+    if (result && !result.hidden && result.textContent) {
+      cpCtx.font = '700 22px sans-serif';
+      const rLines = wrapLines(result.textContent, CP_W * 0.72).slice(0, 5);
+      const boxH = rLines.length * 32 + 28, boxY = CP_H - boxH - 28;
+      cpCtx.fillStyle = 'rgba(20,16,8,.88)';
+      cpCtx.beginPath(); cpCtx.roundRect(CP_W * 0.1, boxY, CP_W * 0.8, boxH, 16); cpCtx.fill();
+      cpCtx.strokeStyle = '#d9a514'; cpCtx.lineWidth = 2; cpCtx.stroke();
+      cpCtx.fillStyle = '#fff';
+      rLines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, boxY + 30 + i * 32));
+    }
+  }
+  function drawQuizScoreboardCanvas() {
+    const board = quizScoreboardView;
+    if (!board || $('quizScoreboard').hidden) return;
+    // 舞台全体を深い青で覆い、金の差し色のカードで順位を出す（DOM版と同じ見立て）
+    const grad = cpCtx.createLinearGradient(0, 0, 0, CP_H);
+    grad.addColorStop(0, '#0a1e6e'); grad.addColorStop(1, '#030a2e');
+    cpCtx.fillStyle = grad; cpCtx.fillRect(0, 0, CP_W, CP_H);
+    cpCtx.textAlign = 'center'; cpCtx.textBaseline = 'middle';
+    cpCtx.fillStyle = '#ffd75e'; cpCtx.font = '800 34px sans-serif';
+    cpCtx.fillText(board.final ? '最終ランキング' : '現在の順位', CP_W / 2, 52);
+    const rows = (board.ranking || []).slice(0, 8);
+    const rowH = Math.min(58, (CP_H - 110) / Math.max(rows.length, 1));
+    rows.forEach((row, i) => {
+      const y = 92 + i * rowH, x = CP_W * 0.14, w = CP_W * 0.72;
+      drawQuizBar(x, y, w, rowH - 8, row.rank === 1 ? 'selected' : null);
+      cpCtx.font = '800 22px sans-serif'; cpCtx.textAlign = 'left';
+      cpCtx.fillStyle = row.rank === 1 ? '#1a1a1a' : '#ffd75e';
+      cpCtx.fillText(`${row.rank}位`, x + 54, y + (rowH - 8) / 2);
+      cpCtx.fillStyle = row.rank === 1 ? '#1a1a1a' : '#fff';
+      cpCtx.fillText(row.name || '参加者', x + 130, y + (rowH - 8) / 2);
+      cpCtx.textAlign = 'right';
+      if (row.gained) {
+        cpCtx.fillStyle = row.rank === 1 ? '#5c4304' : '#8dffab';
+        cpCtx.fillText(`+${row.gained}`, x + w - 150, y + (rowH - 8) / 2);
+      }
+      cpCtx.fillStyle = row.rank === 1 ? '#1a1a1a' : '#fff';
+      cpCtx.fillText(`${row.score}点`, x + w - 54, y + (rowH - 8) / 2);
+    });
   }
   function drawCanvasFrame() {
     cpCtx.fillStyle = '#000'; cpCtx.fillRect(0, 0, CP_W, CP_H);
-    if (!$('oogiriOverlay').hidden) {
+    if (!$('quizScoreboard').hidden) {
+      drawQuizScoreboardCanvas();
+    } else if (!$('oogiriOverlay').hidden) {
       drawOogiriCanvas();
     } else {
       // いま映っているもの（動画＞待機動画＞話している時の画像＞待機画像）
