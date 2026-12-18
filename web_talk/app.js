@@ -1612,7 +1612,7 @@
     try {
       commentManager = new CommentManager($('commentStage'));
       commentManager.init();
-      commentManager.options.scroll.scale = 2.2;   // 既定の4秒では速いので、約9秒かけて流す
+      commentManager.options.scroll.scale = 1.25;   // ニコニコ寄りに約5秒で流す（既定は4秒）
       commentManager.options.global.opacity = 0.95;
       const fit = () => {
         const r = $('stage').getBoundingClientRect();
@@ -1628,36 +1628,60 @@
     } catch (_) { commentManager = null; }
     return commentManager;
   }
-  // コメントは本文だけを流す。「#」「##」「###」で始まるものは見出しとして大・中・既定の大きさにし、太字にする
-  function flowComment(raw) {
+  // コメントは本文だけを流す。ニコニコ風コマンド（[red big ue] 等）は
+  // サーバー側で分解され、色・大きさ・位置が meta.nico で届く。
+  // 「#」「##」「###」は見出しとして大きさを変える（従来どおり）。
+  const NICO_SIZE_RATIO = { small: 0.75, medium: 1, big: 1.5 };
+  const NICO_MODE = { naka: 1, shita: 4, ue: 5 };   // CommentCoreLibrary のモード
+  function nicoStyle(meta, headingLevel) {
+    const nico = (meta && meta.nico) || {};
+    const color = /^#[0-9a-fA-F]{6}$/.test(nico.color || '') ? nico.color : '#FFFFFF';
+    let size = NICO_SIZE_RATIO[nico.size] ? nico.size : 'medium';
+    if (headingLevel === 1) size = 'big';
+    else if (headingLevel === 2 && size === 'medium') size = 'big';
+    const position = NICO_MODE[nico.position] ? nico.position : 'naka';
+    return { color, size, position };
+  }
+  function flowComment(raw, meta) {
     if (!commentOn) return;
     const h = /^([#＃]{1,3})\s*(.*)$/s.exec(String(raw).replace(/<a?:(\w{2,32}):\d{5,25}>/g, ':$1:'));
-    const text = h ? h[2] : raw;
-    emitCanvasComment(text);   // Canvas合成PiP中は、そちらの弾幕にも同じコメントを流す
+    const text = (h ? h[2] : String(raw)).slice(0, 75);
+    if (!text) return;
+    const style = nicoStyle(meta, h ? Math.min(h[1].length, 3) : 0);
+    emitCanvasComment(text, style);   // Canvas合成PiP中は、そちらの弾幕にも同じコメントを流す
     const w = $('stage').getBoundingClientRect().width;
-    const base = Math.max(16, Math.min(28, Math.round(w / 45)));
-    if (!h) {
-      const cm = ensureCommentManager();
-      if (cm) {
-        cm.start();   // 流れている間だけタイマーを回す（終わったら止まる）
-        cm.send({ mode: 1, text, stime: 0, size: base, color: 0xffffff });
-        return;
-      }
+    const base = Math.max(18, Math.min(32, Math.round(w / 24)));
+    const fontSize = Math.round(base * NICO_SIZE_RATIO[style.size]);
+    const cm = ensureCommentManager();
+    if (cm) {
+      cm.start();   // 流れている間だけタイマーを回す（終わったら止まる）
+      cm.send({ mode: NICO_MODE[style.position], text, stime: 0,
+                size: fontSize, color: parseInt(style.color.slice(1), 16),
+                shadow: true });
+      return;
     }
-    const level = h ? Math.min(h[1].length, 3) : 0;   // 1=大きい、2=中くらい、3=既定
-    const ratio = { 1: 1.6, 2: 1.3, 3: 1, 0: 1 }[level];
+    // ライブラリが読めないときの自前表示（色・大きさ・固定位置は同じ形）
     const layer = $('commentLayer');
     const old = layer.querySelectorAll('.comment');
     for (let i = 0; i < old.length - 40; i++) old[i].remove();
     const el = document.createElement('div');
-    el.className = 'comment';
+    el.className = 'comment' + (style.position !== 'naka' ? ' fixed' : '');
     el.textContent = text;
-    if (h) { el.style.fontWeight = 'bold'; el.style.fontSize = `${Math.round(base * ratio)}px`; }
-    el.style.top = `${4 + Math.random() * 70}%`;
+    el.style.color = style.color;
+    el.style.fontSize = `${fontSize}px`;
+    if (style.color.toUpperCase() === '#000000') el.classList.add('reverseShadow');
     layer.appendChild(el);
+    if (style.position !== 'naka') {
+      el.style.left = '50%';
+      el.style.transform = 'translateX(-50%)';
+      el.style[style.position === 'ue' ? 'top' : 'bottom'] = '4%';
+      setTimeout(() => el.remove(), 4000);   // 固定コメントは約4秒
+      return;
+    }
+    el.style.top = `${4 + Math.random() * 70}%`;
     const anim = el.animate(
       [{ transform: `translateX(${w}px)` }, { transform: `translateX(-${el.offsetWidth}px)` }],
-      { duration: 9000 + Math.random() * 3000, easing: 'linear' });
+      { duration: 5000, easing: 'linear' });
     anim.onfinish = () => el.remove();
   }
 
@@ -2051,7 +2075,7 @@
       return;
     }
     if (e.kind === 'poll') { renderPoll(meta.on ? meta : null); if (meta.on) return; }
-    if (e.kind === 'comment') { flowComment(e.text); return; }
+    if (e.kind === 'comment') { flowComment(e.text, meta); return; }
     if (e.kind === 'reaction') {
       // 自分がタップした分は既に浮かべているので、配信分は重ねない
       const i = localReactions.findIndex(r => r.emoji === meta.emoji && Date.now() - r.at < 8000);
@@ -2945,17 +2969,22 @@
   function ensureCanvasDanmaku() {
     if (cpDanmaku || !window.Danmaku) return cpDanmaku;
     try {
-      cpDanmaku = new window.Danmaku({ container: cpDanmakuBox, engine: 'canvas', speed: 110 });   // 約9秒で流れる速さ
+      cpDanmaku = new window.Danmaku({ container: cpDanmakuBox, engine: 'canvas', speed: 220 });   // ニコニコ寄りに約5秒で流れる速さ
     } catch (_) { cpDanmaku = null; }   // 読めなければ弾幕なしで合成を続ける
     return cpDanmaku;
   }
-  function emitCanvasComment(text) {
+  function emitCanvasComment(text, style) {
     if (!cpOn) return;
     const dm = ensureCanvasDanmaku();
     if (!dm) return;
+    const nico = style || { color: '#FFFFFF', size: 'medium', position: 'naka' };
+    const fontSize = Math.round(34 * (NICO_SIZE_RATIO[nico.size] || 1));
+    const mode = { naka: 'rtl', ue: 'top', shita: 'bottom' }[nico.position] || 'rtl';
     try {
-      dm.emit({ text, mode: 'rtl',
-        style: { font: '700 28px sans-serif', fillStyle: '#ffffff', strokeStyle: '#000000', lineWidth: 3 } });
+      dm.emit({ text, mode,
+        style: { font: `700 ${fontSize}px sans-serif`, fillStyle: nico.color,
+                 strokeStyle: nico.color.toUpperCase() === '#000000' ? '#ffffff' : '#000000',
+                 lineWidth: 4 } });
     } catch (_) {}
   }
   // 画像・動画を、縦横比を保って枠いっぱい（contain）／枠を覆う（cover）形で描く

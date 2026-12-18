@@ -271,8 +271,8 @@ async def auto_talk_once() -> None:
         if card is not None and card.source_line():
             text = f"{text}\n{card.source_line()}"
         # アクティビティを開いている人がいるときだけ通知なし（全員共通の仕様）
-        await channel.send(text, allowed_mentions=discord.AllowedMentions.none(),
-                           silent=_stage_server().discord_silent())
+        await _send_sakurai(channel, text,
+                            silent=_stage_server().discord_silent())
 
 
 @bot.event
@@ -484,19 +484,86 @@ def find_sync_channel():
     return None
 
 
-async def _bridge_post(text: str, color=None, silent=True) -> bool:
-    """サイトの投稿・櫻井の返事を同期チャンネルへ bot 名義で書く。
+# Discord は同じ作者の連続メッセージ（目安として7分以内・名前変更なし）を
+# 1つのヘッダーにまとめて表示する。別メッセージにするだけでは区切れず、
+# 間に書いてすぐ消す方法も、消えた時点で隣接関係が戻って効かない。
+# 返信メッセージは既存グループに入らず新しいヘッダーになるため、櫻井の
+# 区切りは「直前の櫻井発言（またはきっかけのユーザー発言）への返信」で出す。
+# 間に別作者の発言が入れば自然に区切れるので、その場合は返信にしない。
+DISCORD_GROUP_SECONDS = 7 * 60
+_last_sakurai_message: dict = {}   # channel_id -> (message_id, 時刻)
 
-    書いたメッセージの ID を記録しておき、自分たちの投稿には反応しない。
+
+def _note_sakurai_message(channel_id, message_id) -> None:
+    if channel_id is not None and message_id is not None:
+        _last_sakurai_message[int(channel_id)] = (int(message_id), time.time())
+
+
+def _reset_sakurai_chain(channel_id) -> None:
+    """別作者の発言が入った。次は自然に新しいヘッダーになる。"""
+    if channel_id is not None:
+        _last_sakurai_message.pop(int(channel_id), None)
+
+
+def _sakurai_reply_target(channel, reply_to_id=None):
+    if str(reply_to_id or "").isdigit():
+        return int(reply_to_id)
+    last = _last_sakurai_message.get(int(channel.id))
+    if last and time.time() - last[1] < DISCORD_GROUP_SECONDS:
+        return last[0]
+    return None
+
+
+async def _send_sakurai(channel, text: str, silent=True, reply_to_id=None):
+    """櫻井の発言を、区切りが見える形（返信形式）で同期チャンネルへ出す。
+
+    返信先は、きっかけの発言が分かればそれ、無ければ直前の櫻井発言。
+    返信先が消えている等で失敗したら、通常投稿に落として本文は届ける。
+    メンションは飛ばさない（返信通知も付けない）。
+    """
+    target = _sakurai_reply_target(channel, reply_to_id)
+    kwargs = {"silent": silent,
+              "allowed_mentions": discord.AllowedMentions.none()}
+    if target is not None:
+        kwargs["reference"] = channel.get_partial_message(target)
+        kwargs["mention_author"] = False
+    try:
+        sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], **kwargs)
+    except discord.HTTPException:
+        if target is None:
+            raise
+        kwargs.pop("reference", None)
+        kwargs.pop("mention_author", None)
+        sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], **kwargs)
+    _stage_server().note_own_post(sent.id)
+    _note_sakurai_message(channel.id, sent.id)
+    return sent
+
+
+async def _bridge_post_user(text: str, color=None, silent=True):
+    """サイトのユーザー投稿を同期チャンネルへ bot 名義で書く（Webhookが無いとき）。
+
+    本文は「名前：本文」の形。次の櫻井発言がこの発言への返信になるよう、
+    区切りの起点として記録する（作者は同じbotなので、そのままでは
+    櫻井の発言と1ヘッダーにまとまってしまうため）。
     """
     channel = find_sync_channel()
     if channel is None:
         return False
-    # silent は呼び出し側が決める（アクティビティ在室中だけ通知なし）。
-    # 名前の色は Webhook / bot 投稿では付けられないので通常投稿にする。
     sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], silent=silent,
                               allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
+    _note_sakurai_message(channel.id, sent.id)
+    return sent.id
+
+
+async def _bridge_post_bot(text: str, color=None, silent=True, reply_to_id=None):
+    """櫻井の発言を同期チャンネルへ書く。区切りは返信形式で見せる。"""
+    channel = find_sync_channel()
+    if channel is None:
+        return False
+    sent = await _send_sakurai(channel, text, silent=silent,
+                               reply_to_id=reply_to_id)
     return sent.id
 
 
@@ -511,6 +578,7 @@ async def _bridge_post_reply(name: str, text: str, reply_discord_id: str, color=
                               reference=reference, silent=silent,
                               allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
+    _note_sakurai_message(channel.id, sent.id)
     return sent.id
 
 
@@ -521,16 +589,12 @@ async def _bridge_post_quiz_question(quiz) -> bool:
     return await _post_quiz_question(channel, quiz)
 
 
-async def _bridge_post_quiz_answer_marker(index: int) -> bool:
-    """アプリ側で選択した数字をDiscordへ書き、すぐ消してメッセージを区切る。"""
+async def _bridge_post_quiz_result(text: str, final: bool = False) -> bool:
+    """クイズの結果を、出題メッセージの編集で見せる（新規投稿を増やさない）。"""
     channel = find_sync_channel()
-    if channel is None:
+    if channel is None or stage_quiz_message_id is None:
         return False
-    sent = await channel.send(str(int(index) + 1), silent=True,
-                              allowed_mentions=discord.AllowedMentions.none())
-    _stage_server().note_own_post(sent.id)
-    await sent.delete()
-    return True
+    return await _edit_quiz_message(channel, text)
 
 
 async def _bridge_finish_quiz(reason: str = "time") -> bool:
@@ -558,9 +622,9 @@ async def _bridge_finish_oogiri(reason: str = "time") -> bool:
 def register_web_bridge() -> None:
     """サイト側に Discord への橋渡しを登録する（サイトの書き込みを同期チャンネルへ出すため）。"""
     _stage_server().register_discord_bridge(
-        post_user=_bridge_post, post_bot=_bridge_post, post_reply=_bridge_post_reply,
+        post_user=_bridge_post_user, post_bot=_bridge_post_bot, post_reply=_bridge_post_reply,
         post_quiz_question=_bridge_post_quiz_question,
-        post_quiz_answer_marker=_bridge_post_quiz_answer_marker,
+        post_quiz_result=_bridge_post_quiz_result,
         start_oogiri=_bridge_start_oogiri,
         finish_quiz=_bridge_finish_quiz, finish_oogiri=_bridge_finish_oogiri,
         resolve_member=_bridge_resolve_member, sync_guild_id=_bridge_sync_guild_id)
@@ -574,7 +638,7 @@ except Exception as e:
     print(f"[同期] 橋渡しの事前登録に失敗しました: {e!r}", flush=True)
 
 
-async def _stage_post(channel, text: str, already_in_chat: bool = False) -> None:
+async def _stage_post(channel, text: str, already_in_chat: bool = False, reply_to_id=None) -> None:
     """Discord に書き、サイトでも読み上げる。挨拶のように既にチャットへ入れた文は二重に出さない。
 
     直接投稿でも、サイト側の投稿キューと同じ二重判定を通す
@@ -584,9 +648,8 @@ async def _stage_post(channel, text: str, already_in_chat: bool = False) -> None
         return
     if not already_in_chat:
         _stage_server().bot_say(text)
-    sent = await channel.send(text, silent=_stage_server().discord_silent(),
-                              allowed_mentions=discord.AllowedMentions.none())
-    _stage_server().note_own_post(sent.id)
+    await _send_sakurai(channel, text, silent=_stage_server().discord_silent(),
+                        reply_to_id=reply_to_id)
 
 
 def _stage_later(coro) -> None:
@@ -605,38 +668,54 @@ async def _add_quiz_reactions(sent) -> None:
             return
 
 
-async def _post_quiz_question(channel, quiz) -> bool:
+async def _edit_quiz_message(channel, text: str) -> bool:
+    """クイズ用の1メッセージを編集する。消えていたら False。"""
+    if stage_quiz_message_id is None:
+        return False
+    try:
+        await channel.get_partial_message(stage_quiz_message_id).edit(
+            content=text[:DISCORD_MESSAGE_LIMIT],
+            allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException as e:
+        print(f"[クイズ] 出題メッセージを編集できませんでした: {e!r}", flush=True)
+        return False
+    _note_sakurai_message(channel.id, stage_quiz_message_id)
+    return True
+
+
+async def _post_quiz_question(channel, quiz, starter_message_id=None) -> bool:
     """7問セットの1問をDiscordへ出す。送れたら True。
 
-    番号リアクションは後ろで付ける。出題メッセージが送れたあとに
-    リアクションで失敗しても、呼び出し側が同じ問題を出し直さないよう、
-    送信できた時点で True を返す。
+    Discord側の書き込みは最小限にする: 1問目だけ新規メッセージ
+    （開始した人の発言への返信）で出し、2問目以降は同じメッセージを
+    編集する。途中結果・順位も同じメッセージの編集で見せ、新規投稿は
+    最終ランキングだけにする。番号リアクションは最初の1回だけ付ける。
     """
     global stage_quiz_message_id
     web_server = _stage_server()
     lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
     text = (f"クイズですよ〜！第{quiz['question_no']}問／{quiz['total_questions']}問"
             f"（最大{quiz['max_points']}点）\n{quiz['q']}\n{lines}\n"
-            "20秒以内に、番号のリアクションか、番号（1〜4）を書いて答えてくださいね〜。"
-            "速く正解するほど点が高くなりますよ〜。全員が選んだらそこで終わりますよ〜。")
+            "20秒以内に、番号のリアクションか1〜4を書いて答えてくださいね〜。")
     if not web_server.reserve_announce(text):
         return True   # 同じ出題が既に出ている（二重に出さない）
-    sent = await channel.send(
-        text,
-        silent=web_server.discord_silent(),
-        allowed_mentions=discord.AllowedMentions.none())
+    if quiz.get("question_no", 1) > 1 and await _edit_quiz_message(channel, text):
+        return True
+    sent = await _send_sakurai(channel, text, silent=web_server.discord_silent(),
+                               reply_to_id=starter_message_id)
     stage_quiz_message_id = sent.id
-    web_server.note_own_post(sent.id)
     _stage_later(_add_quiz_reactions(sent))
     return True
 
 
-async def start_quiz(channel, starter_key=None, starter_name=None, starter_avatar=None) -> None:
+async def start_quiz(channel, starter_key=None, starter_name=None,
+                     starter_avatar=None, starter_message_id=None) -> None:
     """7問セットを開始する。進行（合間5秒・順位・最終ランキング）はサーバー側が持つ。"""
     web_server = _stage_server()
 
     async def post_question(quiz):
-        return await _post_quiz_question(channel, quiz)
+        return await _post_quiz_question(channel, quiz,
+                                         starter_message_id=starter_message_id)
 
     await web_server.start_quiz_from_web(
         starter_key, post_question=post_question,
@@ -645,12 +724,12 @@ async def start_quiz(channel, starter_key=None, starter_name=None, starter_avata
 
 async def _finish_quiz_now(channel, reason: str = "time") -> bool:
     """いまの1問を締める。結果と順位はサーバー側がサイトとDiscordへ出す。"""
-    global stage_quiz_message_id
-    stage_quiz_message_id = None
+    # 出題メッセージIDは結果の編集と最終ランキングの返信先に使うので残す。
+    # 次のセットの1問目で新しいメッセージに置き換わる。
     return await _stage_server().finish_quiz_now(reason)
 
 
-async def start_oogiri(channel, starter_key=None) -> None:
+async def start_oogiri(channel, starter_key=None, starter_message_id=None) -> None:
     global stage_oogiri_open, stage_oogiri_message_id
     from services.stage import oogiri_plain, parse_oogiri
     items = parse_oogiri(bot_drive.get_text("oogiri.txt") or "")
@@ -658,9 +737,10 @@ async def start_oogiri(channel, starter_key=None) -> None:
     oogiri = _stage_server().stage_state.start_oogiri(
         now, items, participants=_stage_server().stage_state.participants(now, [starter_key]))
     stage_oogiri_open = True
-    sent = await channel.send(
+    sent = await _send_sakurai(
+        channel,
         f"大喜利ですよ〜！お題は「{oogiri_plain(oogiri['prompt'])}」\n2分以内に、このメッセージに返信して回答してくださいね〜。",
-        silent=_stage_server().discord_silent(), allowed_mentions=discord.AllowedMentions.none())
+        silent=_stage_server().discord_silent(), reply_to_id=starter_message_id)
     stage_oogiri_message_id = sent.id
     said = _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri_plain(oogiri['prompt'])}")
     _stage_server().set_oogiri_prompt_chat(said.get("chat"), discord_id=sent.id)
@@ -675,6 +755,7 @@ async def _finish_oogiri_now(channel, reason: str = "time") -> bool:
     web_server = _stage_server()
     oogiri = web_server.stage_state.end_oogiri()
     stage_oogiri_open = False
+    prompt_message_id = stage_oogiri_message_id
     stage_oogiri_message_id = None
     if not oogiri:
         return False
@@ -682,7 +763,7 @@ async def _finish_oogiri_now(channel, reason: str = "time") -> bool:
     web_server.note_oogiri_result(oogiri["prompt"], text)
     web_server.stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"],
                                           "reason": reason, "result_text": text})
-    await _stage_post(channel, text)
+    await _stage_post(channel, text, reply_to_id=prompt_message_id)
     return True
 
 
@@ -712,7 +793,8 @@ async def handle_stage_command(message: discord.Message, text: str) -> bool:
         try:
             await web_server.start_poll_from_web(*vote)
         except StageError as e:
-            await message.channel.send(str(e))
+            await message.reply(str(e), mention_author=False,
+                                allowed_mentions=discord.AllowedMentions.none())
         return True
     kind = stage_intent(text)
     if not kind:
@@ -724,11 +806,14 @@ async def handle_stage_command(message: discord.Message, text: str) -> bool:
     try:
         if kind == "quiz":
             await start_quiz(message.channel, starter_key=f"discord:{message.author.id}",
-                             starter_name=ident["name"], starter_avatar=ident["avatar"])
+                             starter_name=ident["name"], starter_avatar=ident["avatar"],
+                             starter_message_id=message.id)
         else:
-            await start_oogiri(message.channel, starter_key=f"discord:{message.author.id}")
+            await start_oogiri(message.channel, starter_key=f"discord:{message.author.id}",
+                               starter_message_id=message.id)
     except StageError as e:
-        await message.channel.send(str(e))
+        await message.reply(str(e), mention_author=False,
+                            allowed_mentions=discord.AllowedMentions.none())
     return True
 
 
@@ -860,7 +945,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
         body = chat_sync.strip_dash(message.clean_content)[:300]
         if body:
             web_server.chat_add(name, body, avatar=avatar, src="discord", color=color, discord_id=message.id)
-            web_server.stage_comment(name, body)
+            web_server.stage_comment(name, body, f"discord:{message.author.id}")
         return
     text = message.clean_content.strip()[:300]
     if not text:
@@ -901,7 +986,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
                 user_key, name, answer_index, time.time(), avatar=avatar)
             web_server.chat_add(name, text, avatar=avatar, src="discord",
                                 color=color, discord_id=message.id)
-            web_server.stage_comment(name, text)
+            web_server.stage_comment(name, text, user_key)
             if accepted and web_server.stage_state.quiz_all_answered(time.time()):
                 await _finish_quiz_now(message.channel, "all")
             return
@@ -911,25 +996,26 @@ async def sync_channel_reply(message: discord.Message) -> None:
         try:
             _, sc_text = web_server.stage_superchat(user_key, name, text)
         except StageError as e:
-            await message.channel.send(str(e))
+            await message.reply(str(e), mention_author=False,
+                                allowed_mentions=discord.AllowedMentions.none())
             return
         web_server.chat_add(name, text, avatar=avatar, color=color, src="discord", discord_id=message.id)
         web_server.chat_add(web_server.ai_display_name(), sc_text, app=True, src="discord")
-        sent = await message.channel.send(sc_text, allowed_mentions=discord.AllowedMentions.none())
-        web_server.note_own_post(sent.id)
+        await _send_sakurai(message.channel, sc_text, reply_to_id=message.id)
         return
 
     # S-coinの残高・ランキング（!残高 / !ランキング。AIには回さない）
     if text in ("!残高", "!scoin", "!S-coin", "!ランキング"):
         await scoin.ledger.ensure_loaded()
         if text == "!ランキング":
-            await message.channel.send(scoin_ranking_text(),
-                                       allowed_mentions=discord.AllowedMentions.none())
+            await _send_sakurai(message.channel, scoin_ranking_text(),
+                                reply_to_id=message.id)
         else:
             acct = scoin.ledger.ensure_account(message.author.id, name, time.time())
-            await message.channel.send(
+            await _send_sakurai(
+                message.channel,
                 f"{name}さんのS-coinは {acct.balance:,} S ですよ〜{scoin_storage_note()}",
-                allowed_mentions=discord.AllowedMentions.none())
+                reply_to_id=message.id)
         return
 
     # 舞台のコマンド（!クイズ・!大喜利・!投票）はAIに回さず、このチャンネルで出題する
@@ -939,7 +1025,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
     # この発言は、サイトの右から左へ流れるコメントにも出す。
     # チャット一覧へは返事の生成より先に入れる（AIの上限や失敗で
     # Discord→サイトの同期まで消えないように）。
-    web_server.stage_comment(name, text)
+    web_server.stage_comment(name, text, user_key)
     reply_to = None
     ref = getattr(message, "reference", None)
     resolved = getattr(ref, "resolved", None) if ref else None
@@ -962,12 +1048,17 @@ async def sync_channel_reply(message: discord.Message) -> None:
     except Exception as e:
         print(f"[同期] 返事を作れませんでした: {e!r}", flush=True)
         if greeting:
-            await _stage_post(message.channel, greeting, already_in_chat=True)
+            await _stage_post(message.channel, greeting, already_in_chat=True,
+                              reply_to_id=message.id)
         return
     # サイト側と同じ投稿キューを通す（区切り・順番・二重投稿を守る）
+    # 挨拶はユーザーの発言への返信、返事は挨拶（無ければユーザーの発言）への
+    # 返信にして、どちらも新しいヘッダーで区切れるようにする
     if greeting:
-        await web_server.announce_to_discord(greeting)
-    await web_server.announce_to_discord(entry["text"])
+        await web_server.announce_to_discord(greeting, reply_to_id=message.id)
+        await web_server.announce_to_discord(entry["text"])
+    else:
+        await web_server.announce_to_discord(entry["text"], reply_to_id=message.id)
 
 
 @bot.event
@@ -975,6 +1066,12 @@ async def on_message(message: discord.Message):
     # ボット自身や他のボット、Webhook（他のボットの中継）の発言には反応しない（メンションの往復を防ぐ）
     # サイトから出した自前投稿（Webhook / bot 経由）も ID で判別して反応しない（二重反応防止）
     if message.author.bot or message.webhook_id is not None:
+        # 別作者（サイト投稿のWebhook・他bot）の発言が入れば、次は自然に
+        # 新しいヘッダーになる。櫻井自身の投稿では区切りの起点を消さない。
+        if is_sync_channel(message.channel) and not (
+                bot.user is not None and message.author.id == bot.user.id
+                and message.webhook_id is None):
+            _reset_sakurai_chain(message.channel.id)
         return
     try:
         if _stage_server().is_own_post(message.id):
@@ -984,6 +1081,7 @@ async def on_message(message: discord.Message):
 
     # 同期するチャンネルの発言は、Web画面の会話として返事する
     if is_sync_channel(message.channel):
+        _reset_sakurai_chain(message.channel.id)
         await sync_channel_reply(message)
         return
 

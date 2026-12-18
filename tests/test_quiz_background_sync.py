@@ -125,7 +125,7 @@ class ServerSyncTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.15)
         self.assertEqual(self.sent, [])   # まだ出ていないが、捨てられていない
 
-        async def post_bot(text, silent=True):
+        async def post_bot(text, silent=True, reply_to_id=None):
             self.sent.append(text)
             return True
 
@@ -141,7 +141,7 @@ class ServerSyncTest(unittest.IsolatedAsyncioTestCase):
         server._announcer = chat_sync.AnnounceCoalescer()
         server.ANNOUNCE_GAP_SECONDS = 0.01
 
-        async def post_bot(text, silent=True):
+        async def post_bot(text, silent=True, reply_to_id=None):
             self.sent.append(text)
             return True
 
