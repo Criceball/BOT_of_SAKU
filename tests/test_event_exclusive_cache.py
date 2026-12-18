@@ -15,20 +15,32 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class EventExclusiveTest(unittest.TestCase):
-    def test_quiz_blocks_other_events_until_reveal_ends(self):
+    def test_quiz_set_blocks_other_events_until_final_ranking_ends(self):
         s = Stage()
-        s.start_quiz(0, ITEMS, duration=60)
-        for start in (lambda: s.start_oogiri(10, ["お題"]),
-                      lambda: s.start_poll(10, "質問", ["a", "b"]),
-                      lambda: s.superchat("u", "a", "500", 10)):
-            with self.assertRaises(StageError):
-                start()
-        s.end_quiz(now=60)
-        # 正解表示中（12秒）も次のイベントは始めない（画面で重なるため）
+        now = 0
+        for question in range(7):
+            s.start_quiz(now, ITEMS, duration=60) if question == 0 else None
+            for start in (lambda: s.start_oogiri(now + 10, ["お題"]),
+                          lambda: s.start_poll(now + 10, "質問", ["a", "b"]),
+                          lambda: s.superchat("u", "a", "500", now + 10)):
+                with self.assertRaises(StageError):
+                    start()
+            summary = s.finish_quiz_question(now + 60)
+            if question < 6:
+                self.assertFalse(summary["final"])
+                # 合間5秒（順位カード）も次のイベントは始めない
+                with self.assertRaises(StageError):
+                    s.start_oogiri(now + 63, ["お題"])
+                now += 65
+                self.assertIsNotNone(s.advance_quiz_set(now))
+            else:
+                self.assertTrue(summary["final"])
+        # 最終ランキング表示中も始めない。終われば始められる
         with self.assertRaises(StageError):
-            s.start_oogiri(65, ["お題"])
-        s.start_oogiri(73, ["お題"])
-        self.assertEqual(s.active_event(80), "oogiri")
+            s.start_oogiri(now + 65, ["お題"])
+        s.advance_quiz_set(now + 73)
+        s.start_oogiri(now + 73, ["お題"])
+        self.assertEqual(s.active_event(now + 80), "oogiri")
 
     def test_oogiri_poll_superchat_block_each_other(self):
         s = Stage()
@@ -51,12 +63,15 @@ class EventExclusiveTest(unittest.TestCase):
         s.start_quiz(50, ITEMS)
         self.assertEqual(s.active_event(55), "quiz")
 
-    def test_expired_event_does_not_block(self):
+    def test_stale_quiz_set_does_not_block_forever(self):
         s = Stage()
         s.start_quiz(0, ITEMS, duration=60)
-        # 終了処理が遅れていても、制限時間を過ぎていれば次を始められる
-        s.start_oogiri(61, ["お題"])
-        self.assertEqual(s.active_event(62), "oogiri")
+        # 制限時間を少し過ぎただけではセット中（進行タスクの終了処理待ち）
+        with self.assertRaises(StageError):
+            s.start_oogiri(61, ["お題"])
+        # 期限から猶予を大きく過ぎたら、止まったセットを片付けて次を始められる
+        s.start_oogiri(91, ["お題"])
+        self.assertEqual(s.active_event(92), "oogiri")
 
 
 class HistoryCacheTest(unittest.TestCase):

@@ -514,11 +514,11 @@ async def _bridge_post_reply(name: str, text: str, reply_discord_id: str, color=
     return sent.id
 
 
-async def _bridge_start_quiz(user_key=None) -> bool:
+async def _bridge_post_quiz_question(quiz) -> bool:
     channel = find_sync_channel()
     if channel is None:
         return False
-    await start_quiz(channel, starter_key=user_key)
+    await _post_quiz_question(channel, quiz)
     return True
 
 
@@ -548,7 +548,8 @@ def register_web_bridge() -> None:
     """サイト側に Discord への橋渡しを登録する（サイトの書き込みを同期チャンネルへ出すため）。"""
     _stage_server().register_discord_bridge(
         post_user=_bridge_post, post_bot=_bridge_post, post_reply=_bridge_post_reply,
-        start_quiz=_bridge_start_quiz, start_oogiri=_bridge_start_oogiri,
+        post_quiz_question=_bridge_post_quiz_question,
+        start_oogiri=_bridge_start_oogiri,
         finish_quiz=_bridge_finish_quiz, finish_oogiri=_bridge_finish_oogiri,
         resolve_member=_bridge_resolve_member, sync_guild_id=_bridge_sync_guild_id)
 
@@ -568,45 +569,39 @@ def _stage_later(coro) -> None:
     task.add_done_callback(stage_tasks.discard)
 
 
-async def start_quiz(channel, starter_key=None) -> None:
+async def _post_quiz_question(channel, quiz) -> None:
+    """7問セットの1問をDiscordへ出し、番号リアクションを付ける。"""
     global stage_quiz_message_id
-    from services.stage import parse_quiz_csv
     web_server = _stage_server()
-    items = parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
-    now = time.time()
-    quiz = web_server.stage_state.start_quiz(
-        now, items, participants=web_server.stage_state.participants(now, [starter_key]))
     lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
     sent = await channel.send(
-        f"クイズですよ〜！\n{quiz['q']}\n{lines}\n20秒以内に、番号のリアクションで答えてくださいね〜。全員が選んだらそこで終わりますよ〜。",
-        silent=_stage_server().discord_silent(), allowed_mentions=discord.AllowedMentions.none())
+        f"クイズですよ〜！第{quiz['question_no']}問／{quiz['total_questions']}問"
+        f"（最大{quiz['max_points']}点）\n{quiz['q']}\n{lines}\n"
+        "20秒以内に、番号のリアクションで答えてくださいね〜。"
+        "速く正解するほど点が高くなりますよ〜。全員が選んだらそこで終わりますよ〜。",
+        silent=web_server.discord_silent(),
+        allowed_mentions=discord.AllowedMentions.none())
     stage_quiz_message_id = sent.id
+    web_server.note_own_post(sent.id)
     for emoji in NUMBER_EMOJIS:
         await sent.add_reaction(emoji)
-    spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
-    web_server.bot_say(f"クイズですよ〜。{quiz['q']} {spoken}")
-    # サイトで quiz.mp4 を流し、問題と4択を重ねて出す（正解は送らない）
-    web_server.stage_event("quiz", "", {"on": True, **web_server.stage_state.quiz_view(time.time())})
-    _stage_later(_finish_quiz_later(channel, quiz["ends_at"] - time.time()))
+
+
+async def start_quiz(channel, starter_key=None) -> None:
+    """7問セットを開始する。進行（合間5秒・順位・最終ランキング）はサーバー側が持つ。"""
+    web_server = _stage_server()
+
+    async def post_question(quiz):
+        await _post_quiz_question(channel, quiz)
+
+    await web_server.start_quiz_from_web(starter_key, post_question=post_question)
 
 
 async def _finish_quiz_now(channel, reason: str = "time") -> bool:
-    """クイズを終わらせて、結果を Discord とサイトの両方に出す（二重発表はしない）。"""
+    """いまの1問を締める。結果と順位はサーバー側がサイトとDiscordへ出す。"""
     global stage_quiz_message_id
-    web_server = _stage_server()
-    quiz = web_server.stage_state.end_quiz(time.time())
     stage_quiz_message_id = None
-    if not quiz:
-        return False
-    web_server.stage_event("quiz", "", web_server.quiz_finish_meta(quiz, reason))
-    await _stage_post(channel, await web_server.quiz_finish_text(quiz, reason))
-    return True
-
-
-async def _finish_quiz_later(channel, delay: float) -> None:
-    await asyncio.sleep(max(delay, 0))
-    if _stage_server().stage_state.quiz:   # 全員選択で既に終わっていたら何もしない
-        await _finish_quiz_now(channel, "time")
+    return await _stage_server().finish_quiz_now(reason)
 
 
 async def start_oogiri(channel, starter_key=None) -> None:
@@ -637,8 +632,11 @@ async def _finish_oogiri_now(channel, reason: str = "time") -> bool:
     stage_oogiri_message_id = None
     if not oogiri:
         return False
-    web_server.stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"], "reason": reason})
-    await _stage_post(channel, await web_server.oogiri_finish_text(oogiri))
+    text = await web_server.oogiri_finish_text(oogiri)
+    web_server.note_oogiri_result(oogiri["prompt"], text)
+    web_server.stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"],
+                                          "reason": reason, "result_text": text})
+    await _stage_post(channel, text)
     return True
 
 
@@ -691,7 +689,7 @@ async def _stage_slash(interaction: discord.Interaction, start) -> None:
         await interaction.followup.send(str(e), ephemeral=True)
 
 
-@bot.tree.command(name="quiz", description="ITクイズを出しますよ〜（20秒・番号のリアクションで答えてくださいね）")
+@bot.tree.command(name="quiz", description="クイズ7問セットを出しますよ〜（各20秒・速く正解するほど高得点です）")
 async def quiz_command(interaction: discord.Interaction):
     await _stage_slash(interaction, start_quiz)
 
@@ -728,8 +726,8 @@ async def scoin_command(interaction: discord.Interaction):
     for entry in scoin.ledger.history(interaction.user.id, 5):
         sign = "+" if entry["delta"] > 0 else ""
         lines.append(f"- {entry['label']} {sign}{entry['delta']} S（残高 {entry['balance']} S）")
-    lines.append("稼ぎ方：クイズ正解30S・大喜利入賞50S・投票5Sなど。"
-                 "サイトの＋メニュー「S-coin」から賭けやスパチャもできますよ〜。")
+    lines.append("稼ぎ方：クイズ7問セットの総合スコアがそのままS-coinになります。大喜利入賞50S・投票5Sなど。"
+                 "サイトの＋メニュー「S-coin」から残高やスパチャも見られますよ〜。")
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 

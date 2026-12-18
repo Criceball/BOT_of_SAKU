@@ -22,6 +22,14 @@ def quiz_with(answers):
     return s, s.end_quiz(9)
 
 
+def quiz_summary_with(answers, reason="all"):
+    s = Stage()
+    s.start_quiz(0, ITEMS, participants={a[0] for a in answers})
+    for key, name, index, at in answers:
+        s.answer_quiz(key, name, index, at)
+    return s, s.finish_quiz_question(9, reason)
+
+
 class MenuTest(unittest.TestCase):
     def test_no_image_pick_button(self):
         self.assertNotIn(">画像を選ぶ<", INDEX)
@@ -91,27 +99,27 @@ class QuizChoicesTest(unittest.TestCase):
 class QuizTextTest(unittest.TestCase):
     def result_text(self, answers, reason):
         from web_talk import server
-        _s, quiz = quiz_with(answers)
-        return server.quiz_result_text(quiz, reason)
+        _s, summary = quiz_summary_with(answers, reason)
+        return server.quiz_result_text(summary["quiz"], reason, summary)
 
     def test_timeout_phrase_only_when_nobody_answered(self):
         text = self.result_text([], "time")
-        self.assertTrue(text.startswith("時間切れですね〜。正解は"))
+        self.assertTrue(text.startswith("時間切れですね〜。第1問／7問、正解は"))
 
     def test_no_timeout_phrase_when_someone_answered(self):
         text = self.result_text([("u1", "a", 1, 1)], "time")
         self.assertNotIn("時間切れ", text)
-        self.assertTrue(text.startswith("正解は"))
+        self.assertTrue(text.startswith("第1問／7問、正解は"))
 
     def test_all_answered_is_plain_announcement(self):
         text = self.result_text([("u1", "a", 1, 1)], "all")
         self.assertNotIn("時間切れ", text)
-        self.assertTrue(text.startswith("正解は"))
+        self.assertTrue(text.startswith("第1問／7問、正解は"))
 
     def test_finish_meta_has_choices_not_counts(self):
         from web_talk import server
-        _s, quiz = quiz_with([("u1", "a", 1, 1)])
-        meta = server.quiz_finish_meta(quiz, "all")
+        _s, summary = quiz_summary_with([("u1", "a", 1, 1)])
+        meta = server.quiz_finish_meta(summary)
         self.assertEqual([c["name"] for c in meta["choices"][1]], ["a"])
         for key in ("counts", "answered", "total"):
             self.assertNotIn(key, meta)
