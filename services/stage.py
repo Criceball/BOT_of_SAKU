@@ -44,6 +44,7 @@ QUIZ_SET_QUESTIONS = 7         # ミリオネア要素として1セット7問
 QUIZ_MAX_POINTS = 50           # 通常問題の最大ポイント（Kahoot式の速さ計算）
 QUIZ_FINAL_MAX_POINTS = 100    # 最後の問題だけ最大ポイントを倍にする
 QUIZ_INTERMISSION_SECONDS = 5  # 各問の終了から次の問題まで（順位カードを見せる）
+QUIZ_RANKING_LIMIT = 4         # 順位カード・最終ランキングで表示するのは4位まで
 QUIZ_STALE_GRACE_SECONDS = 30  # 進行タスクが止まっても、期限からこれだけ過ぎたら片付ける
 OOGIRI_SECONDS = 120           # 大喜利の制限時間（全員が答えたら、この前でも終わる）
 PRESENCE_TTL_SECONDS = 20      # この秒数以内にサイトを見ていた人を「舞台にいる人」とみなす
@@ -571,13 +572,21 @@ class Stage:
         return self._start_quiz_question(now)
 
     def quiz_scoreboard_view(self, now):
-        """順位カードの表示内容（合間と最終ランキング。途中参加者にも出す）。"""
+        """順位カードの表示内容（合間と最終ランキング。途中参加者にも出す）。
+
+        表示は4位まで。画面用データなので利用者キー（Discord ID等）は出さない。
+        自分の順位が5位以下でも行は足さない（全員へ同じ内容を配るため。
+        人数だけ total_players で伝える）。
+        """
         board = self.quiz_scoreboard
         if not board or now >= board["until"]:
             return None
+        ranking = [{k: v for k, v in row.items() if k != "user_key"}
+                   for row in board["ranking"][:QUIZ_RANKING_LIMIT]]
         return {"set_id": board["set_id"], "question_no": board["question_no"],
                 "total_questions": board["total_questions"],
-                "final": board["final"], "ranking": board["ranking"],
+                "final": board["final"], "ranking": ranking,
+                "total_players": len(board["ranking"]),
                 "ends_in": round(max(0.0, board["until"] - now), 1)}
 
     def end_quiz(self, now=None):

@@ -919,9 +919,9 @@
     return headers;
   }
   // 通信が止まっても返事が止まらないように、30秒で打ち切る。止めるボタンでも中断できる。
-  async function post(url, body, signal) {
+  async function post(url, body, signal, timeoutMs = 30000) {
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 30000);
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
     if (signal) signal.addEventListener('abort', () => ctl.abort());
     try {
       return await fetch(url, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body), signal: ctl.signal });
@@ -1541,6 +1541,12 @@
   }
   let lastChatPlaceholder = '';
   function updateStage(stage) {
+    // 表示で例外が出てもポーリング全体を止めない（固まったように見えるため）。
+    // エラーはサーバーログへ送り、次のポーリングで取り直す
+    try { updateStageInner(stage); }
+    catch (err) { reportClientError(`updateStage: ${err && err.message}`, 'stage'); }
+  }
+  function updateStageInner(stage) {
     if (!stage) return;
     updateGauge(stage.gauge);
     if (stage.idle && stage.idle.name) {
@@ -1777,14 +1783,17 @@
     quizScoreboardView = board;
     const box = $('quizScoreboard'), rows = $('quizScoreRows');
     $('quizScoreTitle').textContent = board.final ? '最終ランキング' : '現在の順位';
-    $('quizScoreSub').textContent = board.final
+    // 表示は4位まで。5位以下がいても自分の行は足さず、人数だけ添える
+    const more = (board.total_players || board.ranking.length) > 4
+      ? `・全${board.total_players}人中4位まで` : '';
+    $('quizScoreSub').textContent = (board.final
       ? '総合スコアがそのままS-coinになりますよ〜'
-      : `第${board.question_no}問／${board.total_questions}問 終了・次へ進みますよ〜`;
+      : `第${board.question_no}問／${board.total_questions}問 終了・次へ進みますよ〜`) + more;
     // 既存カードの位置を覚えてから並び替え、差分だけ transform で滑らせる（FLIP）
     const before = new Map();
     [...rows.children].forEach(el => before.set(el.dataset.playerId, el.getBoundingClientRect().top));
     const existing = new Map([...rows.children].map(el => [el.dataset.playerId, el]));
-    const next = board.ranking.slice(0, 8).map((row, i) => {
+    const next = board.ranking.slice(0, 4).map((row, i) => {
       let el = existing.get(row.player_id);
       if (!el) {
         el = document.createElement('div');
@@ -1866,7 +1875,8 @@
       clearTimeout(quizScoreTimer);
       const board = { set_id: meta.set_id, question_no: meta.question_no,
                       total_questions: meta.total_questions, final: meta.final,
-                      ranking: meta.ranking || [] };
+                      ranking: meta.ranking || [],
+                      total_players: meta.total_players };
       // 各問：正解表示のあと順位カードを出し、合計5秒で次問へ。
       // 最終問：正解表示のあと最終ランキングを長めに見せる。
       const revealMs = meta.final ? 2500 : 1800;
@@ -1992,6 +2002,10 @@
     scTimer = setTimeout(() => card.classList.remove('on'), 9000);
   }
   function handleStageEvent(e) {
+    try { handleStageEventInner(e); }
+    catch (err) { reportClientError(`handleStageEvent: ${err && err.message}`, 'stage'); }
+  }
+  function handleStageEventInner(e) {
     const meta = e.meta || {};
     if (typeof meta.gauge === 'number') updateGauge(meta.gauge);
     if (e.kind === 'quiz') {   // クイズの開始・終了（問題と4択を映像に重ね、正解は光らせる）
@@ -2071,6 +2085,9 @@
     // キーボードの開閉で resize/scroll が連続するので、描画のタイミングにまとめて高さを入れる
     requestAnimationFrame(() => {
       fitQueued = false;
+      // キーボードが出ている間は入力欄の下余白を詰める（通常時は少し上げる）
+      const keyboardOpen = vv.height < window.innerHeight - 120;
+      $('chatPanel').classList.toggle('keyboard-open', keyboardOpen);
       // 切り捨てると画面下端に1px弱の隙間ができ、白い線に見えるので切り上げる
       const h = Math.ceil(vv.height);
       if (h === lastAppHeight) return;   // 変わっていないときは style を触らない
@@ -2302,7 +2319,9 @@
   }
   async function stageAction(body) {
     try {
-      const r = await post('api/stage/action', { name: betaName, ...body });
+      // 舞台操作は短めに打ち切る（クイズ開始がDiscord投稿待ちで固まらないように。
+      // サーバー側もDiscord出題を後ろに回してすぐ返す）
+      const r = await post('api/stage/action', { name: betaName, ...body }, null, 12000);
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { statusEl.textContent = j.error || 'できませんでした'; showToast(j.error || 'できませんでした'); }
       if (j.chat) renderChatEntry(j.chat);
@@ -3019,7 +3038,7 @@
     cpCtx.textAlign = 'center'; cpCtx.textBaseline = 'middle';
     cpCtx.fillStyle = '#ffd75e'; cpCtx.font = '800 34px sans-serif';
     cpCtx.fillText(board.final ? '最終ランキング' : '現在の順位', CP_W / 2, 52);
-    const rows = (board.ranking || []).slice(0, 8);
+    const rows = (board.ranking || []).slice(0, 4);
     const rowH = Math.min(58, (CP_H - 110) / Math.max(rows.length, 1));
     rows.forEach((row, i) => {
       const y = 92 + i * rowH, x = CP_W * 0.14, w = CP_W * 0.72;
