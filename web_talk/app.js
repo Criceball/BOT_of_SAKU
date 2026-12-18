@@ -97,6 +97,11 @@
     if (!window.JSZip) await loadScript('vendor/jszip.min.js');
     return window.JSZip;
   }
+  // 開く処理と競合しないよう、急がない先読みは画面が出て落ち着いてから行う
+  function deferIdle(fn, timeout = 4000) {
+    if (window.requestIdleCallback) requestIdleCallback(fn, { timeout });
+    else setTimeout(fn, 1500);
+  }
   async function ensureDanmakuLib() {
     if (!window.Danmaku) await loadScript('vendor/danmaku.canvas.min.js');
     return window.Danmaku;
@@ -321,7 +326,7 @@
     } catch (_) {}
     // 相づち・身元の確認で入室を待たせない（通信が止まると参加ボタンが
     // 無反応に見えるため）。身元が後から分かったら名前だけ合わせる。
-    loadFiller();
+    deferIdle(loadFiller);   // 相づち音声の先読みで入室を重くしない
     fetchTimeout('api/auth/me', { headers: authHeaders() }, 8000)
       .then(async me => {
         if (!me.ok) return;
@@ -346,7 +351,7 @@
       setBeta(true, savedName || undefined);   // 前回の続き。名前の聞き直しはしない
     } else if (voiceOn) beginListening();   // 声入力は、入ったら自動で聞き始める
     loadPackageFromServer();   // パッケージ読み込みで画面を待たせない（後ろで読む）
-    loadQuizUrl();   // quiz.mp4も先に取っておく（クイズ開始で背景が遅れないように）
+    deferIdle(loadQuizUrl);   // quiz.mp4の先読みは入室直後の通信と競合させない
   }
   $('join-btn').onclick = async () => {
     $('join-btn').disabled = true;
@@ -1331,7 +1336,7 @@
     betaQueue.length = 0;
     if (!speaking) showIdle();   // 待機の動画は、β版のときだけ
     if (on) {
-      loadQuizUrl();   // クイズ開始ですぐ司会者姿にできるよう、先に取っておく
+      deferIdle(loadQuizUrl);   // quiz.mp4の先読みは画面表示と競合させない
       lastSeen = -1; stageSince = -1; noteBetaActivity();
       restoreChatCache();   // 直近のチャットはキャッシュからすぐ出し、差分だけ取る
       // 入室をサーバーへ知らせ、入室挨拶をチャットに出す（本人の画面にも届く）。
@@ -1593,8 +1598,14 @@
   let commentManager = null, commentManagerTried = false;
   function ensureCommentManager() {
     if (commentManager || commentManagerTried) return commentManager;
+    if (typeof CommentManager === 'undefined') {
+      // 弾幕ライブラリは初期ロードせず、最初のコメントで読み込む。
+      // 読めるまでは自前の流し方で出す（コメント自体は止めない）。
+      loadScript('vendor/CommentCoreLibrary.min.js')
+        .then(() => ensureCommentManager()).catch(() => { commentManagerTried = true; });
+      return null;
+    }
     commentManagerTried = true;
-    if (typeof CommentManager === 'undefined') return null;
     try {
       commentManager = new CommentManager($('commentStage'));
       commentManager.init();
@@ -1656,34 +1667,23 @@
   // millionaire-js の音源。React本体は組み込まず、上流コンポーネント
   // （QuestionContainer / AnswerBtn / BestScoreTable）の構造と音の
   // タイミングだけを、この画面のHTML/CSS/JSへ変換して使っている。
-  // 音源は最初に鳴らす時まで読み込まない（初期ロードを重くしない）。
+  // 音源は鳴らすものだけを読み込む（初期ロードとクイズ開始を重くしない）。
   const QUIZ_SOUND_NAMES = ['start', 'select', 'correct', 'wrong', 'scoreboard', 'final'];
   let quizSoundOn = loadSwitch('quizSoundOn', true);
   const quizSoundPlayers = new Map();
-  let quizSoundsPromise = null;
-  function loadQuizSounds() {
-    if (window.MILLIONAIRE_SOUNDS) return Promise.resolve(window.MILLIONAIRE_SOUNDS);
-    if (!quizSoundsPromise) {
-      quizSoundsPromise = new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = 'vendor/millionaire-sounds.js';
-        script.onload = () => resolve(window.MILLIONAIRE_SOUNDS || {});
-        script.onerror = reject;
-        document.head.appendChild(script);
-      }).catch(() => ({}));   // 読めなくてもクイズ進行は止めない
-    }
-    return quizSoundsPromise;
-  }
   function stopQuizSounds() {
     for (const audio of quizSoundPlayers.values()) audio.pause();
   }
   async function playQuizSound(name) {
+    // 音源は1つずつのファイルに分け、鳴らすものだけ読み込む（全部入り
+    // 約1.2MBのダウンロードと解析でクイズ開始が固まらないように）。
     if (!quizSoundOn || !QUIZ_SOUND_NAMES.includes(name)) return;
-    const sounds = await loadQuizSounds();
-    if (!quizSoundOn || !sounds[name]) return;
     let audio = quizSoundPlayers.get(name);
     if (!audio) {
-      audio = new Audio(sounds[name]);
+      try { await loadScript(`vendor/millionaire-sound-${name}.js`); } catch (_) { return; }
+      const src = (window.MILLIONAIRE_SOUNDS || {})[name];
+      if (!quizSoundOn || !src) return;
+      audio = new Audio(src);
       audio.volume = 0.55;
       quizSoundPlayers.set(name, audio);
     }
