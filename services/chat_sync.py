@@ -148,21 +148,76 @@ def format_bot_post(name, text):
     return f"{clean_name(name)}：{clean_text(text)}"
 
 
-def webhook_payload(name, text, avatar_url=None):
-    """Webhook 投稿のペイロード。メンションは一切飛ばさない。"""
+def webhook_payload(name, text, avatar_url=None, color=None):
+    """Webhook 投稿のペイロード。メンションは一切飛ばさない。
+
+    Discord の Webhook はサーバーのメンバーではないので、表示名に
+    役職色を付ける仕様がない（username / avatar_url の上書きだけ）。
+    代わりに役職色が分かるときは、本文をその色の縦バー付き埋め込みで
+    出して、誰の発言か色で分かるようにする。色が無ければ通常投稿。
+    """
     username = clean_name(name)
     if username.lower() in _RESERVED_NAMES:
         username = f"{username}（Web）"
     payload = {
-        "content": clean_text(text, 2000),
         "username": username[:80],
         "allowed_mentions": {"parse": []},
         "flags": 4096,   # SUPPRESS_NOTIFICATIONS: 通知（プッシュ・デスクトップ）を出さない
     }
+    role_color = safe_color(color)
+    if role_color:
+        payload["embeds"] = [{"description": clean_text(text, 2000),
+                              "color": int(role_color[1:], 16)}]
+    else:
+        payload["content"] = clean_text(text, 2000)
     avatar = safe_avatar_url(avatar_url)
     if avatar:
         payload["avatar_url"] = avatar
     return payload
+
+
+def embed_text(embeds):
+    """埋め込みの description を本文として読む（色バー付き投稿の履歴再現用）。"""
+    for embed in embeds or []:
+        description = getattr(embed, "description", None)
+        if description is None and isinstance(embed, dict):
+            description = embed.get("description")
+        if str(description or "").strip():
+            return str(description).strip()
+    return ""
+
+
+class AnnounceCoalescer:
+    """櫻井の Discord 投稿が連続しないよう、短時間の分を1件にまとめる判定。
+
+    add() で溜め、flush() でまとめた本文を返す。同じ文の二重投稿は
+    dedupe_seconds 以内なら捨てる（経路が重なっても並ばない）。
+    時刻は呼び出し側が渡すので単体でテストできる。
+    """
+
+    def __init__(self, dedupe_seconds=15.0):
+        self.dedupe_seconds = dedupe_seconds
+        self.pending = []
+        self.last_text = ""
+        self.last_at = 0.0
+
+    def add(self, text, now):
+        text = str(text or "").strip()
+        if not text or text in self.pending:
+            return False
+        if text == self.last_text and now - self.last_at < self.dedupe_seconds:
+            return False
+        self.pending.append(text)
+        return True
+
+    def flush(self, now):
+        if not self.pending:
+            return None
+        text = "\n".join(self.pending)[:2000]
+        self.pending = []
+        self.last_text = text
+        self.last_at = now
+        return text
 
 
 _VOTE_RE = re.compile(r"^[!！]投票[\s　]+(.+)$", re.S)

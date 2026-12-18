@@ -267,6 +267,22 @@
   .chatText { font-size: calc(var(--cu)*15.8); letter-spacing: -.03em; line-height: calc(var(--cu)*23.3); margin-top: calc(var(--cu)*1.5);
     word-break: break-word; color: #fff; white-space: pre-wrap; }
   .chatText .punc { letter-spacing: -.105em; }
+  .chatLink { color: #00a8fc; text-decoration: none; word-break: break-all; }
+  .chatLink:hover { text-decoration: underline; }
+  /* リンクプレビュー（Discordの埋め込みカード寄せ） */
+  .linkCard { display: block; margin-top: calc(var(--cu)*8); max-width: calc(var(--cu)*432);
+    background: #2b2d31; border-left: calc(var(--cu)*4) solid #1e1f22;
+    border-radius: calc(var(--cu)*4); padding: calc(var(--cu)*8) calc(var(--cu)*12) calc(var(--cu)*12);
+    text-decoration: none; box-sizing: border-box; }
+  .linkSite { color: #b5bac1; font-size: calc(var(--cu)*12); font-weight: 600;
+    margin-top: calc(var(--cu)*4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .linkTitle { color: #00a8fc; font-size: calc(var(--cu)*15); font-weight: 700; line-height: 1.35;
+    margin-top: calc(var(--cu)*4); word-break: break-word; }
+  .linkDesc { color: #dbdee1; font-size: calc(var(--cu)*13.5); line-height: 1.4;
+    margin-top: calc(var(--cu)*6); word-break: break-word;
+    display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+  .linkImg { display: block; width: 100%; max-height: calc(var(--cu)*220); object-fit: cover;
+    border-radius: calc(var(--cu)*4); margin-top: calc(var(--cu)*10); }
   /* --below-chat は入力中表示・絵文字パネルの高さ（app.js が入れる）。↓と＋メニューが入力欄の上に付いてくる */
   #chatDown { position: absolute; right: calc(var(--cu)*15); bottom: calc(var(--cu)*72 + var(--below-chat, 0px) + env(safe-area-inset-bottom));
     width: calc(var(--cu)*37); height: calc(var(--cu)*37); border-radius: calc(var(--cu)*7); background: #252429; color: #adacb2; border: 0;
