@@ -24,7 +24,7 @@
 
     get_balance(user_id)                    # 残高照会（口座が無ければ None）
     exchange_debit(user_id, amount, exchange_id, now, detail="")
-    exchange_credit(user_id, amount, exchange_id, now, detail="")
+    exchange_credit(user_id, name, amount, exchange_id, now, detail="")
     history(user_id, limit=20)              # 増減履歴（新しい順）
 
 exchange_id は換金1件ごとに一意なIDを相手と共有し、再送されても
@@ -89,13 +89,31 @@ REASON_LABELS = {
 }
 
 HISTORY_LIMIT = 50         # 口座ごとに保持する履歴の件数
-PROCESSED_LIMIT = 300      # 口座ごとに保持する冪等キーの件数
+# 冪等キーは件数ではなく期間で残す。再送は数分〜数時間以内に来るので、
+# 30日あれば足りる（件数で捨てると古いキーが消え、同じ報酬が二重に付く）。
+PROCESSED_KEEP_SECONDS = 30 * 86400
 _USERS_KEY = "scoin:users"
 _ACCT_PREFIX = "scoin:acct:"
+LOADING_MESSAGE = ("S-coinの保存分を読み込み中です（まだ変更できません）。"
+                   "少し待ってからもう一度送ってくださいね〜")
+RETRY_SECONDS = 30         # 保存に失敗したら、この秒数後にまとめて書き直す
 
 
 class ScoinError(ValueError):
     """そのまま利用者に見せてよいエラー（残高不足など）。"""
+
+
+def whole_amount(value) -> int:
+    """金額を整数にする。小数（50.9）・Infinity・NaN・真偽値は ScoinError。"""
+    if isinstance(value, bool):
+        raise ScoinError("金額は数字で送ってくださいね〜")
+    try:
+        number = float(value)
+        if not number.is_integer():
+            raise ValueError
+        return int(number)
+    except (TypeError, ValueError, OverflowError):
+        raise ScoinError("金額は数字で送ってくださいね〜") from None
 
 
 def day_of(now: float) -> str:
@@ -115,7 +133,7 @@ def discord_user_id(user_key) -> str | None:
 
 
 class _Account:
-    __slots__ = ("user_id", "name", "balance", "history", "daily",
+    __slots__ = ("user_id", "name", "balance", "history", "daily", "welcomed",
                  "processed", "pending_bets", "last_credit_at")
 
     def __init__(self, user_id: str, name: str = ""):
@@ -124,7 +142,9 @@ class _Account:
         self.balance = 0
         self.history: list[dict] = []          # 古い順
         self.daily: dict[str, dict[str, int]] = {}   # 日付 -> 分類 -> 稼いだ額
-        self.processed: list[str] = []         # 冪等キー（古い順）
+        # 初回ボーナスを付与済みか。冪等キーの期限切れに左右されないよう口座に持つ
+        self.welcomed = False
+        self.processed: dict[str, float] = {}  # 冪等キー -> 記録時刻（古い順）
         self.pending_bets: dict[str, dict] = {}  # 旧仕様の未確定分（読み込み時に返金して消す）
         self.last_credit_at: dict[str, float] = {}  # 理由 -> 最後に稼いだ時刻
 
@@ -132,7 +152,8 @@ class _Account:
         return json.dumps({
             "name": self.name, "balance": self.balance,
             "history": self.history[-HISTORY_LIMIT:],
-            "daily": self.daily, "processed": self.processed[-PROCESSED_LIMIT:],
+            "daily": self.daily, "welcomed": self.welcomed,
+            "processed": self.processed,
             "pending_bets": self.pending_bets,
             "last_credit_at": self.last_credit_at,
         }, ensure_ascii=False)
@@ -145,7 +166,19 @@ class _Account:
         acct.history = list(data.get("history") or [])[-HISTORY_LIMIT:]
         acct.daily = {str(k): {str(c): int(v) for c, v in (cats or {}).items()}
                       for k, cats in (data.get("daily") or {}).items()}
-        acct.processed = [str(k) for k in (data.get("processed") or [])][-PROCESSED_LIMIT:]
+        raw_processed = data.get("processed") or {}
+        if isinstance(raw_processed, list):
+            # 旧形式（件数の上限で切っていた時代）。期限は読み込み時点から数える。
+            # 初回分の記録が残っていれば付与済み。件数が上限に達していた口座は
+            # 初回分の記録が消えた可能性があるので、付与済みとみなす。
+            now = time.time()
+            acct.processed = {str(k): now for k in raw_processed}
+            acct.welcomed = (f"welcome:{user_id}" in acct.processed
+                             or len(raw_processed) >= 300
+                             or any(h.get("reason") == "welcome" for h in acct.history))
+        else:
+            acct.processed = {str(k): float(v) for k, v in raw_processed.items()}
+            acct.welcomed = bool(data.get("welcomed"))
         acct.pending_bets = {str(k): dict(v) for k, v in (data.get("pending_bets") or {}).items()}
         acct.last_credit_at = {str(k): float(v) for k, v in (data.get("last_credit_at") or {}).items()}
         return acct
@@ -164,6 +197,9 @@ class ScoinLedger:
         self._loaded = False
         self._load_failed = False
         self._load_tried_at = 0.0
+        self._load_lock: asyncio.Lock | None = None
+        self._dirty: set[str] = set()      # 保存に失敗して、まだ書けていない口座
+        self._retry_task = None
         self._persist_tasks: set = set()
 
     # ---- 保存（Upstash） ----
@@ -196,6 +232,15 @@ class ScoinLedger:
         """
         if self._loaded or not self.persistent():
             return
+        # 読込中に来た呼び出しは、読み終わるまで待つ。空のまま口座を作ると保存分を上書きする。
+        if self._load_lock is None:
+            self._load_lock = asyncio.Lock()
+        async with self._load_lock:
+            await self._load_once()
+
+    async def _load_once(self) -> None:
+        if self._loaded:
+            return
         if time.time() - self._load_tried_at < 60:
             return   # 読めないときは1分に1回までしか再試行しない（ポーリングで叩かない）
         self._load_tried_at = time.time()
@@ -211,7 +256,7 @@ class ScoinLedger:
             self._load_failed = False
         except Exception as e:
             self._load_failed = True
-            log.warning("S-coin の保存分を読めませんでした（メモリで続けます）: %s", e)
+            log.warning("S-coin の保存分を読めませんでした（変更は止めて再試行します）: %s", e)
             return
         now = time.time()
         for acct in list(self.accounts.values()):
@@ -230,23 +275,57 @@ class ScoinLedger:
         task.add_done_callback(self._persist_tasks.discard)
 
     async def persist(self, user_id: str) -> bool:
-        """1口座分を Upstash へ書く。失敗してもメモリの値は残す。"""
-        acct = self.accounts.get(str(user_id))
-        if acct is None or not self.persistent():
+        """変更のあった口座を Upstash へ書く。失敗してもメモリの値は残す。
+
+        読込前は書かない（保存分を空の状態で上書きしないため）。失敗した口座は
+        保留に残し、次の保存のときにまとめて書き直す（保存が無いときは
+        RETRY_SECONDS 後に1回だけ再試行する）。
+        """
+        if not self.persistent() or not self.loaded:
             return False
+        if self.accounts.get(str(user_id)) is not None:
+            self._dirty.add(str(user_id))
+        if not self._dirty:
+            return False
+        # 保留は一度空にしてから送る（送信中に来た変更は新しい保留へ入る）
+        batch, self._dirty = self._dirty, set()
+        commands = []
+        for uid in sorted(batch):
+            acct = self.accounts.get(uid)
+            if acct is not None:
+                commands += [["SADD", _USERS_KEY, uid],
+                             ["SET", _ACCT_PREFIX + uid, acct.to_json()]]
         try:
-            await self._run([
-                ["SADD", _USERS_KEY, acct.user_id],
-                ["SET", _ACCT_PREFIX + acct.user_id, acct.to_json()],
-            ])
+            if commands:
+                await self._run(commands)
             return True
         except Exception as e:
-            log.warning("S-coin を保存できませんでした（メモリに残します）: %s", e)
+            self._dirty |= batch
+            self._schedule_retry()
+            log.warning("S-coin を保存できませんでした（次の保存で書き直します）: %s", e)
             return False
+
+    def _schedule_retry(self) -> None:
+        if self._retry_task is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._retry_task = loop.create_task(self._retry_later())
+
+    async def _retry_later(self) -> None:
+        await asyncio.sleep(RETRY_SECONDS)
+        self._retry_task = None
+        if self._dirty:
+            await self.persist(next(iter(self._dirty)))
 
     # ---- 口座 ----
     def _account(self, user_id, name: str = "") -> _Account:
         """口座だけ用意する（ボーナスは付けない。管理者調整・換金用）。"""
+        if not self.loaded:
+            # 保存分を読む前に口座を作ると、保存済みの残高を空で上書きしてしまう
+            raise ScoinError(LOADING_MESSAGE)
         uid = str(user_id)
         acct = self.accounts.get(uid)
         if acct is None:
@@ -259,7 +338,9 @@ class ScoinLedger:
     def ensure_account(self, user_id, name: str, now: float) -> _Account:
         """口座を用意する。初回だけ100S（デイリーはなし）。"""
         acct = self._account(user_id, name)
-        self._apply(acct, WELCOME_BONUS, "welcome", f"welcome:{acct.user_id}", now)
+        if not acct.welcomed:
+            self._apply(acct, WELCOME_BONUS, "welcome", f"welcome:{acct.user_id}", now)
+            acct.welcomed = True   # 冪等キーではなく口座の印で一度きりにする
         return acct
 
     def get_balance(self, user_id) -> int | None:
@@ -313,8 +394,10 @@ class ScoinLedger:
             raise ScoinError(
                 f"S-coinが足りませんね〜（残高 {acct.balance} S、必要 {-actual} S）")
         # 上限で0になった分も処理済みにして、同じ出来事で再加算しない
-        acct.processed.append(key)
-        del acct.processed[:-PROCESSED_LIMIT]
+        acct.processed[key] = now
+        # 挿入順＝時刻順なので、期限切れは先頭から捨てる
+        while acct.processed and next(iter(acct.processed.values())) < now - PROCESSED_KEEP_SECONDS:
+            del acct.processed[next(iter(acct.processed))]
         if actual == 0:
             self._schedule_persist(acct.user_id)
             return {"applied": False, "duplicate": False, "capped": capped,
@@ -358,9 +441,9 @@ class ScoinLedger:
     def award(self, user_key, name: str, amount: int, reason: str,
               idempotency_key: str, now: float, *, cap_category: str,
               event_id: str | None = None, min_interval: float = 0) -> dict | None:
-        """イベント報酬。匿名（Discord IDなし）は口座が無いので None を返す。"""
+        """イベント報酬。匿名（Discord IDなし）や保存分の読込前は付けず None を返す。"""
         uid = discord_user_id(user_key)
-        if uid is None:
+        if uid is None or not self.loaded:
             return None
         return self.apply_delta(uid, name, amount, reason, idempotency_key, now,
                                 event_id=event_id, cap_category=cap_category,
@@ -382,10 +465,7 @@ class ScoinLedger:
         uid = discord_user_id(user_key)
         if uid is None:
             raise ScoinError("S-coinスパチャにはDiscordログインが必要ですよ〜")
-        try:
-            amount = int(amount)
-        except (TypeError, ValueError):
-            raise ScoinError("金額は数字で送ってくださいね〜") from None
+        amount = whole_amount(amount)
         if amount not in SUPERCHAT_AMOUNTS:
             raise ScoinError(
                 "S-coinスパチャは" + "／".join(f"{a} S" for a in SUPERCHAT_AMOUNTS)
@@ -395,7 +475,11 @@ class ScoinLedger:
 
     def admin_adjust(self, user_id, name: str, amount: int, reason_text: str,
                      admin_id, now: float, *, idempotency_key: str | None = None) -> dict:
-        """管理者の手動調整。理由は必須で、履歴に管理者IDと一緒に残る。"""
+        """管理者の手動調整。理由は必須で、履歴に残る。
+
+        履歴は口座の持ち主にも見えるので、管理者のDiscord IDは書かない
+        （監査用の保存先は今の台帳には無い。必要になったら別の記録に残す）。
+        """
         reason_text = str(reason_text or "").strip()
         if not reason_text:
             raise ScoinError("調整の理由を書いてくださいね〜")
@@ -405,7 +489,7 @@ class ScoinLedger:
         return self._apply(
             acct, int(amount), "admin_adjust",
             idempotency_key or f"admin:{uuid.uuid4().hex}", now,
-            detail=f"{reason_text}（管理者 {admin_id}）")
+            detail=reason_text)
 
     def exchange_debit(self, user_id, amount: int, exchange_id: str,
                        now: float, *, detail: str = "") -> dict:

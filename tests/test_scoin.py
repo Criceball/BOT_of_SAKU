@@ -7,6 +7,7 @@
 - サーバー連携：クイズ終了時の配布、投票報酬、S-coinスパチャ、パネル用API
 """
 
+import asyncio
 import json
 import os
 import time
@@ -161,8 +162,9 @@ class ExchangeAndAdminTest(unittest.TestCase):
         self.assertEqual(self.ledger.get_balance("111"), 150)
         entry = self.ledger.history("111")[0]
         self.assertEqual(entry["reason"], "admin_adjust")
-        self.assertIn("イベント景品", entry["detail"])
-        self.assertIn("999", entry["detail"])
+        self.assertEqual(entry["detail"], "イベント景品")
+        # 履歴は持ち主にも見えるので、管理者のIDは書かない（item 7）
+        self.assertNotIn("999", entry["detail"])
 
 
 class FakeUpstash:
@@ -196,6 +198,7 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         store = FakeUpstash()
         ledger = ScoinLedger(runner=store.run)
         self.assertTrue(ledger.persistent())
+        await ledger.ensure_loaded()
         ledger.ensure_account("111", "部員", NOW)
         # 旧仕様で未確定のまま保存されていた分を再現する（賭ける要素は廃止）
         acct = ledger.accounts["111"]
@@ -227,6 +230,147 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ledger.persistent())
             await ledger.ensure_loaded()   # 何も起きない
             self.assertTrue(ledger.loaded)
+
+
+class CountingUpstash(FakeUpstash):
+    """書き込みの回数を数え、down のときは全部失敗させる。"""
+
+    def __init__(self):
+        super().__init__()
+        self.down = False
+        self.writes = 0
+
+    async def run(self, commands):
+        self.writes += sum(1 for c in commands if c[0] in ("SADD", "SET"))
+        if self.down:
+            raise OSError("Upstash down")
+        return await super().run(commands)
+
+
+class LoadSafetyTest(unittest.IsolatedAsyncioTestCase):
+    async def seeded_store(self, balance=5000):
+        store = CountingUpstash()
+        writer = ScoinLedger(runner=store.run)
+        await writer.ensure_loaded()
+        writer.ensure_account("111", "部員", NOW)
+        writer.accounts["111"].balance = balance
+        await writer.persist("111")
+        store.writes = 0
+        return store
+
+    async def test_failed_load_refuses_create_and_save(self):
+        # item 1：読めなかったときに新規口座・保存をすると、保存済みの残高が上書きされる
+        store = await self.seeded_store()
+        store.down = True
+        ledger = ScoinLedger(runner=store.run)
+        await ledger.ensure_loaded()
+        self.assertFalse(ledger.loaded)
+        with self.assertRaises(ScoinError) as ctx:
+            ledger.ensure_account("111", "部員", NOW)
+        self.assertIn("読み込み中", str(ctx.exception))
+        with self.assertRaises(ScoinError):
+            ledger.ensure_account("222", "新人", NOW)
+        self.assertIsNone(ledger.award("discord:111", "部員", 30, "quiz_score",
+                                       "k", NOW, cap_category="quiz"))
+        self.assertFalse(await ledger.persist("111"))
+        self.assertEqual(ledger.accounts, {})
+        self.assertEqual(store.writes, 0)
+        # 復旧後に読み直すと、保存されていた5000Sがそのまま残っている
+        store.down = False
+        ledger._load_tried_at = 0
+        await ledger.ensure_loaded()
+        self.assertTrue(ledger.loaded)
+        self.assertEqual(ledger.get_balance("111"), 5000)
+
+    async def test_concurrent_first_use_waits_for_full_load(self):
+        # item 2：読込中の2人目が空の台帳で口座を作り、保存分を上書きしていた
+        store = await self.seeded_store()
+        gate = asyncio.Event()
+
+        async def slow_run(commands):
+            await gate.wait()
+            return await store.run(commands)
+
+        ledger = ScoinLedger(runner=slow_run)
+        first = asyncio.create_task(ledger.ensure_loaded())
+        await asyncio.sleep(0)
+
+        async def second():
+            await ledger.ensure_loaded()
+            return ledger.ensure_account("111", "部員", NOW).balance
+
+        second_task = asyncio.create_task(second())
+        await asyncio.sleep(0.01)
+        self.assertFalse(second_task.done())   # 読み終わるまで待つ
+        gate.set()
+        self.assertEqual(await second_task, 5000)
+        await first
+        self.assertEqual(ledger.get_balance("111"), 5000)
+
+    async def test_failed_save_is_retried_by_timer(self):
+        # item 6：保存に失敗した口座は、次の変更がなくても後で書き直す
+        store = CountingUpstash()
+        ledger = ScoinLedger(runner=store.run)
+        await ledger.ensure_loaded()
+        store.down = True
+        with mock.patch.object(scoin, "RETRY_SECONDS", 0.01):
+            ledger.ensure_account("111", "部員", NOW)   # 保存はここで失敗する
+            await asyncio.sleep(0.005)
+            self.assertIn("111", ledger._dirty)
+            store.down = False
+            await asyncio.sleep(0.1)
+        self.assertNotIn("111", ledger._dirty)
+        saved = json.loads(store.values["scoin:acct:111"])
+        self.assertEqual(saved["balance"], 100)
+        self.assertTrue(saved["welcomed"])
+
+
+class IdempotencyAndWelcomeTest(unittest.TestCase):
+    def setUp(self):
+        self.ledger = ScoinLedger()
+
+    def test_welcome_not_granted_again_after_many_events(self):
+        # item 3：冪等キーの件数上限で初回キーが消え、100Sが何度も付いていた
+        self.ledger.ensure_account("111", "部員", NOW)
+        for i in range(400):
+            self.ledger.apply_delta("111", "部員", 1, "reaction", f"r:{i}", NOW + i)
+        self.ledger.ensure_account("111", "部員", NOW + 1000)
+        self.assertEqual(self.ledger.get_balance("111"), 100 + 400)
+
+    def test_idempotency_key_survives_many_events_within_window(self):
+        self.ledger.ensure_account("111", "部員", NOW)
+        self.ledger.apply_delta("111", "部員", 10, "reaction", "early", NOW)
+        for i in range(400):
+            self.ledger.apply_delta("111", "部員", 1, "reaction", f"k{i}", NOW + i)
+        result = self.ledger.apply_delta("111", "部員", 10, "reaction", "early", NOW + 1000)
+        self.assertTrue(result["duplicate"])
+        self.assertEqual(self.ledger.get_balance("111"), 100 + 10 + 400)
+        # 30日を過ぎた冪等キーは捨てる
+        self.ledger.apply_delta("111", "部員", 1, "reaction", "late", NOW + 31 * DAY)
+        self.assertNotIn("early", self.ledger.accounts["111"].processed)
+
+    def test_legacy_saved_welcome_is_kept_as_granted(self):
+        raw = json.dumps({"name": "部員", "balance": 50, "processed": ["welcome:111"]})
+        self.ledger.accounts["111"] = scoin._Account.from_json("111", raw)
+        self.ledger.ensure_account("111", "部員", NOW)
+        self.assertEqual(self.ledger.get_balance("111"), 50)
+
+    def test_exchange_credit_docstring_matches_signature(self):
+        import inspect
+        params = list(inspect.signature(ScoinLedger.exchange_credit).parameters)[1:]
+        expected = ", ".join(p for p in params if p != "detail")
+        self.assertIn(f"exchange_credit({expected}", scoin.__doc__)
+        self.assertIn("name, amount", scoin.__doc__)
+
+
+class WholeAmountTest(unittest.TestCase):
+    def test_only_whole_numbers_are_accepted(self):
+        self.assertEqual(scoin.whole_amount(50), 50)
+        self.assertEqual(scoin.whole_amount("50"), 50)
+        self.assertEqual(scoin.whole_amount(50.0), 50)
+        for bad in (50.9, float("inf"), float("nan"), 10 ** 400, True, None, "abc"):
+            with self.assertRaises(ScoinError, msg=repr(bad)):
+                scoin.whole_amount(bad)
 
 
 try:
@@ -368,6 +512,27 @@ class ServerScoinTest(unittest.IsolatedAsyncioTestCase):
         body = body_of(response)
         self.assertEqual(body["superchat"]["unit"], "円")
         self.assertEqual(server.scoin.ledger.get_balance("111"), 50)
+
+
+    async def test_superchat_scoin_bad_amount_is_400_not_500(self):
+        # item 5：小数・Infinity は 500 ではなく 400 の JSON エラー
+        with mock.patch.object(server.action_limiter, "allow", return_value=True):
+            for bad in (50.9, float("inf"), "abc"):
+                response = await self.act({"action": "superchat_scoin", "amount": bad},
+                                          self.login_cookies())
+                self.assertEqual(response.status, 400, repr(bad))
+                self.assertIn("error", body_of(response))
+        self.assertIsNone(server.scoin.ledger.get_balance("111"))   # 残高は動いていない
+
+    async def test_scoin_me_while_loading_is_503_and_creates_nothing(self):
+        # item 1 の画面側：読込に失敗中は口座を作らず、待ってほしい旨を返す
+        store = CountingUpstash()
+        store.down = True
+        server.scoin.ledger = ScoinLedger(runner=store.run)
+        response = await self.act({"action": "scoin_me"}, self.login_cookies())
+        self.assertEqual(response.status, 503)
+        self.assertEqual(server.scoin.ledger.accounts, {})
+        self.assertEqual(store.writes, 0)
 
 
 class UiMarkupTest(unittest.TestCase):

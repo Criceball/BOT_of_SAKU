@@ -1107,7 +1107,10 @@ async def beta_join(request: web.Request) -> web.Response:
     await scoin.ledger.ensure_loaded()
     uid = scoin.discord_user_id(poster.user_key)
     if uid:
-        scoin.ledger.ensure_account(uid, poster.name, time.time())
+        try:
+            scoin.ledger.ensure_account(uid, poster.name, time.time())
+        except scoin.ScoinError:
+            pass   # 読込中は口座を作らない（挨拶はそのまま返す）
     return web.json_response({"ok": True, "greeting": greeting, "chat": chat,
                               "scoin": scoin_view(poster)})
 
@@ -2279,20 +2282,29 @@ async def _stage_action_scoin_me(poster: Poster, data: dict) -> web.Response:
     await scoin.ledger.ensure_loaded()
     uid = scoin.discord_user_id(poster.user_key)
     if uid:
-        scoin.ledger.ensure_account(uid, poster.name, time.time())
+        try:
+            scoin.ledger.ensure_account(uid, poster.name, time.time())
+        except scoin.ScoinError as e:
+            return json_error(str(e), 503)
     return web.json_response({"ok": True, "scoin": scoin_view(poster)})
 
 
 async def _stage_action_superchat_scoin(poster: Poster, data: dict) -> web.Response:
     """S-coinでスパチャする（10／50／100 S。従来の円スパチャはそのまま残す）。"""
     await scoin.ledger.ensure_loaded()
-    amount = int(data.get("amount") or 0)
+    try:
+        amount = scoin.whole_amount(data.get("amount"))
+    except scoin.ScoinError as e:
+        return json_error(str(e), 400)
     uid = scoin.discord_user_id(poster.user_key)
     if uid is None:
         return json_error("S-coinスパチャにはDiscordログインが必要ですよ〜", 409)
     # 先に残高と額だけ確かめ、カードが出せたら引き落とす
     # （イベント中・連投制限で弾かれたときにS-coinだけ減らないように）
-    balance = scoin.ledger.ensure_account(uid, poster.name, time.time()).balance
+    try:
+        balance = scoin.ledger.ensure_account(uid, poster.name, time.time()).balance
+    except scoin.ScoinError as e:
+        return json_error(str(e), 503)
     if amount not in scoin.SUPERCHAT_AMOUNTS:
         return json_error("S-coinスパチャは10／50／100 Sから選んでくださいね〜", 409)
     if balance < amount:
