@@ -10,11 +10,11 @@ import logging
 import os
 import re
 import secrets
-from datetime import datetime, timedelta, timezone
 
 from aiohttp import web
 
 from services import usage_store
+from services.common import today_jst
 
 log = logging.getLogger(__name__)
 
@@ -24,7 +24,6 @@ PAGE_TTL = 7 * 86400
 COUNT_TTL = 40 * 86400
 MEMORY_LIMIT = 200
 
-JST = timezone(timedelta(hours=9))
 _pages: dict[str, str] = {}
 _counts: dict[str, int] = {}
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,30}$")
@@ -35,7 +34,7 @@ class QuotaError(Exception):
 
 
 def _today() -> str:
-    return datetime.now(JST).strftime("%Y-%m-%d")
+    return today_jst()
 
 
 async def _incr(key: str, amount: int = 1) -> int:

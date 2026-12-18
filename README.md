@@ -158,7 +158,7 @@
 main.py          起動（ボットとウェブ画面を、同じプロセスで動かします）
 bot.py           Discord のコマンドと返信
 prompts.py       AIへの指示（性格・部活の情報）。persona.txt・club.txt は、非公開（Git に入れません）
-services/        外部との通信と保存（Groq・Gemini・Fish Audio の呼び出し、model_budget（モデルごとの上限）、deta_drive・deta_search（会話の記録）、code_store、usage_store、knowledge、converter、redact（伏せ字）、stage（舞台の遊びの状態））
+services/        外部との通信と保存（Groq・Gemini・Fish Audio の呼び出し、model_budget（モデルごとの上限）、deta_drive・deta_search（会話の記録）、code_store、usage_store、knowledge、converter、redact（伏せ字）、stage（舞台の遊びの状態）、common（日本時間など共通の部品）、model_chain（Groq のモデルチェーン））
 config/          返信の文章（messages.json）と、読み込み（messages.py）
 web_talk/        ウェブで話す画面（server.py と index.html）
 ```

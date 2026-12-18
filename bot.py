@@ -5,12 +5,14 @@ import random
 import re
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import discord
 
 from config.messages import get_list, get_msg
 from services import bot_drive, codegen, code_store, coding, knowledge, model_budget, topic as topic_service, usage_store, web_search
+from services.common import JST, today_jst
+from services.model_chain import bot_models
 from services.gemini import GeminiError
 from discord.ext import commands
 from dotenv import load_dotenv
@@ -52,21 +54,24 @@ FISH_REFERENCE_ID = os.getenv("FISH_REFERENCE_ID", "")
 # 音声生成のモデル。既定は無料枠の s3-pro-free（有料に切り替えるなら s3-pro）
 FISH_MODEL = os.getenv("FISH_MODEL", "s3-pro-free")
 
-# 会話に使うGroqのモデル。llama-3.3-70b-versatile は2026年8月に停止されたため、後継を既定にする
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")            # 普段の会話（軽くて安い）
-GROQ_DEEP_MODEL = os.getenv("GROQ_DEEP_MODEL", "openai/gpt-oss-120b")  # 「詳しく教えて」や /deep で使う（賢い）
-GROQ_SEARCH_MODEL = os.getenv("GROQ_SEARCH_MODEL", "openai/gpt-oss-20b")  # 調べ物（/search）で使う
-GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b")  # 上のモデルの1日・1分の上限に当たったときの予備
-# 上から順に試す。制限（429）に当たったら、次のモデルで答える
-NORMAL_CHAIN = [GROQ_MODEL, GROQ_FALLBACK_MODEL]
-DEEP_CHAIN = [GROQ_DEEP_MODEL, GROQ_MODEL, GROQ_FALLBACK_MODEL]
-SEARCH_CHAIN = [GROQ_SEARCH_MODEL, GROQ_FALLBACK_MODEL]
+# 会話に使うGroqのモデルとチェーン（上から順に試し、制限に当たったら次へ）。
+# 組み立てと既定値は services/model_chain.py にある（Web画面との使い分けもそちら）
+_models = bot_models()
+GROQ_MODEL = _models.model
+GROQ_DEEP_MODEL = _models.deep_model
+GROQ_SEARCH_MODEL = _models.search_model
+GROQ_FALLBACK_MODEL = _models.fallback_model
+NORMAL_CHAIN = _models.normal_chain
+DEEP_CHAIN = _models.deep_chain
+SEARCH_CHAIN = _models.search_chain
 # 調べ物は、ウェブ検索（browser_search）が使える gpt-oss だけで答える。普段の会話とは別に上限を数える
-SEARCH_MODELS = [m for m in SEARCH_CHAIN if m.startswith("openai/gpt-oss")]
+SEARCH_MODELS = _models.search_models
 SEARCH_KEYS = [m + model_budget.SEARCH_SUFFIX for m in SEARCH_MODELS]
 SEARCH_LIMIT_MESSAGE = "今日は、調べ物の上限に達しました。明日また調べられますよ〜"
-# メンションでの会話で、チャンネルごとに保持するメッセージ数の上限
-HISTORY_LIMIT = 3
+# メンションでの会話で、チャンネルごとに保持するメッセージ数の上限。
+# 以前は下の SYNC_HISTORY_LIMIT と同名（HISTORY_LIMIT）で上書きされ、
+# こちらの上限が意図した3件ではなく80件になっていた（トークン消費に直結）
+MENTION_HISTORY_LIMIT = 3
 # 履歴の返答1件あたりの文字数上限（入力トークンを抑えて、Groqの1分・1日の上限を守るため）
 HISTORY_CHAR_LIMIT = 300
 # 返答の最大トークン数（長すぎる返答で上限を使い切らないため）
@@ -83,7 +88,6 @@ MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_UPLOAD_FILES = 10
 # 1人1日の会話回数（メンションの会話と /talk の合計）。日付は日本時間で切り替える
 DAILY_LIMIT_PER_USER = 20
-JST = timezone(timedelta(hours=9))
 QUOTA_MESSAGE = get_msg("quota_reached", limit=DAILY_LIMIT_PER_USER)
 
 # 各クライアントの初期化
@@ -98,7 +102,7 @@ intents.reactions = True   # 同期チャンネルのリアクションをサイ
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # チャンネルごとの会話履歴（メンションでの会話用）
-chat_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY_LIMIT))
+chat_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=MENTION_HISTORY_LIMIT))
 MENTION_PATTERN = re.compile(r"<@!?\d+>")
 # 利用回数の記録（ユーザーID, 日付）→ 回数。再起動するとリセットされる
 daily_usage: dict[tuple[int, str], int] = defaultdict(int)
@@ -106,7 +110,7 @@ daily_usage: dict[tuple[int, str], int] = defaultdict(int)
 
 def take_quota(user_id: int) -> tuple[int, str] | None:
     """利用回数を1つ使う。上限に達していれば None を返す。"""
-    today = datetime.now(JST).strftime("%Y-%m-%d")
+    today = today_jst()
     # 前日以前の記録は捨てる
     for old_key in [k for k in daily_usage if k[1] != today]:
         del daily_usage[old_key]
@@ -125,10 +129,6 @@ def refund_quota(key: tuple[int, str] | None) -> None:
 
 # 日ごとの全体のトークン使用量（日付 → トークン数）。再起動するとリセットされる
 daily_tokens: dict[str, int] = defaultdict(int)
-
-
-def today_jst() -> str:
-    return datetime.now(JST).strftime("%Y-%m-%d")
 
 
 class SearchLimitError(Exception):
@@ -242,7 +242,7 @@ async def auto_talk_once() -> None:
     # チャンネルは Drive の settings.txt（AUTO_CHANNEL_ID=）を優先し、無ければ環境変数
     channel_id = int(bot_drive.setting("AUTO_CHANNEL_ID", str(AUTO_CHANNEL_ID)) or 0)
     channel = bot.get_channel(channel_id) if channel_id else None
-    if channel is None or not (10 <= datetime.now(timezone(timedelta(hours=9))).hour < 22):
+    if channel is None or not (10 <= datetime.now(JST).hour < 22):
         return
     if not budget_available(NORMAL_CHAIN):
         return
@@ -381,7 +381,7 @@ def _bridge_sync_guild_id() -> str:
     return str(channel.guild.id) if channel is not None and channel.guild else ""
 
 
-HISTORY_LIMIT = 80   # サイトのチャットに再現する同期チャンネルの直近履歴
+SYNC_HISTORY_LIMIT = 80   # サイトのチャットに再現する同期チャンネルの直近履歴
 
 
 def history_entry(message) -> dict | None:
@@ -433,7 +433,7 @@ async def load_sync_history(channel) -> None:
     if _stage_server().chat_history_loaded():
         return
     try:
-        messages = [m async for m in channel.history(limit=HISTORY_LIMIT)]
+        messages = [m async for m in channel.history(limit=SYNC_HISTORY_LIMIT)]
     except Exception as e:
         print(f"[同期] チャンネルの履歴を読めませんでした: {e!r}", flush=True)
         return
@@ -1270,7 +1270,7 @@ async def stats_command(interaction: discord.Interaction):
     if not is_admin(interaction):
         await interaction.response.send_message(ADMIN_ONLY_MESSAGE, ephemeral=True)
         return
-    today = datetime.now(JST).strftime("%Y-%m-%d")
+    today = today_jst()
     stored = await usage_store.totals(today_jst())
     total_tokens = stored["tokens"]
     requests = stored["requests"]

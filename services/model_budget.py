@@ -7,11 +7,9 @@
 
 import os
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
 
 from services import usage_store
-
-JST = timezone(timedelta(hours=9))
+from services.common import today_jst
 
 # モデルごとの、Groq の1日の上限（トークン）
 MODEL_DAILY_TOKENS = {
@@ -26,7 +24,7 @@ _counts: dict[tuple[str, str], int] = defaultdict(int)
 
 
 def today() -> str:
-    return datetime.now(JST).strftime("%Y-%m-%d")
+    return today_jst()
 
 
 # 調べ物（/search）は、普段の会話と別に数える。「モデル名 + #search」の名前で、上限の一部を使う

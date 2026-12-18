@@ -29,11 +29,11 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+
+from services.common import JST
 
 log = logging.getLogger(__name__)
-
-JST = timezone(timedelta(hours=9), "JST")
 
 # カテゴリの重み（合計104。IT・ゲーム多め、一般ニュースは控えめ、
 # 政治・スポーツはさらに控えめ）
