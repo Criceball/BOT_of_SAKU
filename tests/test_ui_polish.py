@@ -32,8 +32,9 @@ class MenuTest(unittest.TestCase):
 
     def test_menu_order_and_logout_label(self):
         acts = re.findall(r'data-act="(\w+)"', INDEX)
+        # S-coinはスパチャの次（2026-12-18追加）。それ以外の順番は従来どおり
         self.assertEqual(acts, ["topic", "quiz", "vote", "oogiri", "superchat",
-                                "normal", "settings", "logout"])
+                                "scoin", "normal", "settings", "logout"])
         self.assertIn(">ログアウト</button>", INDEX)
         self.assertNotIn("ログイン保持を消す", INDEX)
 

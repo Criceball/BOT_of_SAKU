@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import discord
 
 from config.messages import get_list, get_msg
-from services import bot_drive, codegen, code_store, coding, knowledge, model_budget, topic as topic_service, usage_store, web_search
+from services import bot_drive, codegen, code_store, coding, knowledge, model_budget, scoin, topic as topic_service, usage_store, web_search
 from services.common import JST, today_jst
 from services.model_chain import bot_models
 from services.gemini import GeminiError
@@ -599,7 +599,7 @@ async def _finish_quiz_now(channel, reason: str = "time") -> bool:
     if not quiz:
         return False
     web_server.stage_event("quiz", "", web_server.quiz_finish_meta(quiz, reason))
-    await _stage_post(channel, web_server.quiz_result_text(quiz, reason))
+    await _stage_post(channel, await web_server.quiz_finish_text(quiz, reason))
     return True
 
 
@@ -638,7 +638,7 @@ async def _finish_oogiri_now(channel, reason: str = "time") -> bool:
     if not oogiri:
         return False
     web_server.stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"], "reason": reason})
-    await _stage_post(channel, await web_server.oogiri_result_text(oogiri))
+    await _stage_post(channel, await web_server.oogiri_finish_text(oogiri))
     return True
 
 
@@ -699,6 +699,65 @@ async def quiz_command(interaction: discord.Interaction):
 @bot.tree.command(name="oogiri", description="大喜利のお題を出しますよ〜（2分間、チャンネルに書かれた発言が回答になります）")
 async def oogiri_command(interaction: discord.Interaction):
     await _stage_slash(interaction, start_oogiri)
+
+
+# ===== S-coin（櫻井bot内の仮想通貨。台帳は services/scoin.py） =====
+
+def scoin_storage_note() -> str:
+    """保存先の明記。Upstash未設定なら再起動で消えることを伝える。"""
+    if scoin.ledger.persistent() and not scoin.ledger.load_failed:
+        return ""
+    return "（保存先が未設定なので、再起動で残高は消えますよ〜）"
+
+
+def scoin_ranking_text() -> str:
+    rows = scoin.ledger.ranking(10)
+    if not rows:
+        return "S-coinを持っている人はまだいませんね〜。クイズや大喜利で稼げますよ〜。"
+    lines = [f"{i + 1}位 {row['name']}さん {row['balance']:,} S"
+             for i, row in enumerate(rows)]
+    return "S-coinランキングですよ〜！\n" + "\n".join(lines) + scoin_storage_note()
+
+
+@bot.tree.command(name="scoin", description="自分のS-coin残高と直近の増減を見ますよ〜")
+async def scoin_command(interaction: discord.Interaction):
+    await scoin.ledger.ensure_loaded()
+    name = member_identity(interaction.user, interaction.guild)["name"]
+    acct = scoin.ledger.ensure_account(interaction.user.id, name, time.time())
+    lines = [f"{name}さんのS-coinは {acct.balance:,} S ですよ〜{scoin_storage_note()}"]
+    for entry in scoin.ledger.history(interaction.user.id, 5):
+        sign = "+" if entry["delta"] > 0 else ""
+        lines.append(f"- {entry['label']} {sign}{entry['delta']} S（残高 {entry['balance']} S）")
+    lines.append("稼ぎ方：クイズ正解30S・大喜利入賞50S・投票5Sなど。"
+                 "サイトの＋メニュー「S-coin」から賭けやスパチャもできますよ〜。")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="scoin_ranking", description="S-coinの残高ランキングを見ますよ〜")
+async def scoin_ranking_command(interaction: discord.Interaction):
+    await scoin.ledger.ensure_loaded()
+    await interaction.response.send_message(scoin_ranking_text(), ephemeral=True)
+
+
+@bot.tree.command(name="scoin_adjust", description="S-coinを手動で調整しますよ〜（管理者だけ・理由必須）")
+@discord.app_commands.describe(user="対象の人", amount="増減（マイナスも可）", reason="理由（履歴に残ります）")
+async def scoin_adjust_command(interaction: discord.Interaction,
+                               user: discord.User, amount: int, reason: str):
+    if not is_admin(interaction):
+        await interaction.response.send_message(ADMIN_ONLY_MESSAGE, ephemeral=True)
+        return
+    await scoin.ledger.ensure_loaded()
+    name = member_identity(user, interaction.guild)["name"]
+    try:
+        result = scoin.ledger.admin_adjust(
+            user.id, name, amount, reason, interaction.user.id, time.time(),
+            idempotency_key=f"admin:{interaction.id}")
+    except scoin.ScoinError as e:
+        await interaction.response.send_message(str(e), ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"{name}さんのS-coinを {amount:+,} S 調整しましたよ〜"
+        f"（残高 {result['balance']:,} S、理由：{reason}）", ephemeral=True)
 
 
 @bot.event
@@ -790,6 +849,19 @@ async def sync_channel_reply(message: discord.Message) -> None:
         web_server.chat_add(web_server.ai_display_name(), sc_text, app=True, src="discord")
         sent = await message.channel.send(sc_text, allowed_mentions=discord.AllowedMentions.none())
         web_server.note_own_post(sent.id)
+        return
+
+    # S-coinの残高・ランキング（!残高 / !ランキング。AIには回さない）
+    if text in ("!残高", "!scoin", "!S-coin", "!ランキング"):
+        await scoin.ledger.ensure_loaded()
+        if text == "!ランキング":
+            await message.channel.send(scoin_ranking_text(),
+                                       allowed_mentions=discord.AllowedMentions.none())
+        else:
+            acct = scoin.ledger.ensure_account(message.author.id, name, time.time())
+            await message.channel.send(
+                f"{name}さんのS-coinは {acct.balance:,} S ですよ〜{scoin_storage_note()}",
+                allowed_mentions=discord.AllowedMentions.none())
         return
 
     # 舞台のコマンド（!クイズ・!大喜利・!投票）はAIに回さず、このチャンネルで出題する

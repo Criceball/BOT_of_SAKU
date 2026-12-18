@@ -487,3 +487,39 @@
   .msgSheetGroup button:active { background: #2e2d34; }
   .msgSheetGroup svg { width: 22px; height: 22px; flex: none; color: #dbdee1; }
   @media (prefers-reduced-motion: reduce) { #msgSheet { animation: none; } }
+
+  /* S-coin：＋メニューから開くパネル（残高・履歴・ランキング・使い道）。
+     Discord風画面の色に合わせ、メニューと同じ重なり順で出す */
+  #scoinPanel { position: absolute; left: 14px; right: 14px;
+    bottom: calc(96px + var(--below-chat, 0px) + env(safe-area-inset-bottom)); z-index: 40;
+    max-height: 76%; overflow-y: auto; background: #232228; color: #dbdee1;
+    border: 1px solid rgba(255,255,255,.09); border-radius: 14px; padding: 12px 14px;
+    box-shadow: 0 5px 20px rgba(0,0,0,.35); font-size: calc(var(--cu)*14); }
+  .scoinHead { display: flex; justify-content: space-between; align-items: center;
+    font-size: calc(var(--cu)*16); font-weight: 700; color: #f2f3f5; }
+  #scoinClose { background: none; border: 0; color: #b5bac1; font-size: calc(var(--cu)*20);
+    line-height: 1; cursor: pointer; padding: calc(var(--cu)*2) calc(var(--cu)*6); font-family: inherit; }
+  .scoinBalance { font-size: calc(var(--cu)*28); font-weight: 800; color: #ffd75e; margin: calc(var(--cu)*4) 0; }
+  .scoinBalance small { font-size: calc(var(--cu)*15); font-weight: 700; }
+  .scoinNote { color: #949ba4; font-size: calc(var(--cu)*12.5); line-height: 1.55; margin: calc(var(--cu)*6) 0; }
+  .scoinSection { margin-top: calc(var(--cu)*10); font-weight: 700; color: #f2f3f5;
+    font-size: calc(var(--cu)*13.5); }
+  .scoinRow { display: flex; justify-content: space-between; gap: 10px;
+    padding: calc(var(--cu)*4) 0; border-bottom: 1px solid rgba(255,255,255,.06); }
+  .scoinRow .plus { color: #57f287; font-weight: 700; }
+  .scoinRow .minus { color: #ed4245; font-weight: 700; }
+  .scoinBtns { display: flex; flex-wrap: wrap; gap: calc(var(--cu)*7); margin-top: calc(var(--cu)*7); }
+  .scoinBtns button { background: #5865f2; color: #fff; border: 0; border-radius: 999px;
+    padding: calc(var(--cu)*8) calc(var(--cu)*14); font-family: inherit; font-weight: 700;
+    font-size: calc(var(--cu)*13.5); cursor: pointer; }
+  .scoinBtns button:disabled { background: #3a3d46; color: #949ba4; cursor: default; }
+  /* クイズの賭けチップ（選択肢の下。答える前に選ぶ） */
+  #quizBet { display: flex; align-items: center; gap: 6px; pointer-events: auto;
+    background: rgba(6,18,74,.82); border: 1px solid rgba(125,190,255,.5);
+    border-radius: 999px; padding: 4px 10px; color: #fff; font-weight: 700;
+    font-size: clamp(11px, 1.7cqw, 20px); }
+  #quizBet button { background: rgba(255,255,255,.14); color: #fff; border: 1px solid rgba(255,255,255,.35);
+    border-radius: 999px; padding: 2px 10px; font-family: inherit; font-weight: 700;
+    font-size: inherit; cursor: pointer; }
+  #quizBet button.on { background: #d9a514; border-color: #ffe27a; color: #1a1a1a; }
+  #quizBet button:disabled { opacity: .45; cursor: default; }

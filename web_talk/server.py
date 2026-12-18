@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 # 性格・安全対策・文字数の上限は、リポジトリの prompts.py を使う
 sys.path.insert(0, str(REPO))
-from services import bot_drive, chat_sync, code_store, knowledge, link_preview, model_budget, stage as stage_service, topic as topic_service, usage_store, web_search  # noqa: E402
+from services import bot_drive, chat_sync, code_store, knowledge, link_preview, model_budget, scoin, stage as stage_service, topic as topic_service, usage_store, web_search  # noqa: E402
 from services.common import SkipHealthzLog, today_jst  # noqa: E402
 from services.model_chain import web_models  # noqa: E402
 from prompts import (  # noqa: E402
@@ -941,7 +941,14 @@ async def beta_join(request: web.Request) -> web.Response:
     stage_state.note_presence(poster.user_key, poster.name, time.time())
     greeting = stage_greet(poster.name)
     chat = chat_buffer.snapshot()[-1] if greeting else None
-    return web.json_response({"ok": True, "greeting": greeting, "chat": chat})
+    # S-coin：Discordログイン済みなら口座を用意する（初回・デイリーボーナス込み）。
+    # 匿名参加者は口座を持てない（名前・IPはなりすまし／共有があり得るため）
+    await scoin.ledger.ensure_loaded()
+    uid = scoin.discord_user_id(poster.user_key)
+    if uid:
+        scoin.ledger.ensure_account(uid, poster.name, time.time())
+    return web.json_response({"ok": True, "greeting": greeting, "chat": chat,
+                              "scoin": scoin_view(poster)})
 
 
 def stage_gauge_full(result: dict) -> None:
@@ -963,15 +970,117 @@ def stage_react(user_key: str, name: str, emoji: str) -> dict:
     if not result.get("throttled"):
         stage_event("reaction", f"{result['name']} {emoji}", result)
         stage_gauge_full(result)
+        # S-coin：リアクションで1S（60秒に1回・1日10Sまで。連打では稼げない）。
+        # 保存分をまだ読めていない間は、保存済み残高を上書きしないよう付けない
+        if scoin.ledger.loaded:
+            now = time.time()
+            scoin.ledger.award(user_key, name, scoin.REACTION, "reaction",
+                               f"reaction:{user_key}:{int(now)}", now,
+                               cap_category="reaction",
+                               min_interval=scoin.REACTION_INTERVAL)
     return result
 
 
-def stage_superchat(user_key: str, name: str, amount) -> tuple[dict, str]:
+def stage_superchat(user_key: str, name: str, amount, unit: str = "円") -> tuple[dict, str]:
     result = stage_state.superchat(user_key, name, amount, time.time())
-    text = f"スパチャですよ〜。{result['name']}さんから{result['amount']:,}円ですね〜。ありがとうございますね〜。"
+    result["unit"] = unit   # "円"（従来の疑似スパチャ）か "S-coin"
+    text = f"スパチャですよ〜。{result['name']}さんから{result['amount']:,}{unit}ですね〜。ありがとうございますね〜。"
     stage_event("superchat", text, result, speak=True)
     stage_gauge_full(result)
     return result, text
+
+
+# ===== S-coin（櫻井bot内の仮想通貨。台帳は services/scoin.py） =====
+# 口座は Discord ID がある人だけ。匿名参加者はイベントには参加できるが貯まらない。
+
+def scoin_view(poster) -> dict:  # poster は Poster（定義が後ろなので注釈なし）
+    """画面用のS-coin情報（残高・履歴・ランキング・賭け上限・保存先）。"""
+    uid = scoin.discord_user_id(poster.user_key)
+    view = {"eligible": uid is not None,
+            "persistent": scoin.ledger.persistent() and not scoin.ledger.load_failed,
+            "ranking": scoin.ledger.ranking(10)}
+    if uid is None:
+        view.update(balance=None, history=[], bet_cap=0)
+        return view
+    balance = scoin.ledger.get_balance(uid)
+    view.update(balance=balance, history=scoin.ledger.history(uid, 10),
+                bet_cap=scoin.bet_cap(balance or 0))
+    return view
+
+
+def _scoin_suffix(parts: list[str]) -> str:
+    return f"（S-coin：{'、'.join(parts)}）" if parts else ""
+
+
+async def quiz_finish_text(quiz: dict, reason: str) -> str:
+    """クイズ終了文＋S-coinの配布・賭け確定（サイト経由でもDiscord経由でもここを通す）。
+
+    正解30S・参加5S（1日300Sまで）。賭けていた人は正解で賭け金の3倍が戻る。
+    二重配布はイベントID入りの冪等キーで防ぐので、再呼び出ししても増えない。
+    """
+    await scoin.ledger.ensure_loaded()
+    text = quiz_result_text(quiz, reason)
+    now = time.time()
+    event_id = quiz.get("event_id") or f"quiz-unknown-{int(quiz.get('ends_at', now))}"
+    paid = False
+    for user_key, entry in (quiz.get("answers") or {}).items():
+        correct = entry.get("index") == quiz["answer"]
+        result = scoin.ledger.award(
+            user_key, entry.get("name", ""), scoin.QUIZ_CORRECT if correct else scoin.QUIZ_PARTICIPATE,
+            "quiz_correct" if correct else "quiz_participate",
+            f"{event_id}:{user_key}:reward", now,
+            cap_category="quiz", event_id=event_id)
+        paid = paid or bool(result and result["delta"])
+    winners = [k for k, e in (quiz.get("answers") or {}).items()
+               if e.get("index") == quiz["answer"]]
+    settled = scoin.ledger.settle_bets("quiz", event_id, winners,
+                                       scoin.QUIZ_BET_MULTIPLIER, now)
+    parts = []
+    if paid:
+        parts.append(f"正解+{scoin.QUIZ_CORRECT}S・参加+{scoin.QUIZ_PARTICIPATE}S")
+    for bet in settled:
+        if bet["payout"]:
+            parts.append(f"{bet['name']}さんの賭け{bet['stake']}S→{bet['payout']}S")
+    return text + _scoin_suffix(parts)
+
+
+async def oogiri_finish_text(oogiri: dict) -> str:
+    """大喜利終了文＋S-coinの配布・賭け確定。参加10S・入賞+50S（1日200Sまで）。
+
+    賭けは自分の回答が一番良かったら賭け金の4倍。回答が3件未満なら
+    賭けは不成立で全額返金する（1人だけなら必ず当たってしまうため）。
+    """
+    await scoin.ledger.ensure_loaded()
+    text, best_key = await oogiri_result(oogiri)
+    now = time.time()
+    event_id = oogiri.get("event_id") or f"oogiri-unknown-{int(oogiri.get('ends_at', now))}"
+    answers = oogiri.get("answers") or {}
+    paid = False
+    for user_key, entry in answers.items():
+        result = scoin.ledger.award(
+            user_key, entry.get("name", ""), scoin.OOGIRI_PARTICIPATE,
+            "oogiri_participate", f"{event_id}:{user_key}:reward", now,
+            cap_category="oogiri", event_id=event_id)
+        paid = paid or bool(result and result["delta"])
+        if user_key == best_key:
+            result = scoin.ledger.award(
+                user_key, entry.get("name", ""), scoin.OOGIRI_BEST,
+                "oogiri_best", f"{event_id}:{user_key}:best", now,
+                cap_category="oogiri", event_id=event_id)
+            paid = paid or bool(result and result["delta"])
+    settled = scoin.ledger.settle_bets(
+        "oogiri", event_id, [best_key] if best_key else [],
+        scoin.OOGIRI_BET_MULTIPLIER, now,
+        refund_all=len(answers) < scoin.OOGIRI_BET_MIN_ANSWERS)
+    parts = []
+    if paid:
+        parts.append(f"参加+{scoin.OOGIRI_PARTICIPATE}S・入賞+{scoin.OOGIRI_BEST}S")
+    for bet in settled:
+        if bet.get("refunded"):
+            parts.append(f"{bet['name']}さんの賭け{bet['stake']}Sは返金")
+        elif bet["payout"]:
+            parts.append(f"{bet['name']}さんの賭け{bet['stake']}S→{bet['payout']}S")
+    return text + _scoin_suffix(parts)
 
 
 def stage_comment(name: str, text: str) -> None:
@@ -1197,6 +1306,14 @@ async def beta_feed(request: web.Request) -> web.Response:
     last = beta["next_id"] - 1
     stage_last = stage_next_id - 1
     snapshot = stage_snapshot()
+    # S-coinの残高（ログイン済みで口座がある人だけ。ポーリングでは口座を作らない）
+    scoin_info = None
+    if _ident:
+        _uid = scoin.discord_user_id(f"discord:{_ident['id']}")
+        _balance = scoin.ledger.get_balance(_uid) if _uid else None
+        if _balance is not None:
+            scoin_info = {"eligible": True, "balance": _balance,
+                          "bet_cap": scoin.bet_cap(_balance)}
     typing = beta_typing_view()   # 「◯◯ が入力中...」用（返事を作っている間だけ）
     if since < 0:
         # 途中参加者には、直近のチャット一覧を渡す（読み上げはしない）。
@@ -1211,7 +1328,8 @@ async def beta_feed(request: web.Request) -> web.Response:
         return web.json_response({"entries": [], "last": last, "stage_entries": [],
                                   "stage_last": stage_last, "stage": snapshot,
                                   "chat_entries": entries, "chat_epoch": CHAT_EPOCH,
-                                  "chat_last": chat_buffer.last_id, "typing": typing})
+                                  "chat_last": chat_buffer.last_id, "typing": typing,
+                                  "scoin": scoin_info})
     return web.json_response({
         # chat は投稿者へ即返すためのもの。フィードでは chat_entries と重なるので外す
         "entries": [{k: v for k, v in e.items() if k != "chat"}
@@ -1220,7 +1338,7 @@ async def beta_feed(request: web.Request) -> web.Response:
         "stage_last": stage_last, "stage": snapshot,
         "chat_entries": chat_buffer.since(chat_since) if chat_since >= 0 else [],
         "chat_epoch": CHAT_EPOCH,
-        "chat_last": chat_buffer.last_id, "typing": typing,
+        "chat_last": chat_buffer.last_id, "typing": typing, "scoin": scoin_info,
     })
 
 
@@ -1359,7 +1477,7 @@ async def _finish_quiz_now_local(reason: str = "time") -> bool:
     if not quiz:
         return False
     stage_event("quiz", "", quiz_finish_meta(quiz, reason))
-    text = quiz_result_text(quiz, reason)
+    text = await quiz_finish_text(quiz, reason)
     bot_say(text)
     await announce_to_discord(text)
     return True
@@ -1402,10 +1520,12 @@ async def finish_oogiri_now(reason: str = "time") -> bool:
     return await _finish_oogiri_now_local(reason)
 
 
-async def oogiri_result_text(oogiri: dict) -> str:
+async def oogiri_result(oogiri: dict) -> tuple[str, str | None]:
+    """大喜利の結果文と、一番良かった回答の利用者キー（S-coin配布用）。"""
+    keys = list(oogiri["answers"].keys())
     answers = list(oogiri["answers"].values())
     if not answers:
-        return "回答はありませんでしたね〜。"
+        return "回答はありませんでしたね〜。", None
     best = None
     if len(answers) > 1:
         try:
@@ -1415,7 +1535,12 @@ async def oogiri_result_text(oogiri: dict) -> str:
     if best is None:
         best = random.randrange(len(answers))
     a = answers[best]
-    return f"一番良かった回答は、{a['name']}さんの「{a['text']}」ですよ〜！"
+    return f"一番良かった回答は、{a['name']}さんの「{a['text']}」ですよ〜！", keys[best]
+
+
+async def oogiri_result_text(oogiri: dict) -> str:
+    text, _best_key = await oogiri_result(oogiri)
+    return text
 
 
 async def _finish_oogiri_now_local(reason: str = "time") -> bool:
@@ -1423,7 +1548,7 @@ async def _finish_oogiri_now_local(reason: str = "time") -> bool:
     if not oogiri:
         return False
     stage_event("oogiri", "", {"on": False, "prompt": oogiri["prompt"], "reason": reason})
-    text = await oogiri_result_text(oogiri)
+    text = await oogiri_finish_text(oogiri)
     bot_say(text)
     await announce_to_discord(text)
     return True
@@ -1468,18 +1593,18 @@ async def _finish_poll_local(delay: float) -> None:
     await announce_to_discord(text)
 
 
-def _superchat_response(poster: Poster, amount) -> web.Response:
+def _superchat_response(poster: Poster, amount, unit: str = "円") -> web.Response:
     """スパチャを受け付けて、その応答を返す。受け付けられないときは StageError。
 
     エラーのステータスは経路で違う（入力欄からは 429、＋メニューからは
     409）ので、ここでは捕まえず、呼び出し側で決める。
     """
-    result, sc_text = stage_superchat(poster.user_key, poster.name, amount)
+    result, sc_text = stage_superchat(poster.user_key, poster.name, amount, unit=unit)
     chat = chat_add(ai_display_name(), sc_text, app=True, src="web")
     announce_later(sc_text)
     return web.json_response({"ok": True, "kind": "superchat", "gauge": result["gauge"],
                               "chat": chat, "stage": stage_snapshot(),
-                              "superchat": result})
+                              "superchat": result, "scoin": scoin_view(poster)})
 
 
 def _topic_gate(poster: Poster) -> web.Response | None:
@@ -1718,23 +1843,106 @@ async def _stage_action_poll(poster: Poster, data: dict) -> web.Response:
 
 
 async def _stage_action_poll_vote(poster: Poster, data: dict) -> web.Response:
-    view = stage_state.vote_poll(poster.user_key, int(data.get("index", -1)), time.time())
+    poll = stage_state.poll
+    first_vote = bool(poll) and poster.user_key not in poll.get("votes", {})
+    view = stage_state.vote_poll(poster.user_key, int(data.get("index", -1)),
+                                 time.time(), name=poster.name)
     if view is None:
         return json_error("投票は終わっていますね〜", 409)
+    if first_vote and poll:
+        await scoin.ledger.ensure_loaded()
+        now = time.time()
+        event_id = poll.get("event_id") or "poll-unknown"
+        scoin.ledger.award(poster.user_key, poster.name, scoin.POLL_VOTE,
+                           "poll_vote", f"{event_id}:{poster.user_key}:reward",
+                           now, cap_category="poll", event_id=event_id)
     stage_event("poll", "", {"on": True, **view})
-    return web.json_response({"ok": True, "poll": view})
+    return web.json_response({"ok": True, "poll": view, "scoin": scoin_view(poster)})
 
 
 async def _stage_action_quiz_answer(poster: Poster, data: dict) -> web.Response:
     index = int(data.get("index", -1))
+    bet = int(data.get("bet") or 0)
+    quiz = stage_state.quiz
+    if bet:
+        # 賭けは回答と同時だけ受け付ける（答えた後・終了間際の後出しを防ぐ）。
+        # 賭け金はその場で引き落とし、正解なら終了時に3倍が戻る
+        if not quiz or time.time() >= quiz["ends_at"]:
+            return json_error("答えは受け付けていませんね〜", 409)
+        if poster.user_key in quiz.get("answers", {}):
+            return json_error("答えは受け付けていませんね〜", 409)
+        await scoin.ledger.ensure_loaded()
+        try:
+            scoin.ledger.place_bet(poster.user_key, poster.name, "quiz",
+                                   quiz.get("event_id") or "quiz-unknown",
+                                   bet, time.time())
+        except scoin.ScoinError as e:
+            return json_error(str(e), 409)
     accepted = stage_state.answer_quiz(poster.user_key, poster.name, index,
                                        time.time(), avatar=poster.avatar)
     if not accepted:
+        if bet and quiz:   # 回答が弾かれたら賭け金は戻す
+            scoin.ledger.cancel_bet(poster.user_key, "quiz",
+                                    quiz.get("event_id") or "quiz-unknown",
+                                    time.time())
         return json_error("答えは受け付けていませんね〜", 409)
     # 正解かどうかは終了後にだけ出す（回答中に漏らさない）
     maybe_finish_quiz_early()   # 全員選択なら制限時間を待たずに終了
-    return web.json_response({"ok": True, "selected": index,
-                              "stage": stage_snapshot()})
+    return web.json_response({"ok": True, "selected": index, "bet": bet,
+                              "stage": stage_snapshot(),
+                              "scoin": scoin_view(poster)})
+
+
+async def _stage_action_scoin_me(poster: Poster, data: dict) -> web.Response:
+    """S-coinパネル用。ログイン済みなら口座を用意して残高・履歴・ランキングを返す。"""
+    await scoin.ledger.ensure_loaded()
+    uid = scoin.discord_user_id(poster.user_key)
+    if uid:
+        scoin.ledger.ensure_account(uid, poster.name, time.time())
+    return web.json_response({"ok": True, "scoin": scoin_view(poster)})
+
+
+async def _stage_action_scoin_bet_oogiri(poster: Poster, data: dict) -> web.Response:
+    """大喜利で自分の回答に賭ける（回答済みの人だけ。当たれば4倍）。"""
+    oogiri = stage_state.oogiri
+    if not oogiri or time.time() >= oogiri["ends_at"]:
+        return json_error("今は大喜利の受付中ではありませんね〜", 409)
+    if poster.user_key not in oogiri.get("answers", {}):
+        return json_error("先に大喜利へ回答してくださいね〜", 409)
+    await scoin.ledger.ensure_loaded()
+    try:
+        result = scoin.ledger.place_bet(
+            poster.user_key, poster.name, "oogiri",
+            oogiri.get("event_id") or "oogiri-unknown",
+            int(data.get("amount") or 0), time.time())
+    except scoin.ScoinError as e:
+        return json_error(str(e), 409)
+    return web.json_response({"ok": True, "bet": result["stake"],
+                              "scoin": scoin_view(poster)})
+
+
+async def _stage_action_superchat_scoin(poster: Poster, data: dict) -> web.Response:
+    """S-coinでスパチャする（10／50／100 S。従来の円スパチャはそのまま残す）。"""
+    await scoin.ledger.ensure_loaded()
+    amount = int(data.get("amount") or 0)
+    uid = scoin.discord_user_id(poster.user_key)
+    if uid is None:
+        return json_error("S-coinスパチャにはDiscordログインが必要ですよ〜", 409)
+    # 先に残高と額だけ確かめ、カードが出せたら引き落とす
+    # （イベント中・連投制限で弾かれたときにS-coinだけ減らないように）
+    balance = scoin.ledger.ensure_account(uid, poster.name, time.time()).balance
+    if amount not in scoin.SUPERCHAT_AMOUNTS:
+        return json_error("S-coinスパチャは10／50／100 Sから選んでくださいね〜", 409)
+    if balance < amount:
+        return json_error(f"S-coinが足りませんね〜（残高 {balance} S）", 409)
+    response = _superchat_response(poster, amount, unit="S-coin")
+    scoin.ledger.spend_superchat(
+        poster.user_key, poster.name, amount, time.time(),
+        f"superchat:{poster.user_key}:{int(time.time() * 1000)}")
+    # 引き落とし後の残高で応答を作り直す
+    body = json.loads(response.body)
+    body["scoin"] = scoin_view(poster)
+    return web.json_response(body)
 
 
 _STAGE_ACTION_HANDLERS = {
@@ -1746,6 +1954,9 @@ _STAGE_ACTION_HANDLERS = {
     "poll": _stage_action_poll,
     "poll_vote": _stage_action_poll_vote,
     "quiz_answer": _stage_action_quiz_answer,
+    "scoin_me": _stage_action_scoin_me,
+    "scoin_bet_oogiri": _stage_action_scoin_bet_oogiri,
+    "superchat_scoin": _stage_action_superchat_scoin,
 }
 
 
@@ -2142,6 +2353,8 @@ async def _make_filler() -> None:
 async def load_filler(app: web.Application) -> None:
     # 再起動の後も、今日の使用量を続きから数えられるように、保存された値を読み直す
     await model_budget.load_today(WEB_CHAIN)
+    # S-coinの保存分も読む（未確定の賭け金はこのとき返金される）
+    await scoin.ledger.ensure_loaded()
     # 相づちの音声は、後ろで作る。終わるのを待つと、画面が開くまで時間がかかるため
     app["filler_task"] = asyncio.create_task(_make_filler())
 
