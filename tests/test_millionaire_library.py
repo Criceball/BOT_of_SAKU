@@ -22,14 +22,12 @@ SOUND_NAMES = ("start", "select", "correct", "wrong", "scoreboard", "final")
 
 class MillionaireLibraryTest(unittest.TestCase):
     def test_upstream_card_values(self):
-        # .questionContainer / .answerBtn::before / state colours
-        self.assertIn("rgb(16, 48, 112)", CSS)
-        self.assertIn("border-radius: 0.3rem", CSS)
-        self.assertIn("box-shadow: 0 1.5rem 3rem rgba(0, 0, 0, .2)", CSS)
+        # ラベル色は上流の値。状態色は四角い背景色だと六角形からはみ出すため、
+        # 六角形SVG素材（quiz-bar-*.svg）で付ける形に変えた（実機改善）
         self.assertIn("rgb(255, 210, 133)", CSS)
-        self.assertIn("rgba(251, 158, 0, 0.81)", CSS)   # selected
-        self.assertIn("rgba(0, 255, 3, 0.75)", CSS)     # correct
-        self.assertIn("rgba(255, 0, 0, 0.75)", CSS)     # wrong
+        self.assertNotIn("background-color: rgba(251, 158, 0", CSS)
+        self.assertNotIn("background-color: rgba(0, 255, 3", CSS)
+        self.assertNotIn("background-color: rgba(255, 0, 0", CSS)
         for selector in ("#quizQuestion", ".quizOption.selected",
                          ".quizOption.correct", ".quizOption.wrong",
                          ".quizScoreRow"):

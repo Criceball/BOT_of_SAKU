@@ -11,6 +11,7 @@ import json
 import os
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 os.environ.setdefault("WEB_ACCESS_KEY", "test-access-key")
@@ -169,9 +170,12 @@ class ServerAnnounceAndQuizStartTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(3)   # Discordが遅い状況
             return True
 
+        async def instant_prewarm(texts):
+            return None
         started = time.monotonic()
-        quiz = await server.start_quiz_from_web("discord:1",
-                                                post_question=slow_post)
+        with mock.patch.object(server, "prewarm_tts", instant_prewarm):
+            quiz = await server.start_quiz_from_web("discord:1",
+                                                    post_question=slow_post)
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 1.0)   # 開始応答はDiscord投稿を待たない
         self.assertEqual(quiz["question_no"], 1)
@@ -184,8 +188,11 @@ class InputBarCssTest(unittest.TestCase):
     def test_input_bottom_padding_raised_and_keyboard_tightens(self):
         css = (ROOT / "web_talk" / "style.css").read_text(encoding="utf-8")
         app = (ROOT / "web_talk" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("--input-bottom-pad: calc(var(--cu)*20", css)
-        self.assertIn("#chatPanel.keyboard-open { --input-bottom-pad: calc(var(--cu)*10", css)
+        self.assertIn("--input-bottom-pad: calc(var(--cu)*28", css)
+        # アクティビティ内は本家スクショとの重ね実測で55cuまで上げる
+        self.assertIn("html.activity #room.beta #chatPanel { --input-bottom-pad: calc(var(--cu)*55", css)
+        self.assertIn("#chatPanel.keyboard-open, html.activity #room.beta #chatPanel.keyboard-open", css)
+        self.assertIn("--input-bottom-pad: calc(var(--cu)*10", css)
         self.assertIn("padding: calc(var(--cu)*6) calc(var(--cu)*15) var(--input-bottom-pad)", css)
         self.assertIn("classList.toggle('keyboard-open', keyboardOpen)", app)
         # ↓ボタン・＋メニュー・トースト・S-coinパネルも入力欄に付いて上がる

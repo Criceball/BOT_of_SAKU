@@ -1073,6 +1073,10 @@ def stage_greet(name: str) -> str | None:
     if greeting:
         chat_add(ai_display_name(), greeting, app=True, src="greeting")
         stage_event("greeting", greeting, {"name": name}, speak=True)
+        # ゲーム中（クイズ・大喜利・投票）の入室挨拶はアプリ内表示と
+        # 読み上げだけにして、Discord側には書き込まない
+        if stage_state.active_event(time.time()) in ("quiz", "oogiri", "poll"):
+            return None
     return greeting
 
 
@@ -1647,12 +1651,33 @@ _quiz_post_question = None
 _quiz_finish_lock = asyncio.Lock()
 
 
+def quiz_question_spoken_text(quiz: dict) -> str:
+    spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
+    return f"第{quiz['question_no']}問ですよ〜。{quiz['q']} {spoken}"
+
+
+def quiz_voice_sentences(quiz: dict) -> list[str]:
+    """出題の読み上げ文を、画面が1文ずつ取りに来る形に分ける。"""
+    return [part["text"] for part in parse_emotions(quiz_question_spoken_text(quiz))]
+
+
+def _next_quiz_voice_texts(quiz: dict) -> list[str]:
+    """解いている間に先に作る音声：この問の正解発表の頭と、次の問題文。"""
+    texts = [f"正解は {quiz['answer'] + 1}番「{quiz['options'][quiz['answer']]}」でした。"]
+    quiz_set = stage_state.quiz_set or {}
+    items = quiz_set.get("items") or []
+    index = int(quiz.get("question_no") or 1)   # 次問は0始まりでこの位置
+    if index < len(items):
+        texts += quiz_voice_sentences({**items[index], "question_no": index + 1})
+    return texts
+
+
 def _present_quiz_question(quiz: dict) -> None:
     """1問をサイト側へすぐ出す（チャット・読み上げ・舞台）。Discordは別。"""
-    spoken = " ".join(f"{i + 1}番は{o}。" for i, o in enumerate(quiz["options"]))
-    bot_say(quiz_question_text(quiz),
-            spoken_text=f"第{quiz['question_no']}問ですよ〜。{quiz['q']} {spoken}")
+    bot_say(quiz_question_text(quiz), spoken_text=quiz_question_spoken_text(quiz))
     stage_event("quiz", "", {"on": True, **stage_state.quiz_view(time.time())})
+    # 解いている間に、正解発表と次の問題の音声を先に生成しておく
+    _background(prewarm_tts(_next_quiz_voice_texts(quiz)))
 
 
 async def _post_quiz_question_to_discord(quiz: dict) -> None:
@@ -1688,8 +1713,11 @@ async def start_quiz_from_web(user_key: str | None = None, post_question=None,
                               starter_avatar: str | None = None) -> dict:
     """7問セットを開始する。Discord経由でもサイト経由でもここを通す。
 
-    サイト表示と締め切りタイマーを先に済ませ、Discord出題は後ろで出す。
-    開始ボタンの応答がDiscord投稿を待たないので、アプリが固まらない。
+    まず7問を決め、1問目の音声生成が終わってから問題を出して
+    締め切りタイマーを張る（読み上げ待ちで回答時間が削れない）。
+    解いている間に次の問題等の音声を先に生成する。Discord出題は
+    後ろで出すので、開始ボタンの応答はDiscord投稿を待たない。
+    音声生成が失敗・時間切れでもクイズ自体は始める。
     """
     global _quiz_post_question
     items = stage_service.parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
@@ -1699,6 +1727,18 @@ async def start_quiz_from_web(user_key: str | None = None, post_question=None,
         participant_names={user_key: starter_name} if user_key and starter_name else None,
         participant_avatars={user_key: starter_avatar} if user_key and starter_avatar else None)
     _quiz_post_question = post_question
+    if stage_state.quiz_set is not None:
+        stage_state.quiz_set["phase"] = "preparing"   # 音声ができるまで問題を出さない
+    try:
+        await asyncio.wait_for(prewarm_tts(quiz_voice_sentences(quiz)),
+                               timeout=QUIZ_VOICE_PREWARM_TIMEOUT)
+    except Exception as e:
+        print(f"[クイズ] 1問目の音声の先行生成に失敗しました: {e!r}", flush=True)
+    if stage_state.quiz_set is not None:
+        stage_state.quiz_set["phase"] = "question"
+    started = time.time()
+    quiz["started_at"] = started
+    quiz["ends_at"] = started + quiz.get("duration", stage_service.QUIZ_SECONDS)
     _present_quiz_question(quiz)
     _schedule_quiz_finish(quiz)
     _background(_post_quiz_question_to_discord(quiz))
@@ -1998,6 +2038,27 @@ def _beta_post_oogiri_answer(poster: Poster, text: str, reply_to) -> web.Respons
                               "accepted": accepted, "stage": stage_snapshot()})
 
 
+def _beta_post_silent(poster: Poster, text: str, reply_to) -> web.Response:
+    """「-」独り言・「#」見出し：櫻井は反応せず、表示だけする。
+
+    「-」は取り外した形でコメント・アプリのチャット・Discordへ出す。
+    「#」は見出しのまま出す（アプリ側はDiscord標準の大きさで描く）。
+    """
+    display = chat_sync.silent_display_text(text)
+    if not display:
+        return json_error("入力が空です", 400)
+    greeting = stage_greet(poster.name)
+    if greeting:
+        announce_later(greeting)
+    entry = chat_add(poster.name, display, avatar=poster.avatar,
+                     color=poster.color, src="web", reply_to=reply_to)
+    stage_comment(poster.name, display)
+    post_to_discord_later(poster.name, display, poster.avatar, entry=entry,
+                          reply_discord_id=(reply_to or {}).get("discord_id"),
+                          color=poster.color)
+    return web.json_response({"ok": True, "kind": "silent", "chat": entry})
+
+
 async def _beta_post_chat(request: web.Request, poster: Poster, text: str,
                           reply_to) -> web.Response:
     """通常の発言：同期チャンネルへ出し、櫻井が反応して、返事も同期チャンネルへ書く。"""
@@ -2043,8 +2104,8 @@ async def _beta_post_chat(request: web.Request, poster: Poster, text: str,
 async def beta_post(request: web.Request) -> web.Response:
     """Discord風画面の入力欄からの投稿。同期チャンネルへ出し、櫻井が反応する。
 
-    サイト入力欄の「-」始まりはどこにも共有しない（Discord 側の「-」は
-    独り言として「-」を外してサイトに出る）。絵文字だけ・数字だけ・
+    「-」始まりと「#」始まりは櫻井が反応せず、「-」は外した形で
+    コメント・アプリのチャット・Discordへ出す。絵文字だけ・数字だけ・
     !クイズ / !大喜利 / !投票 は舞台の遊びとして扱い、AI の回数は使わない。
 
     経路の判定だけをここに置き、各経路の中身は上の _beta_post_* に分けた。
@@ -2057,15 +2118,15 @@ async def beta_post(request: web.Request) -> web.Response:
     poster = await poster_identity_async(request, data)
     stage_state.note_presence(poster.user_key, poster.name, time.time(), avatar=poster.avatar)
     reply_to = reply_quote(find_reply_target(data))
-    if chat_sync.is_private(text):
-        return web.json_response({"ok": True, "shared": False})
-
     if stage_service.is_emoji_only(text):
         return await _beta_post_reaction(poster, text)
 
     if not post_limiter.allow(poster.user_key, time.time()):
         wait = post_limiter.retry_after(poster.user_key, time.time())
         return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
+
+    if chat_sync.is_silent(text):
+        return _beta_post_silent(poster, text, reply_to)
 
     if re.fullmatch(r"0|[1-9]\d{0,4}", text):
         return _beta_post_superchat(poster, text)
@@ -2156,6 +2217,14 @@ async def _stage_action_quiz_answer(poster: Poster, data: dict) -> web.Response:
                                        time.time(), avatar=poster.avatar)
     if not accepted:
         return json_error("答えは受け付けていませんね〜", 409)
+    # メッセージを区切るため、選択の数字をDiscordへ書いてすぐ消す。
+    # 失敗してもクイズ進行は止めない（上限付きで待つだけ）
+    marker = discord_bridge.get("post_quiz_answer_marker")
+    if marker:
+        try:
+            await asyncio.wait_for(marker(index), timeout=3.0)
+        except Exception as e:
+            print(f"[クイズ] 選択数字の区切り投稿に失敗しました: {e!r}", flush=True)
     # 正解かどうかは終了後にだけ出す（回答中に漏らさない）
     maybe_finish_quiz_early()   # 全員選択なら制限時間を待たずに終了
     return web.json_response({"ok": True, "selected": index,
@@ -2549,32 +2618,69 @@ async def package_file(request: web.Request) -> web.Response:
     return _cached_response(request, data, _sniff_content_type(name, data), raw_etag, CACHE_PRIVATE)
 
 
-async def tts(request: web.Request) -> web.StreamResponse:
-    # 音声は全部作り終わるのを待たず、できた部分から順に返す（再生を早く始めるため）
-    data = await request.json()
-    text = cut_at_sentence(str(data.get("text", "")).strip(), TTS_CHAR_LIMIT)
+# 読み上げ音声のキャッシュ。クイズでは問題文などを先に生成しておき、
+# 画面が取りに来たときにすぐ返せるようにする（同じ文は作り直さない）。
+TTS_CACHE_LIMIT = 64
+QUIZ_VOICE_PREWARM_TIMEOUT = 20.0   # 1問目の音声を待つ上限（超えたら開始する）
+_tts_cache: OrderedDict = OrderedDict()
+_tts_tasks: dict = {}
+
+
+async def _generate_tts_bytes(text: str, crazy: bool, emotion) -> bytes:
+    stream = await fish_async.tts.stream(
+        text=tts_prefix(crazy, emotion) + text,
+        reference_id=FISH_REFERENCE_ID,
+        format="mp3",
+        model=FISH_MODEL,
+        speed=tts_speed(crazy),
+    )
+    chunks = []
+    async for chunk in stream:
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def get_tts_audio(text: str, crazy: bool = False, emotion=None) -> bytes:
+    """音声を返す。生成済み・生成中ならそれを使い、二重に生成しない。"""
+    text = cut_at_sentence(str(text or "").strip(), TTS_CHAR_LIMIT)
     if not text:
-        return json_error("読み上げる文字がありません", 400)
-    # 感情のタグ（角かっこ）を付けて、声の調子を変える
-    crazy = bool(data.get("crazy"))
-    text = tts_prefix(crazy, data.get("emotion")) + text
+        raise ValueError("読み上げる文字がありません")
+    emotion = str(emotion) if emotion else None
+    key = (text, bool(crazy), emotion)
+    if key in _tts_cache:
+        _tts_cache.move_to_end(key)
+        return _tts_cache[key]
+    task = _tts_tasks.get(key)
+    if task is None:
+        task = asyncio.create_task(_generate_tts_bytes(text, bool(crazy), emotion))
+        _tts_tasks[key] = task
     try:
-        stream = await fish_async.tts.stream(
-            text=text,
-            reference_id=FISH_REFERENCE_ID,
-            format="mp3",
-            model=FISH_MODEL,
-            speed=tts_speed(crazy),
-        )
+        data = await asyncio.shield(task)
+    finally:
+        if task.done() and _tts_tasks.get(key) is task:
+            del _tts_tasks[key]
+    _tts_cache[key] = data
+    while len(_tts_cache) > TTS_CACHE_LIMIT:
+        _tts_cache.popitem(last=False)
+    return data
+
+
+async def prewarm_tts(texts) -> None:
+    """文の音声を先に生成してキャッシュへ入れる。失敗した分は捨てる。"""
+    await asyncio.gather(*(get_tts_audio(t) for t in texts if str(t or "").strip()),
+                         return_exceptions=True)
+
+
+async def tts(request: web.Request) -> web.Response:
+    data = await request.json()
+    if not str(data.get("text", "")).strip():
+        return json_error("読み上げる文字がありません", 400)
+    try:
+        audio = await get_tts_audio(data.get("text"), bool(data.get("crazy")),
+                                    data.get("emotion"))
     except Exception as e:
         return json_error(f"音声の生成に失敗しました: {e}", 502)
-
-    response = web.StreamResponse(headers={"Content-Type": "audio/mpeg"})
-    await response.prepare(request)
-    async for chunk in stream:
-        await response.write(chunk)
-    await response.write_eof()
-    return response
+    return web.Response(body=audio, content_type="audio/mpeg")
 
 
 async def filler(request: web.Request) -> web.Response:

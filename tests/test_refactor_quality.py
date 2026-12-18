@@ -252,10 +252,20 @@ class BetaPostRouteTest(ServerStateTestBase):
     async def post(self, text, name="部員"):
         return await server.beta_post(FakeRequest({"text": text, "name": name}))
 
-    async def test_private_text_is_not_shared(self):
+    async def test_dash_text_is_shared_without_dash(self):
+        # 「-」は外した形でチャットに出て、櫻井は反応しない
         response = await self.post("- 独り言")
-        self.assertEqual(body_of(response), {"ok": True, "shared": False})
-        self.assertEqual(server.chat_buffer.snapshot(), [])
+        body = body_of(response)
+        self.assertEqual(body["kind"], "silent")
+        self.assertEqual(body["chat"]["text"], "独り言")
+        self.assertEqual([e["text"] for e in server.chat_buffer.snapshot()
+                          if e["src"] == "web"], ["独り言"])
+
+    async def test_heading_text_is_silent(self):
+        response = await self.post("## 見出しです")
+        body = body_of(response)
+        self.assertEqual(body["kind"], "silent")
+        self.assertEqual(body["chat"]["text"], "## 見出しです")
 
     async def test_emoji_only_is_reaction_without_chat(self):
         response = await self.post("🎉")

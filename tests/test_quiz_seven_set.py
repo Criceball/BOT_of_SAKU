@@ -228,7 +228,7 @@ class QuizUiTest(unittest.TestCase):
         app = (ROOT / "web_talk" / "app.js").read_text(encoding="utf-8")
         css = (ROOT / "web_talk" / "style.css").read_text(encoding="utf-8")
         self.assertIn('id="quizScoreboard"', index)
-        self.assertIn('id="quizMeta"', index)
+        self.assertNotIn('id="quizMeta"', index)   # 「第4問／7問・最大50点」は出さない
         self.assertIn('id="oogiriResult"', index)
         self.assertNotIn('id="quizBet"', index)
         self.assertNotIn("quizBet", app)
