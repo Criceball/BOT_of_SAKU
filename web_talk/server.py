@@ -406,6 +406,7 @@ VENDOR_FILES = {
     "quiz-bar-gold.svg": "image/svg+xml",
     "quiz-bar-green.svg": "image/svg+xml",
     "quiz-bar-red.svg": "image/svg+xml",
+    "millionaire.css": "text/css",
 }
 
 
