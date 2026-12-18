@@ -118,7 +118,7 @@ class TopicWiringTest(unittest.TestCase):
         bot = (ROOT / "bot.py").read_text()
         # 自発発言は通知なし
         auto = bot.split("async def auto_talk_once")[1].split("@bot.event")[0]
-        self.assertIn("silent=True", auto)
+        self.assertIn("silent=_stage_server().discord_silent()", auto)
         self.assertIn('name="topic"', bot)
 
     def test_topic_action_blocked_during_event(self):

@@ -1344,7 +1344,7 @@
     if (betaPollInFlight) { betaPollQueued = true; return; }    // 重ねて取りに行かない（終わったらすぐもう一度）
     betaPollInFlight = true;
     try {
-      const r = await fetchTimeout(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}&chat_epoch=${encodeURIComponent(chatEpoch || '')}&name=${encodeURIComponent(betaName || '')}`, { headers: authHeaders() }, 10000);
+      const r = await fetchTimeout(`api/beta/feed?since=${lastSeen}&stage_since=${stageSince}&chat_since=${chatSince}&chat_epoch=${encodeURIComponent(chatEpoch || '')}&name=${encodeURIComponent(betaName || '')}${inActivity ? '&activity=1' : ''}`, { headers: authHeaders() }, 10000);
       if (!r.ok) { betaPollFailures++; return; }
       betaPollFailures = 0;
       const j = await r.json();
@@ -1550,9 +1550,14 @@
   let quizView = null;   // Canvas合成PiP用に、いまのクイズ表示を覚えておく
   let myQuizChoice = null;   // 自分が選んだ選択肢（黄色く光らせる。本人の画面だけ）
   let quizEndsAt = 0, quizCountTimer = null;
+  const QUIZ_COUNTDOWN_SHOW_SECONDS = 15;
+  function quizRemainingSeconds() {
+    return Math.max(0, Math.ceil((quizEndsAt - Date.now()) / 1000));
+  }
   function quizCountText() {
-    // タイマーは数字だけ。選択している人数は出さない
-    return String(Math.max(0, Math.ceil((quizEndsAt - Date.now()) / 1000)));
+    // タイマーは数字だけ。制限20秒のうち残り15秒から表示する
+    const left = quizRemainingSeconds();
+    return left <= QUIZ_COUNTDOWN_SHOW_SECONDS ? String(left) : '';
   }
   // 選択肢の右下に溜まる小さいアイコン。回答中は自分の分だけ、
   // 正解発表ではその選択肢を選んだ全員を選択した速さ順（左が最速）に並べる。
@@ -1585,9 +1590,18 @@
   }
   function tickQuizCount() {
     const el = $('quizCount');
-    if (!quizOn) { el.textContent = ''; return; }
-    el.textContent = quizCountText();
-    el.classList.toggle('urgent', quizEndsAt - Date.now() <= 3000);
+    if (!quizOn) { el.textContent = ''; el.classList.remove('show', 'warning', 'urgent'); return; }
+    const left = quizRemainingSeconds();
+    const text = quizCountText();
+    if (el.textContent !== text) {
+      el.textContent = text;
+      el.classList.remove('tick');
+      void el.offsetWidth;   // 数字が変わるたびに小さく弾むアニメーションを再生
+      if (text) el.classList.add('tick');
+    }
+    el.classList.toggle('show', !!text);
+    el.classList.toggle('warning', left <= 5 && left > 3);
+    el.classList.toggle('urgent', left <= 3);
   }
   function renderQuiz(meta, answer) {
     quizView = { meta, answer };
@@ -1639,7 +1653,7 @@
     quizOn = false;
     clearTimeout(quizTimer);
     clearInterval(quizCountTimer);
-    $('quizCount').textContent = '';
+    $('quizCount').textContent = ''; $('quizCount').classList.remove('show', 'warning', 'urgent', 'tick');
     if (meta && typeof meta.answer === 'number' && meta.q) {
       quizShownQ = meta.q;
       renderQuiz(meta, meta.answer);   // 正解は緑・間違いは赤で、しばらく見せてから消す
@@ -1831,6 +1845,20 @@
   $('chatMsgs').addEventListener('scroll', updateChatDown, { passive: true });
   // URLはクリックできるリンクにする（Discordと同じ青色）。
   // プレビューカードはサーバーが取得した分だけ後から付ける
+  // リンク・カードのクリックでそのサイトへ飛ぶ。アクティビティ内は
+  // iframe の制約で通常の遷移が効かないため、SDK の openExternalLink を使う
+  // （Discord 側で確認ダイアログが出て、外部ブラウザで開く）。
+  function openChatLink(url, event) {
+    if (!/^https?:\/\//i.test(url || '')) return;
+    if (inActivity && window.discordSdk && window.discordSdk.commands
+        && window.discordSdk.commands.openExternalLink) {
+      if (event) event.preventDefault();
+      window.discordSdk.commands.openExternalLink({ url }).catch(() => {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      });
+    }
+    // 通常ブラウザでは <a target="_blank"> の既定動作に任せる
+  }
   const CHAT_URL_RE = /https?:\/\/[^\s<>"'、。）」』】]+/gi;
   function chatUrls(text) {
     const out = [];
@@ -1858,6 +1886,7 @@
       if (!card || !bodyEl.isConnected || bodyEl.querySelector('.linkCard')) return;
       const a = document.createElement('a');
       a.className = 'linkCard'; a.href = card.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      a.addEventListener('click', event => openChatLink(card.url, event));
       const site = document.createElement('div'); site.className = 'linkSite';
       site.textContent = card.site_name || '';
       const title = document.createElement('div'); title.className = 'linkTitle';
@@ -1894,6 +1923,7 @@
         const a = document.createElement('a');
         a.className = 'chatLink'; a.href = url; a.target = '_blank';
         a.rel = 'noopener noreferrer'; a.textContent = url;
+        a.addEventListener('click', event => openChatLink(url, event));
         el.appendChild(a);
         if (tail) el.appendChild(document.createTextNode(tail));
         continue;

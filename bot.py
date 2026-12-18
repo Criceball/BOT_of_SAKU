@@ -270,9 +270,9 @@ async def auto_talk_once() -> None:
     if text:
         if card is not None and card.source_line():
             text = f"{text}\n{card.source_line()}"
-        # 自分から話すときは通知を鳴らさない
+        # アクティビティを開いている人がいるときだけ通知なし（全員共通の仕様）
         await channel.send(text, allowed_mentions=discord.AllowedMentions.none(),
-                           silent=True)
+                           silent=_stage_server().discord_silent())
 
 
 @bot.event
@@ -410,7 +410,7 @@ def history_entry(message) -> dict | None:
         return None
     ident = member_identity(message.author, getattr(message, "guild", None))
     if not ident.get("color"):
-        # 色バー付き埋め込み（サイト投稿）の色を役職色として拾う
+        # 過去の色バー付き埋め込み（サイト投稿）の色を役職色として拾う
         for _e in getattr(message, "embeds", None) or []:
             _c = color_hex(getattr(_e, "color", None))
             if _c:
@@ -484,16 +484,7 @@ def find_sync_channel():
     return None
 
 
-def _color_embed(color):
-    """役職色の縦バー付き埋め込み。色が無ければ None。"""
-    from services import chat_sync
-    role_color = chat_sync.safe_color(color)
-    if not role_color:
-        return None
-    return discord.Embed(color=int(role_color[1:], 16))
-
-
-async def _bridge_post(text: str, color=None) -> bool:
+async def _bridge_post(text: str, color=None, silent=True) -> bool:
     """サイトの投稿・櫻井の返事を同期チャンネルへ bot 名義で書く。
 
     書いたメッセージの ID を記録しておき、自分たちの投稿には反応しない。
@@ -501,15 +492,15 @@ async def _bridge_post(text: str, color=None) -> bool:
     channel = find_sync_channel()
     if channel is None:
         return False
-    # silent: サイトから来た発言は、通知を出さない（Discord のアプリを見ている人に通知が出ないように）
-    embed = _color_embed(color)
-    sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], silent=True, embed=embed,
+    # silent は呼び出し側が決める（アクティビティ在室中だけ通知なし）。
+    # 名前の色は Webhook / bot 投稿では付けられないので通常投稿にする。
+    sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], silent=silent,
                               allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
     return sent.id
 
 
-async def _bridge_post_reply(name: str, text: str, reply_discord_id: str, color=None):
+async def _bridge_post_reply(name: str, text: str, reply_discord_id: str, color=None, silent=True):
     """サイトからの返信を、同期チャンネルで本物の返信として出す。"""
     channel = find_sync_channel()
     if channel is None or not str(reply_discord_id).isdigit():
@@ -517,7 +508,7 @@ async def _bridge_post_reply(name: str, text: str, reply_discord_id: str, color=
     from services import chat_sync
     reference = channel.get_partial_message(int(reply_discord_id))
     sent = await channel.send(chat_sync.format_bot_post(name, text)[:DISCORD_MESSAGE_LIMIT],
-                              reference=reference, silent=True, embed=_color_embed(color),
+                              reference=reference, silent=silent,
                               allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
     return sent.id
@@ -566,7 +557,8 @@ async def _stage_post(channel, text: str, already_in_chat: bool = False) -> None
     """Discord に書き、サイトでも読み上げる。挨拶のように既にチャットへ入れた文は二重に出さない。"""
     if not already_in_chat:
         _stage_server().bot_say(text)
-    sent = await channel.send(text, silent=True, allowed_mentions=discord.AllowedMentions.none())
+    sent = await channel.send(text, silent=_stage_server().discord_silent(),
+                              allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
 
 
@@ -586,8 +578,8 @@ async def start_quiz(channel, starter_key=None) -> None:
         now, items, participants=web_server.stage_state.participants(now, [starter_key]))
     lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
     sent = await channel.send(
-        f"クイズですよ〜！\n{quiz['q']}\n{lines}\n10秒以内に、番号のリアクションで答えてくださいね〜。全員が選んだらそこで終わりますよ〜。",
-        silent=True, allowed_mentions=discord.AllowedMentions.none())
+        f"クイズですよ〜！\n{quiz['q']}\n{lines}\n20秒以内に、番号のリアクションで答えてくださいね〜。全員が選んだらそこで終わりますよ〜。",
+        silent=_stage_server().discord_silent(), allowed_mentions=discord.AllowedMentions.none())
     stage_quiz_message_id = sent.id
     for emoji in NUMBER_EMOJIS:
         await sent.add_reaction(emoji)
@@ -627,7 +619,7 @@ async def start_oogiri(channel, starter_key=None) -> None:
     stage_oogiri_open = True
     sent = await channel.send(
         f"大喜利ですよ〜！お題は「{oogiri_plain(oogiri['prompt'])}」\n2分以内に、このメッセージに返信して回答してくださいね〜。",
-        silent=True, allowed_mentions=discord.AllowedMentions.none())
+        silent=_stage_server().discord_silent(), allowed_mentions=discord.AllowedMentions.none())
     stage_oogiri_message_id = sent.id
     said = _stage_server().bot_say(f"大喜利ですよ〜。お題は、{oogiri_plain(oogiri['prompt'])}")
     _stage_server().set_oogiri_prompt_chat(said.get("chat"), discord_id=sent.id)
@@ -699,7 +691,7 @@ async def _stage_slash(interaction: discord.Interaction, start) -> None:
         await interaction.followup.send(str(e), ephemeral=True)
 
 
-@bot.tree.command(name="quiz", description="ITクイズを出しますよ〜（10秒・番号のリアクションで答えてくださいね）")
+@bot.tree.command(name="quiz", description="ITクイズを出しますよ〜（20秒・番号のリアクションで答えてくださいね）")
 async def quiz_command(interaction: discord.Interaction):
     await _stage_slash(interaction, start_quiz)
 

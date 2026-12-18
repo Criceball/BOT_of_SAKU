@@ -737,6 +737,17 @@ async def link_preview_api(request: web.Request) -> web.Response:
     return web.json_response({"preview": card})
 
 
+def discord_silent(now: float | None = None) -> bool:
+    """Discord 投稿を通知なしにするか。
+
+    suppress_notifications はメッセージ単位で全員共通のため、ユーザーごとに
+    出し分けることはできない。代わりに、アクティビティを開いている人が
+    直近にいるときだけ通知なしにし（Discord を開いている判定）、
+    いないときは通常どおり通知する。
+    """
+    return stage_state.has_activity_presence(time.time() if now is None else now)
+
+
 async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=None, color=None):
     """Web 投稿を同期チャンネルへ出す。戻り値は Discord メッセージID（無ければ None）。
 
@@ -747,7 +758,7 @@ async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=No
         send_reply = discord_bridge.get("post_reply")
         if send_reply:
             try:
-                sent_id = await send_reply(name, text, str(reply_discord_id), color)
+                sent_id = await send_reply(name, text, str(reply_discord_id), color, silent=discord_silent())
                 if sent_id:
                     return sent_id
             except Exception as e:
@@ -756,7 +767,7 @@ async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=No
         if target:
             text = f"> {target['name']}：{target['text'][:80]}\n{text}"
     if DISCORD_WEBHOOK_URL:
-        payload = chat_sync.webhook_payload(name, text, avatar, color)
+        payload = chat_sync.webhook_payload(name, text, avatar, color, silent=discord_silent())
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.post(DISCORD_WEBHOOK_URL, params={"wait": "true"}, json=payload) as resp:
@@ -772,7 +783,7 @@ async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=No
     send = discord_bridge.get("post_user")
     if send:
         try:
-            sent_id = await send(chat_sync.format_bot_post(name, text), color)
+            sent_id = await send(chat_sync.format_bot_post(name, text), color, silent=discord_silent())
             if sent_id:
                 return sent_id if isinstance(sent_id, (int, str)) else True
         except Exception as e:
@@ -809,7 +820,7 @@ async def _send_announce(text: str) -> None:
     if not send:
         return
     try:
-        await send(text)
+        await send(text, silent=discord_silent())
     except Exception as e:
         print(f"[同期] Discord への書き込みに失敗しました: {e!r}", flush=True)
 
@@ -1169,11 +1180,14 @@ async def beta_feed(request: web.Request) -> web.Response:
     # 舞台にいる人の記録（クイズ・大喜利の「全員」判定用）。
     # ログイン時は Discord ID、未ログイン時は接続元で数える。
     _ident = identity_from_request(request)
+    _activity = request.query.get("activity") == "1"
     if _ident:
-        stage_state.note_presence(f"discord:{_ident['id']}", _ident["name"], time.time())
+        stage_state.note_presence(f"discord:{_ident['id']}", _ident["name"], time.time(),
+                                  activity=_activity)
     else:
         stage_state.note_presence(f"web:{client_id(request)}",
-                                  request.query.get("name", ""), time.time())
+                                  request.query.get("name", ""), time.time(),
+                                  activity=_activity)
     try:
         since = int(request.query.get("since", "-1"))
         stage_since = int(request.query.get("stage_since", "-1"))

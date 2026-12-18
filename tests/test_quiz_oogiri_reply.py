@@ -17,15 +17,16 @@ class QuizAllAnsweredTest(unittest.TestCase):
         s.answer_quiz("u1", "a", 1, 2)
         self.assertFalse(s.quiz_all_answered(2))
         s.answer_quiz("u2", "b", 0, 3)
-        self.assertTrue(s.quiz_all_answered(3))   # 10秒を待たずに終了できる
+        self.assertTrue(s.quiz_all_answered(3))   # 20秒を待たずに終了できる
 
-    def test_ten_seconds_limit(self):
+    def test_twenty_seconds_limit(self):
         s = Stage()
         s.note_presence("u1", "a", 0)
         quiz = s.start_quiz(0, ITEMS)
-        self.assertEqual(quiz["ends_at"], 10)
-        self.assertIsNone(s.answer_quiz("u1", "a", 1, 10))   # 10秒経ったら受け付けない
-        self.assertIsNone(s.quiz_view(10))
+        self.assertEqual(quiz["ends_at"], 20)
+        self.assertIsNotNone(s.answer_quiz("u1", "a", 1, 19))
+        self.assertIsNone(s.answer_quiz("u2", "b", 1, 20))   # 20秒経ったら受け付けない
+        self.assertIsNone(s.quiz_view(20))
 
     def test_stale_presence_not_counted(self):
         s = Stage()

@@ -38,7 +38,8 @@ SUPERCHAT_COOLDOWN_SECONDS = 30
 SUPERCHAT_MAX = 50000
 SUPERCHAT_CARD_SECONDS = 9     # スパチャのカードを出す時間（この間は他のイベントを始めない）
 QUIZ_REVEAL_SECONDS = 12       # 正解を見せている時間（この間は他のイベントを始めない）
-QUIZ_SECONDS = 10              # クイズの制限時間（全員が選んだら、この前でも終わる）
+QUIZ_SECONDS = 20              # クイズの制限時間（全員が選んだら、この前でも終わる）
+QUIZ_COUNTDOWN_SHOW_SECONDS = 15  # カウントダウンは残り15秒から表示する
 OOGIRI_SECONDS = 120           # 大喜利の制限時間（全員が答えたら、この前でも終わる）
 PRESENCE_TTL_SECONDS = 20      # この秒数以内にサイトを見ていた人を「舞台にいる人」とみなす
 EVENT_LABELS = {"quiz": "クイズ", "oogiri": "大喜利", "poll": "投票", "superchat": "スパチャ"}
@@ -120,7 +121,7 @@ class Stage:
         self.poll = None           # 受付中の投票
         self.idle_name = None      # サーバーが決めた現在の待機動画（全員で同じものを見る）
         self.idle_until = 0.0      # 次に選び直す時刻
-        self.presence = {}         # 利用者キー -> (名前, 最後にサイトを見た時刻)
+        self.presence = {}         # 利用者キー -> (名前, 最後にサイトを見た時刻, アクティビティ内か)
         self.superchat_until = 0.0  # スパチャのカードが出ている間（イベント排他用）
         self.quiz_reveal_until = 0.0  # クイズの正解を見せている間（イベント排他用）
 
@@ -289,15 +290,28 @@ class Stage:
                 "gauge": gauge, "full": full}
 
     # ---- 舞台にいる人（クイズ・大喜利の「全員」の判定用） ----
-    def note_presence(self, user_key, name, now):
-        """サイトを見ている人を記録する。フィード取得・入室・投稿・操作のたびに呼ぶ。"""
+    def note_presence(self, user_key, name, now, activity=False):
+        """サイトを見ている人を記録する。フィード取得・入室・投稿・操作のたびに呼ぶ。
+
+        activity は Discord アクティビティ内で開いているか。通知の出し分けに使う。
+        同じ人が通常サイトも開いていても、直近のアクティビティ在室は消さない。
+        """
         if not user_key:
             return
-        self.presence[str(user_key)] = (_clean(name, 12) or "参加者", now)
+        key = str(user_key)
+        prev = self.presence.get(key)
+        keep_activity = bool(activity) or bool(
+            prev and len(prev) > 2 and prev[2] and now - prev[1] <= PRESENCE_TTL_SECONDS)
+        self.presence[key] = (_clean(name, 12) or "参加者", now, keep_activity)
         if len(self.presence) > 200:
-            for old in [k for k, (_n, at) in self.presence.items()
-                        if now - at > PRESENCE_TTL_SECONDS]:
+            for old in [k for k, v in self.presence.items()
+                        if now - v[1] > PRESENCE_TTL_SECONDS]:
                 del self.presence[old]
+
+    def has_activity_presence(self, now):
+        """直近に Discord アクティビティを開いている人がいるか。"""
+        return any(len(v) > 2 and v[2] and now - v[1] <= PRESENCE_TTL_SECONDS
+                   for v in self.presence.values())
 
     def participants(self, now, extra=None):
         """開始時点で舞台にいる人の利用者キー集合。
@@ -307,8 +321,8 @@ class Stage:
         （答えた人は回答済みなので、全員判定を遅らせることはない）。
         途中参加でまだ答えていない人も数えない（既に始まっているため）。
         """
-        keys = {k for k, (_n, at) in self.presence.items()
-                if now - at <= PRESENCE_TTL_SECONDS}
+        keys = {k for k, v in self.presence.items()
+                if now - v[1] <= PRESENCE_TTL_SECONDS}
         for k in extra or ():
             if k:
                 keys.add(str(k))
@@ -389,7 +403,8 @@ class Stage:
         # 選択している人数は画面に出さないので送らない（タイマーは数字だけ）
         return {"q": self.quiz["q"], "options": list(self.quiz["options"]),
                 "ends_in": round(max(0.0, self.quiz["ends_at"] - now), 1),
-                "duration": self.quiz.get("duration", QUIZ_SECONDS)}
+                "duration": self.quiz.get("duration", QUIZ_SECONDS),
+                "countdown_show": QUIZ_COUNTDOWN_SHOW_SECONDS}
 
     def oogiri_view(self, now):
         """サイト表示用の大喜利（受付中だけ）。"""
