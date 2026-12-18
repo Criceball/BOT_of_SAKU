@@ -1699,24 +1699,36 @@
   // 音源は鳴らすものだけを読み込む（初期ロードとクイズ開始を重くしない）。
   const QUIZ_SOUND_NAMES = ['start', 'select', 'correct', 'wrong', 'scoreboard', 'final'];
   let quizSoundOn = loadSwitch('quizSoundOn', true);
+  // 名前ごとに「読み込み中の Promise」を持つ。同時に2回来ても読み込みと Audio は1つだけ。
   const quizSoundPlayers = new Map();
+  let quizSoundNow = null;   // 鳴っている音（同時に鳴らすのは1つだけ）
   function stopQuizSounds() {
-    for (const audio of quizSoundPlayers.values()) audio.pause();
+    if (quizSoundNow) quizSoundNow.pause();
+  }
+  function loadQuizSound(name) {
+    if (!quizSoundPlayers.has(name)) {
+      const loading = (async () => {
+        try { await loadScript(`vendor/millionaire-sound-${name}.js`); } catch (_) { return null; }
+        const src = (window.MILLIONAIRE_SOUNDS || {})[name];
+        if (!src) return null;
+        const audio = new Audio(src);
+        audio.volume = 0.55;
+        return audio;
+      })();
+      quizSoundPlayers.set(name, loading);
+      // 失敗したら次に鳴らすとき読み直す
+      loading.then((audio) => { if (!audio) quizSoundPlayers.delete(name); });
+    }
+    return quizSoundPlayers.get(name);
   }
   async function playQuizSound(name) {
     // 音源は1つずつのファイルに分け、鳴らすものだけ読み込む（全部入り
     // 約1.2MBのダウンロードと解析でクイズ開始が固まらないように）。
     if (!quizSoundOn || !QUIZ_SOUND_NAMES.includes(name)) return;
-    let audio = quizSoundPlayers.get(name);
-    if (!audio) {
-      try { await loadScript(`vendor/millionaire-sound-${name}.js`); } catch (_) { return; }
-      const src = (window.MILLIONAIRE_SOUNDS || {})[name];
-      if (!quizSoundOn || !src) return;
-      audio = new Audio(src);
-      audio.volume = 0.55;
-      quizSoundPlayers.set(name, audio);
-    }
+    const audio = await loadQuizSound(name);
+    if (!quizSoundOn || !audio) return;
     stopQuizSounds();   // 前の音（選択時の長い音など）と重ねない
+    quizSoundNow = audio;
     audio.currentTime = 0;
     // 自動再生制限で鳴らせなくても、クイズ進行は止めない
     audio.play().catch(() => {});

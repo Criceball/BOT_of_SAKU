@@ -265,5 +265,17 @@ class QuizVoicePrewarmTest(ServerStateBase):
                             for texts in later))
 
 
+class QuizSoundLoadTest(unittest.TestCase):
+    def test_sound_is_loaded_and_created_once_per_name(self):
+        # 同時に2回鳴らしても Audio は1つ（2つ目が上書きして1つ目が止められなくなるのを防ぐ）
+        app = read("web_talk/app.js")
+        self.assertIn("function loadQuizSound(name)", app)
+        load = app[app.index("function loadQuizSound(name)"):app.index("async function playQuizSound(name)")]
+        # Promise を先に置いてから読み込みを待つ
+        self.assertLess(load.index("quizSoundPlayers.set(name, loading)"), load.index("quizSoundPlayers.get(name)"))
+        self.assertNotIn("quizSoundPlayers.set(name, audio)", app)
+        self.assertIn("quizSoundNow = audio;", app)
+
+
 if __name__ == "__main__":
     unittest.main()

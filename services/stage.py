@@ -7,6 +7,7 @@ Discord や HTTP のことは知らないので単体でテストできる。時
 
 import csv
 import io
+import math
 import random
 import re
 
@@ -122,21 +123,20 @@ def quiz_score(max_points: int, elapsed: float, duration: float) -> int:
     if max_points <= 0 or duration <= 0:
         return 0
     ratio = min(1.0, max(0.0, float(elapsed) / float(duration)))
-    return int(round(max_points * (1 - ratio / 2)))
+    # round() は .5 を偶数側へ寄せるので（42.5→42）、半分は切り上げる
+    return math.floor(max_points * (1 - ratio / 2) + 0.5)
 
 
 _QUIZ_ANSWER_NUMBERS = {"1": 0, "2": 1, "3": 2, "4": 3,
                         "１": 0, "２": 1, "３": 2, "４": 3,
-                        "①": 0, "②": 1, "③": 2, "④": 3,
-                        "a": 0, "b": 1, "c": 2, "d": 3,
-                        "Ａ": 0, "Ｂ": 1, "Ｃ": 2, "Ｄ": 3}
+                        "①": 0, "②": 1, "③": 2, "④": 3}
 
 
 def parse_quiz_answer_text(text, options):
     """Discordへ直接書かれた回答を0始まりの番号にする。違えば None。
 
-    「1」「1番」「①」「A」のような短い指定と、選択肢の文そのものだけを
-    回答として扱う。長い通常発言や、スパチャの金額（5以上）は拾わない。
+    「1」「1番」「①」のような番号と、選択肢の文そのものだけを
+    回答として扱う（英字の a〜d は回答にしない）。長い通常発言や、スパチャの金額（5以上）は拾わない。
     """
     body = str(text or "").strip()
     if not body:
@@ -558,8 +558,11 @@ class Stage:
         quiz_set = self.quiz_set
         result = self.quiz_result(quiz)
         # 前問終了時点の順位を覚えて、順位の移行（上がった／下がった）を出す
+        # まだ誰も点を取っていない（1問目の前）なら順位の移行は出さない（全員同点1位になるため）
+        scored_before = any(p["score"] for p in quiz_set["players"].values())
         for row in self._quiz_ranking():
-            quiz_set["players"][row["user_key"]]["prev_rank"] = row["rank"]
+            quiz_set["players"][row["user_key"]]["prev_rank"] = \
+                row["rank"] if scored_before else None
         for player in quiz_set["players"].values():
             player["gained"] = 0
         for key, entry in quiz.get("answers", {}).items():

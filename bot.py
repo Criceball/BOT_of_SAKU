@@ -582,11 +582,31 @@ async def _bridge_post_reply(name: str, text: str, reply_discord_id: str, color=
     return sent.id
 
 
+# 出題メッセージへの投稿・編集を1本の列にする。結果の編集が遅れて次問の文を上書きしないように。
+_quiz_msg_lock = asyncio.Lock()
+_quiz_reaction_warned = False   # 「リアクションを消す権限が無い」は1回だけ出す
+
+
+def _quiz_msg_run(coro) -> asyncio.Task:
+    """出題メッセージの操作を、順番に走るタスクにして始める。
+
+    呼び出し側が待ち時間で打ち切られても（wait_for）、送信や編集は最後まで走る。
+    途中で止めると「送れたのに id を覚えていない」ことになるため。呼び出し側は shield で待つ。
+    """
+    async def run():
+        async with _quiz_msg_lock:
+            return await coro
+    task = asyncio.create_task(run())
+    stage_tasks.add(task)
+    task.add_done_callback(stage_tasks.discard)
+    return task
+
+
 async def _bridge_post_quiz_question(quiz) -> bool:
     channel = find_sync_channel()
     if channel is None:
         return False
-    return await _post_quiz_question(channel, quiz)
+    return await asyncio.shield(_quiz_msg_run(_post_quiz_question(channel, quiz)))
 
 
 async def _bridge_post_quiz_result(text: str, final: bool = False) -> bool:
@@ -594,7 +614,7 @@ async def _bridge_post_quiz_result(text: str, final: bool = False) -> bool:
     channel = find_sync_channel()
     if channel is None or stage_quiz_message_id is None:
         return False
-    return await _edit_quiz_message(channel, text)
+    return await asyncio.shield(_quiz_msg_run(_edit_quiz_message(channel, text)))
 
 
 async def _bridge_finish_quiz(reason: str = "time") -> bool:
@@ -898,6 +918,7 @@ async def scoin_adjust_command(interaction: discord.Interaction,
 
 @bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    global _quiz_reaction_warned
     # クイズの番号リアクションを答えとして受け取る。押したリアクションはすぐ消して、正解・不正解を書く
     if bot.user and payload.user_id == bot.user.id:
         return
@@ -917,7 +938,11 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         f"discord:{payload.user_id}", name, idx, time.time(), avatar=avatar)
     try:
         await channel.get_partial_message(payload.message_id).remove_reaction(payload.emoji, member or discord.Object(id=payload.user_id))
-    except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。理由をログに出す
+    except discord.Forbidden as e:   # 「メッセージの管理」権限がないと消せない。何度も出さない
+        if not _quiz_reaction_warned:
+            _quiz_reaction_warned = True
+            print(f"[クイズ] リアクションを消せませんでした（権限がありません）: {e!r}", flush=True)
+    except Exception as e:   # 消せなくても回答は数える。ここで落ちると全員回答の終了判定が飛ぶ
         print(f"[クイズ] リアクションを消せませんでした: {e!r}", flush=True)
     if not accepted:
         return   # 2回目以降の答えと、時間切れのあとは数えない
@@ -974,7 +999,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
             await _finish_oogiri_now(message.channel, "all")
             return
 
-    # クイズ中は、番号（1〜4）・A〜D・選択肢そのものを書いても参戦できる。
+    # クイズ中は、番号（1〜4・①〜④）・選択肢そのものを書いても参戦できる。
     # スパチャの数字判定より先に見る（「1」がスパチャにならないように）。
     # 回答はチャットにも出し、AIの通常返信には回さない。
     quiz_now = web_server.stage_state.quiz

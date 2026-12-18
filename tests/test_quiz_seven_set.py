@@ -49,6 +49,9 @@ class QuizScoreTest(unittest.TestCase):
         self.assertEqual(quiz_score(50, 999, 20), 25)
         self.assertEqual(quiz_score(0, 1, 20), 0)
         self.assertEqual(quiz_score(50, 1, 0), 0)
+        # 半分は切り上げる（round() の偶数丸めだと 42.5→42 になっていた）
+        self.assertEqual(quiz_score(50, 6, 20), 43)
+        self.assertEqual(quiz_score(50, 4, 20), 45)      # 50×0.9=45 ちょうど
 
     def test_wrong_and_unanswered_are_zero(self):
         s = Stage()
@@ -126,6 +129,23 @@ class QuizSetFlowTest(unittest.TestCase):
         self.assertEqual(rows["追走"]["rank"], 1)
         self.assertEqual(rows["追走"]["rank_delta"], 1)    # ▲1
         self.assertEqual(rows["先行"]["rank_delta"], -1)   # ▼1
+
+    def test_no_arrow_until_someone_has_points(self):
+        s = Stage()
+        s.start_quiz_set(0, ITEMS, participants={"u1", "u2"})
+        # 1問目は全員0点で同順位。▼も▲も出さない
+        summary = run_question(s, 0, [("u1", "追走", 0, 2), ("u2", "先行", 0, 2)])
+        for row in summary["ranking"]:
+            self.assertIsNone(row["prev_rank"])
+            self.assertEqual(row["rank_delta"], 0)
+        quiz = s.advance_quiz_set(25)
+        self.assertEqual(quiz["question_no"], 2)
+        # 2問目で初めて得点が入る。0点だった人は2位になっても、前問の順位が無いので▼は出ない
+        summary = run_question(s, 25, [("u1", "追走", 1, 1), ("u2", "先行", 0, 1)])
+        rows = {r["name"]: r for r in summary["ranking"]}
+        self.assertEqual(rows["先行"]["rank"], 2)
+        self.assertIsNone(rows["先行"]["prev_rank"])
+        self.assertEqual(rows["先行"]["rank_delta"], 0)
 
     def test_mid_join_and_all_answered(self):
         s = Stage()
