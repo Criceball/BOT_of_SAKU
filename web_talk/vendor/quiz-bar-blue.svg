@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 80" preserveAspectRatio="none">
+<defs>
+<linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#2b55c4"/><stop offset=".42" stop-color="#12307e"/>
+<stop offset=".58" stop-color="#0a1e6e"/><stop offset="1" stop-color="#050f3d"/>
+</linearGradient>
+<linearGradient id="sheen" x1="0" y1="0" x2="1" y2="0">
+<stop offset="0" stop-color="#ffffff" stop-opacity="0"/>
+<stop offset=".5" stop-color="#ffffff" stop-opacity=".20"/>
+<stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+</linearGradient>
+<pattern id="diamonds" width="28" height="28" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+<path d="M0 0H28V28" fill="none" stroke="#ffffff" stroke-opacity=".07" stroke-width="1"/>
+</pattern>
+<clipPath id="clip"><polygon points="18,3 382,3 397,40 382,77 18,77 3,40"/></clipPath>
+</defs>
+<g clip-path="url(#clip)">
+<rect width="400" height="80" fill="url(#g)"/>
+<rect width="400" height="80" fill="url(#diamonds)"/>
+<rect width="400" height="34" fill="url(#sheen)"/>
+<rect y="58" width="400" height="22" fill="#000000" opacity=".22"/>
+</g>
+<polygon points="18,3 382,3 397,40 382,77 18,77 3,40" fill="none" stroke="#7fd0ff" stroke-width="2.5" vector-effect="non-scaling-stroke"/>
+<polygon points="24,9 376,9 388,40 376,71 24,71 12,40" fill="none" stroke="#bfe6ff" stroke-opacity=".55" stroke-width="1" vector-effect="non-scaling-stroke"/>
+</svg>

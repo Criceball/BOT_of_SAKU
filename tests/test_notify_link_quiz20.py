@@ -55,7 +55,7 @@ class WiringTest(unittest.TestCase):
         bot = Path("bot.py").read_text(encoding="utf-8")
         self.assertNotIn("_color_embed", bot)
         self.assertIn("silent=_stage_server().discord_silent()", bot)
-        self.assertIn("20秒以内に、番号のリアクションで", bot)
+        self.assertIn("番号のリアクションか、番号（1〜4）を書いて", bot)
         css = Path("web_talk/style.css").read_text(encoding="utf-8")
         self.assertIn("#quizCount.show", css)
         self.assertIn("#quizCount.warning", css)

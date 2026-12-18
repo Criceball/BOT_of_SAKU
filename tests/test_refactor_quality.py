@@ -279,7 +279,7 @@ class BetaPostRouteTest(ServerStateTestBase):
     async def test_stage_command(self):
         started = []
 
-        async def fake_start_quiz(user_key=None):
+        async def fake_start_quiz(user_key=None, **kwargs):
             started.append(user_key)
 
         with mock.patch.object(server, "start_quiz_from_web", fake_start_quiz):

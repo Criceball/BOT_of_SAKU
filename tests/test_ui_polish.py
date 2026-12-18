@@ -164,8 +164,8 @@ class RealDeviceFixTest(unittest.TestCase):
         for strong in ("drop-shadow(0 0 6px", "drop-shadow(0 0 8px",
                        "box-shadow: 0 0 6px rgba(60,160,255,.8)"):
             self.assertNotIn(strong, CSS)
-        for color in ("%232fae4e", "%23d9a514", "%23c62828"):   # 緑・黄・赤の塗りは残す
-            self.assertIn(color, CSS)
+        for asset in ("quiz-bar-green.svg", "quiz-bar-gold.svg", "quiz-bar-red.svg"):
+            self.assertIn(asset, CSS)   # 緑・黄・赤は画像素材で残す
 
     def test_picks_smaller_and_further_right(self):
         self.assertIn(".quizPicks { position: absolute; right: 3%;", CSS)

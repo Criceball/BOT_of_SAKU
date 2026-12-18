@@ -197,7 +197,9 @@ class QuizTextAndPayoutTest(unittest.IsolatedAsyncioTestCase):
         spoken = self.server.quiz_spoken_text(quiz, "time", summary)
         self.assertIn(quiz["why"], display)       # 表示には解説が入る
         self.assertNotIn(quiz["why"], spoken)     # 読み上げには入らない
-        self.assertIn("最終ランキング", display)
+        self.assertNotIn("最終ランキング", display)  # 総合順位は別メッセージ
+        self.assertIn("最終ランキング",
+                      self.server.quiz_final_ranking_text(summary))
         self.assertIn("優勝", spoken)
 
     async def test_payout_once_at_set_end(self):
@@ -231,11 +233,10 @@ class QuizUiTest(unittest.TestCase):
         self.assertNotIn('id="quizBet"', index)
         self.assertNotIn("quizBet", app)
         self.assertIn("showQuizScoreboard", app)
-        self.assertIn("countUpScore", app)
+        self.assertNotIn("countUpScore", app)  # 入場・数え上げアニメーションは無し
         self.assertIn("#quizScoreboard", css)
         self.assertIn("prefers-reduced-motion", css)
-        # 動きはPremium寄り（オーバーシュートなし・350〜600ms中心）
-        self.assertIn("cubic-bezier(0.4, 0, 0.2, 1)", css)
+        self.assertNotIn("quizBarIn", css)
 
 
 if __name__ == "__main__":

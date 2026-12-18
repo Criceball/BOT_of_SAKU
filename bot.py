@@ -553,6 +553,14 @@ def register_web_bridge() -> None:
         resolve_member=_bridge_resolve_member, sync_guild_id=_bridge_sync_guild_id)
 
 
+# サイト投稿が bot の on_ready より前に来ても捨てないよう、橋渡し自体は
+# 起動直後から登録しておく（同期チャンネルは投稿時に探す）。
+try:
+    register_web_bridge()
+except Exception as e:
+    print(f"[同期] 橋渡しの事前登録に失敗しました: {e!r}", flush=True)
+
+
 async def _stage_post(channel, text: str, already_in_chat: bool = False) -> None:
     """Discord に書き、サイトでも読み上げる。挨拶のように既にチャットへ入れた文は二重に出さない。
 
@@ -596,7 +604,7 @@ async def _post_quiz_question(channel, quiz) -> bool:
     lines = "\n".join(f"{NUMBER_EMOJIS[i]} {o}" for i, o in enumerate(quiz["options"]))
     text = (f"クイズですよ〜！第{quiz['question_no']}問／{quiz['total_questions']}問"
             f"（最大{quiz['max_points']}点）\n{quiz['q']}\n{lines}\n"
-            "20秒以内に、番号のリアクションで答えてくださいね〜。"
+            "20秒以内に、番号のリアクションか、番号（1〜4）を書いて答えてくださいね〜。"
             "速く正解するほど点が高くなりますよ〜。全員が選んだらそこで終わりますよ〜。")
     if not web_server.reserve_announce(text):
         return True   # 同じ出題が既に出ている（二重に出さない）
@@ -610,14 +618,16 @@ async def _post_quiz_question(channel, quiz) -> bool:
     return True
 
 
-async def start_quiz(channel, starter_key=None) -> None:
+async def start_quiz(channel, starter_key=None, starter_name=None, starter_avatar=None) -> None:
     """7問セットを開始する。進行（合間5秒・順位・最終ランキング）はサーバー側が持つ。"""
     web_server = _stage_server()
 
     async def post_question(quiz):
         return await _post_quiz_question(channel, quiz)
 
-    await web_server.start_quiz_from_web(starter_key, post_question=post_question)
+    await web_server.start_quiz_from_web(
+        starter_key, post_question=post_question,
+        starter_name=starter_name, starter_avatar=starter_avatar)
 
 
 async def _finish_quiz_now(channel, reason: str = "time") -> bool:
@@ -695,8 +705,15 @@ async def handle_stage_command(message: discord.Message, text: str) -> bool:
     if not kind:
         return False
     from services.stage import StageError
+    ident = await resolve_member_identity(message.author, getattr(message, "guild", None))
+    _stage_server().chat_add(ident["name"], text, avatar=ident["avatar"], color=ident["color"],
+                             src="discord", discord_id=message.id)
     try:
-        await (start_quiz if kind == "quiz" else start_oogiri)(message.channel, starter_key=f"discord:{message.author.id}")
+        if kind == "quiz":
+            await start_quiz(message.channel, starter_key=f"discord:{message.author.id}",
+                             starter_name=ident["name"], starter_avatar=ident["avatar"])
+        else:
+            await start_oogiri(message.channel, starter_key=f"discord:{message.author.id}")
     except StageError as e:
         await message.channel.send(str(e))
     return True
@@ -859,6 +876,23 @@ async def sync_channel_reply(message: discord.Message) -> None:
             await _finish_oogiri_now(message.channel, "all")
             return
 
+    # クイズ中は、番号（1〜4）・A〜D・選択肢そのものを書いても参戦できる。
+    # スパチャの数字判定より先に見る（「1」がスパチャにならないように）。
+    # 回答はチャットにも出し、AIの通常返信には回さない。
+    quiz_now = web_server.stage_state.quiz
+    if quiz_now:
+        from services.stage import parse_quiz_answer_text
+        answer_index = parse_quiz_answer_text(text, quiz_now.get("options") or [])
+        if answer_index is not None:
+            accepted = web_server.stage_state.answer_quiz(
+                user_key, name, answer_index, time.time(), avatar=avatar)
+            web_server.chat_add(name, text, avatar=avatar, src="discord",
+                                color=color, discord_id=message.id)
+            web_server.stage_comment(name, text)
+            if accepted and web_server.stage_state.quiz_all_answered(time.time()):
+                await _finish_quiz_now(message.channel, "all")
+            return
+
     # 0〜50000 の数字だけの発言は、スパチャ（サイトで読み上げ、Discord にも書く）
     if STAGE_SUPERCHAT_RE.fullmatch(text):
         try:
@@ -889,23 +923,29 @@ async def sync_channel_reply(message: discord.Message) -> None:
     if await handle_stage_command(message, text):
         return
 
-    # この発言は、サイトの右から左へ流れるコメントにも出す
+    # この発言は、サイトの右から左へ流れるコメントにも出す。
+    # チャット一覧へは返事の生成より先に入れる（AIの上限や失敗で
+    # Discord→サイトの同期まで消えないように）。
     web_server.stage_comment(name, text)
+    reply_to = None
+    ref = getattr(message, "reference", None)
+    resolved = getattr(ref, "resolved", None) if ref else None
+    if resolved is not None and getattr(resolved, "clean_content", ""):
+        reply_to = {"discord_id": str(resolved.id),
+                    "name": member_identity(resolved.author, getattr(message, "guild", None))["name"],
+                    "text": resolved.clean_content.strip()[:200]}
+    user_chat = web_server.chat_add(name, text, avatar=avatar, src="discord",
+                                    color=color, discord_id=message.id,
+                                    reply_to=reply_to)
     if not web_server.model_budget.any_available(web_server.WEB_CHAIN):
         return
     greeting = web_server.stage_greet(name)   # 新しい発言者なら入室挨拶
     # 挨拶と返事は意味の切れ目で区切り、別メッセージで順番に出す
     try:
         async with message.channel.typing():
-            reply_to = None
-            ref = getattr(message, "reference", None)
-            resolved = getattr(ref, "resolved", None) if ref else None
-            if resolved is not None and getattr(resolved, "clean_content", ""):
-                reply_to = {"discord_id": str(resolved.id),
-                            "name": member_identity(resolved.author, getattr(message, "guild", None))["name"],
-                            "text": resolved.clean_content.strip()[:200]}
             entry = await web_server.beta_reply(name, text, is_crazy(text), avatar=avatar,
-                                                color=color, reply_to=reply_to)
+                                                color=color, reply_to=reply_to,
+                                                user_chat=user_chat)
     except Exception as e:
         print(f"[同期] 返事を作れませんでした: {e!r}", flush=True)
         if greeting:
