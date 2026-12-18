@@ -24,4 +24,10 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
-Source: https://github.com/mistermantas/millionaire-js (dist/main.css, adapted in millionaire.css)
+Source: https://github.com/mistermantas/millionaire-js
+Used here: dist/main.css (adapted in millionaire.css) and the sound files in
+millionaire-sounds.js (lets_play, final_answer, correct_answer,
+wrong_answer, next, you_won_million, embedded as data URIs). The upstream React components were converted to this
+app's plain HTML/CSS/JS rather than bundled as React.
+Note: the sound files may originate from the TV programme; they are used
+here for educational, in-club use at the project owner's direction.

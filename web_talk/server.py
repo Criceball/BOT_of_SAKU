@@ -407,6 +407,8 @@ VENDOR_FILES = {
     "quiz-bar-green.svg": "image/svg+xml",
     "quiz-bar-red.svg": "image/svg+xml",
     "millionaire.css": "text/css",
+    # millionaire-js の音源（data URI同梱。クイズ開始時に遅延読み込みする）
+    "millionaire-sounds.js": "text/javascript",
 }
 
 

@@ -1653,6 +1653,45 @@
   let quizView = null;   // Canvas合成PiP用に、いまのクイズ表示を覚えておく
   let myQuizChoice = null;   // 自分が選んだ選択肢（黄色く光らせる。本人の画面だけ）
   let quizEndsAt = 0, quizCountTimer = null;
+  // millionaire-js の音源。React本体は組み込まず、上流コンポーネント
+  // （QuestionContainer / AnswerBtn / BestScoreTable）の構造と音の
+  // タイミングだけを、この画面のHTML/CSS/JSへ変換して使っている。
+  // 音源は最初に鳴らす時まで読み込まない（初期ロードを重くしない）。
+  const QUIZ_SOUND_NAMES = ['start', 'select', 'correct', 'wrong', 'scoreboard', 'final'];
+  let quizSoundOn = loadSwitch('quizSoundOn', true);
+  const quizSoundPlayers = new Map();
+  let quizSoundsPromise = null;
+  function loadQuizSounds() {
+    if (window.MILLIONAIRE_SOUNDS) return Promise.resolve(window.MILLIONAIRE_SOUNDS);
+    if (!quizSoundsPromise) {
+      quizSoundsPromise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'vendor/millionaire-sounds.js';
+        script.onload = () => resolve(window.MILLIONAIRE_SOUNDS || {});
+        script.onerror = reject;
+        document.head.appendChild(script);
+      }).catch(() => ({}));   // 読めなくてもクイズ進行は止めない
+    }
+    return quizSoundsPromise;
+  }
+  function stopQuizSounds() {
+    for (const audio of quizSoundPlayers.values()) audio.pause();
+  }
+  async function playQuizSound(name) {
+    if (!quizSoundOn || !QUIZ_SOUND_NAMES.includes(name)) return;
+    const sounds = await loadQuizSounds();
+    if (!quizSoundOn || !sounds[name]) return;
+    let audio = quizSoundPlayers.get(name);
+    if (!audio) {
+      audio = new Audio(sounds[name]);
+      audio.volume = 0.55;
+      quizSoundPlayers.set(name, audio);
+    }
+    stopQuizSounds();   // 前の音（選択時の長い音など）と重ねない
+    audio.currentTime = 0;
+    // 自動再生制限で鳴らせなくても、クイズ進行は止めない
+    audio.play().catch(() => {});
+  }
   const QUIZ_COUNTDOWN_SHOW_SECONDS = 15;
   function quizRemainingSeconds() {
     return Math.max(0, Math.ceil((quizEndsAt - Date.now()) / 1000));
@@ -1759,10 +1798,45 @@
     const wait = (typeof meta.ends_in === 'number' ? meta.ends_in + 15 : 25) * 1000;
     quizTimer = setTimeout(() => finishQuiz({}), wait);
     showQuizVideo();   // 読み上げ中でも待たずに司会者姿へ（idle の切り替え待ちにしない）
+    if ((meta.question_no || 1) === 1) playQuizSound('start');
   }
   // ---- 順位カード：ミリオネアの青と金で見せる（入場・並び替えアニメーションは無し） ----
   let quizScoreShownKey = null;
   let quizScoreboardView = null;   // Canvas合成PiP用
+  // BestScoreTable の1行分。既存の行要素は player_id で使い回す
+  function quizScoreRowEl(row, existing) {
+    let el = existing.get(row.player_id);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'quizScoreRow';
+      el.dataset.playerId = row.player_id;
+      el.innerHTML = '<span class="quizScoreRank"></span>'
+        + '<span class="quizScoreAvatar"></span>'
+        + '<span class="quizScoreName"></span>'
+        + '<span class="quizScoreDelta"></span>'
+        + '<span class="quizScoreGain"></span>'
+        + '<span class="quizScorePoints"></span>';
+    }
+    el.classList.toggle('top', row.rank === 1);
+    el.querySelector('.quizScoreRank').textContent = `${row.rank}位`;
+    const avatar = el.querySelector('.quizScoreAvatar');
+    avatar.textContent = '';
+    if (row.avatar && /^https:\/\/cdn\.discordapp\.com\//.test(row.avatar)) {
+      const img = document.createElement('img');
+      img.src = row.avatar; img.alt = '';
+      img.onerror = () => { img.remove(); avatar.textContent = [...(row.name || '参')][0]; };
+      avatar.appendChild(img);
+    } else avatar.textContent = [...(row.name || '参')][0];
+    el.querySelector('.quizScoreName').textContent = row.name || '参加者';
+    const delta = row.rank_delta || 0;
+    const deltaEl = el.querySelector('.quizScoreDelta');
+    deltaEl.textContent = delta > 0 ? `▲${delta}` : delta < 0 ? `▼${-delta}` : '';
+    deltaEl.className = `quizScoreDelta ${delta > 0 ? 'up' : delta < 0 ? 'down' : ''}`;
+    el.querySelector('.quizScoreGain').textContent = row.gained ? `+${row.gained}` : '';
+    el.dataset.score = row.score;
+    el.querySelector('.quizScorePoints').textContent = `${row.score}点`;   // 数え上げアニメーションは無し
+    return el;
+  }
   function showQuizScoreboard(board, fromSnapshot = false) {
     if (!board || !Array.isArray(board.ranking)) return;
     const key = `${board.set_id || ''}:${board.question_no}:${board.final ? 'f' : 'q'}`;
@@ -1770,6 +1844,7 @@
     if (fromSnapshot && key === quizScoreShownKey && !$('quizScoreboard').hidden) return;
     quizScoreShownKey = key;
     quizScoreboardView = board;
+    playQuizSound(board.final ? 'final' : 'scoreboard');
     quizBackgroundOn = true;
     showQuizVideo();   // 途中順位・総合順位でも背景はquiz.mp4
     const box = $('quizScoreboard'), rows = $('quizScoreRows');
@@ -1781,40 +1856,7 @@
       ? '総合スコアがそのままS-coinになりますよ〜'
       : `第${board.question_no}問／${board.total_questions}問 終了・次へ進みますよ〜`) + more;
     const existing = new Map([...rows.children].map(el => [el.dataset.playerId, el]));
-    const next = board.ranking.slice(0, 4).map((row, i) => {
-      let el = existing.get(row.player_id);
-      if (!el) {
-        el = document.createElement('div');
-        el.className = 'quizScoreRow';
-        el.dataset.playerId = row.player_id;
-        el.innerHTML = '<span class="quizScoreRank"></span>'
-          + '<span class="quizScoreAvatar"></span>'
-          + '<span class="quizScoreName"></span>'
-          + '<span class="quizScoreDelta"></span>'
-          + '<span class="quizScoreGain"></span>'
-          + '<span class="quizScorePoints"></span>';
-      }
-      el.classList.toggle('top', row.rank === 1);
-      el.querySelector('.quizScoreRank').textContent = `${row.rank}位`;
-      const avatar = el.querySelector('.quizScoreAvatar');
-      avatar.textContent = '';
-      if (row.avatar && /^https:\/\/cdn\.discordapp\.com\//.test(row.avatar)) {
-        const img = document.createElement('img');
-        img.src = row.avatar; img.alt = '';
-        img.onerror = () => { img.remove(); avatar.textContent = [...(row.name || '参')][0]; };
-        avatar.appendChild(img);
-      } else avatar.textContent = [...(row.name || '参')][0];
-      el.querySelector('.quizScoreName').textContent = row.name || '参加者';
-      const delta = row.rank_delta || 0;
-      const deltaEl = el.querySelector('.quizScoreDelta');
-      deltaEl.textContent = delta > 0 ? `▲${delta}` : delta < 0 ? `▼${-delta}` : '';
-      deltaEl.className = `quizScoreDelta ${delta > 0 ? 'up' : delta < 0 ? 'down' : ''}`;
-      el.querySelector('.quizScoreGain').textContent = row.gained ? `+${row.gained}` : '';
-      const points = el.querySelector('.quizScorePoints');
-      el.dataset.score = row.score;
-      points.textContent = `${row.score}点`;   // 数え上げアニメーションは無し
-      return el;
-    });
+    const next = board.ranking.slice(0, 4).map(row => quizScoreRowEl(row, existing));
     rows.textContent = '';
     next.forEach(el => rows.appendChild(el));
     $('quizOverlay').hidden = true;
@@ -1846,6 +1888,7 @@
       quizShownQ = meta.q;
       quizShownNo = meta.question_no || quizShownNo;
       renderQuiz(meta, meta.answer);   // 正解は緑・間違いは赤で短く見せてから順位カードへ
+      playQuizSound(myQuizChoice !== null && myQuizChoice !== meta.answer ? 'wrong' : 'correct');
       $('quizOverlay').classList.remove('enter');
       $('quizOverlay').classList.add('reveal');
       clearTimeout(quizHideTimer);
@@ -2729,6 +2772,7 @@
     el.addEventListener('click', async () => {
       if (!betaOn || !quizOn || myQuizChoice !== null) return;
       myQuizChoice = i;   // 自分の選択はすぐ黄色く光らせる（選び直しはできない）
+      playQuizSound('select');
       if (quizView) renderQuiz(quizView.meta, null);
       const j = await stageAction({ action: 'quiz_answer', index: i });
       if (!j || j.selected !== i) {   // 受け付けられなかったら戻す
@@ -2817,6 +2861,12 @@
     closeEmojiPanel(true);
   });
   $('subtitleSwitch').onchange = e => { if (!e.target.checked) $('subtitle').hidden = true; };
+  $('quizSoundSwitch').checked = quizSoundOn;
+  $('quizSoundSwitch').onchange = e => {
+    quizSoundOn = e.target.checked;
+    saveSwitch('quizSoundOn', quizSoundOn);
+    if (!quizSoundOn) stopQuizSounds();
+  };
 
 
   // 声入力はデフォルトでオン、手入力はデフォルトでオフ（それぞれ、この画面で切り替えられる）
