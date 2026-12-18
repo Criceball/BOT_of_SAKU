@@ -879,7 +879,11 @@ def scoin_ranking_text() -> str:
 async def scoin_command(interaction: discord.Interaction):
     await scoin.ledger.ensure_loaded()
     name = member_identity(interaction.user, interaction.guild)["name"]
-    acct = scoin.ledger.ensure_account(interaction.user.id, name, time.time())
+    try:
+        acct = scoin.ledger.ensure_account(interaction.user.id, name, time.time())
+    except scoin.ScoinError as e:
+        await interaction.response.send_message(str(e), ephemeral=True)
+        return
     lines = [f"{name}さんのS-coinは {acct.balance:,} S ですよ〜{scoin_storage_note()}"]
     for entry in scoin.ledger.history(interaction.user.id, 5):
         sign = "+" if entry["delta"] > 0 else ""
@@ -1036,7 +1040,11 @@ async def sync_channel_reply(message: discord.Message) -> None:
             await _send_sakurai(message.channel, scoin_ranking_text(),
                                 reply_to_id=message.id)
         else:
-            acct = scoin.ledger.ensure_account(message.author.id, name, time.time())
+            try:
+                acct = scoin.ledger.ensure_account(message.author.id, name, time.time())
+            except scoin.ScoinError as e:
+                await _send_sakurai(message.channel, str(e), reply_to_id=message.id)
+                return
             await _send_sakurai(
                 message.channel,
                 f"{name}さんのS-coinは {acct.balance:,} S ですよ〜{scoin_storage_note()}",
