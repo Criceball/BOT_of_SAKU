@@ -111,7 +111,7 @@ class ServerAnnounceAndQuizStartTest(unittest.IsolatedAsyncioTestCase):
                        server.ANNOUNCE_GAP_SECONDS,
                        server.bot_drive.get_text)
 
-        async def post_bot(text, silent=True):
+        async def post_bot(text, silent=True, reply_to_id=None):
             self.sent.append(text)
             return True
 

@@ -112,9 +112,76 @@ def safe_color(color):
     return c if _COLOR_RE.match(c) else None
 
 
+# ---- ニコニコ風コメントコマンド ----
+# ニコニコではコマンド欄と本文が分かれているが、Discord / アプリの入力欄は
+# 1つしかないので、先頭の [red big ue] の形で受ける。コマンド付きは
+# 「-」「#」と同じく櫻井は返事せず、チャットと弾幕に出すだけにする
+# （色付きコメントのたびに AI が返事して回数を食わないように）。
+# 同じ種類のコマンドが複数あれば、ニコニコと同じく左にあるものを優先する。
+NICO_COLORS = {
+    "white": "#FFFFFF", "red": "#FF0000", "pink": "#FF8080",
+    "orange": "#FFC000", "yellow": "#FFFF00", "green": "#00FF00",
+    "cyan": "#00FFFF", "blue": "#0000FF", "purple": "#C000FF",
+    "black": "#000000",
+    # プレミアム色
+    "white2": "#CCCC99", "red2": "#CC0033", "pink2": "#FF33CC",
+    "orange2": "#FF6600", "yellow2": "#999900", "green2": "#00CC66",
+    "cyan2": "#00CCCC", "blue2": "#3399FF", "purple2": "#6633CC",
+    "black2": "#666666",
+    # プレミアム色の別名（ニコニコではどちらでも同じ色）
+    "niconicowhite": "#CCCC99", "truered": "#CC0033",
+    "passionorange": "#FF6600", "madyellow": "#999900",
+    "elementalgreen": "#00CC66", "marineblue": "#3399FF",
+    "nobleviolet": "#6633CC",
+}
+NICO_SIZES = ("small", "medium", "big")
+NICO_POSITIONS = ("ue", "shita", "naka")
+NICO_TEXT_LIMIT = 75        # ニコニコの動画コメントと同じ上限（弾幕に出す分）
+_NICO_COMMAND_RE = re.compile(r"^\[([^\[\]\n]{1,80})\]\s*(.+)$", re.S)
+
+
+def parse_nico_comment(text):
+    """「[red big ue] 本文」を弾幕用に分解する。コマンドでなければ None。
+
+    戻り値は {"text", "color", "size", "position"}。色・大きさ・位置は
+    省略時の既定（白・medium・naka）を入れて返す。知らない言葉が混ざった
+    角括弧は通常の発言として扱い、本文を勝手に削らない。
+    """
+    m = _NICO_COMMAND_RE.match(str(text or "").strip())
+    if not m:
+        return None
+    body = m.group(2).strip()
+    if not body:
+        return None
+    color = size = position = None
+    for token in m.group(1).replace("　", " ").split():
+        word = token.lower()
+        if word in NICO_COLORS or _COLOR_RE.match(word):
+            if color is None:   # 同種は左優先
+                color = NICO_COLORS.get(word, word.upper())
+        elif word in NICO_SIZES:
+            if size is None:
+                size = word
+        elif word in NICO_POSITIONS:
+            if position is None:
+                position = word
+        else:
+            return None
+    if color is None and size is None and position is None:
+        return None
+    return {
+        "text": body[:NICO_TEXT_LIMIT],
+        "color": color or NICO_COLORS["white"],
+        "size": size or "medium",
+        "position": position or "naka",
+    }
+
+
 def is_silent(text):
-    """「-」（独り言）と「#」（見出し）で始まる発言は、AI は返事せず、チャットとコメントに出すだけ。"""
-    return str(text or "").strip().startswith(("-", "－", "#", "＃"))
+    """「-」（独り言）・「#」（見出し）・ニコニコ風コマンドで始まる発言は、
+    AI は返事せず、チャットとコメントに出すだけ。"""
+    return (str(text or "").strip().startswith(("-", "－", "#", "＃"))
+            or parse_nico_comment(text) is not None)
 
 
 def strip_dash(text):
@@ -190,24 +257,28 @@ def embed_text(embeds):
 class AnnounceCoalescer:
     """櫻井の Discord 投稿を、意味の切れ目で区切って順番に出すための判定。
 
-    add() で溜め、flush_segments() で区切りごとの本文一覧を返す。
-    separate=True の発言（挨拶・返事・クイズ出題・結果発表など、意味の
-    まとまりが違うもの）は前後の発言と1件にまとめず、単独の区切りにする。
-    separate=False の断片だけが直前の区切りにくっつく。
-    同じ文の二重投稿は、直近の区切り全体を見て dedupe_seconds 以内なら
-    捨てる（経路が重なっても並ばない）。時刻は呼び出し側が渡す。
+    Discord は同じ作者の連続メッセージ（目安として7分以内）を1つの
+    ヘッダーにまとめて表示する。別メッセージにするだけでは見た目は
+    区切れないため、各区切りには返信先（reply_to_id）を持たせられる。
+    返信メッセージは既存グループに入らず、新しいヘッダーで表示される。
+
+    separate=True の発言は単独の区切りにし、separate=False の断片だけが
+    直前の区切りにくっつく。同じ文の二重投稿は直近の区切り全体を見て
+    dedupe_seconds 以内なら捨てる。時刻は呼び出し側が渡す。
     """
 
     def __init__(self, dedupe_seconds=15.0):
         self.dedupe_seconds = dedupe_seconds
-        self.groups = []        # 区切りごとの断片一覧（確定した区切り）
-        self.current = []       # いま溜めている区切り
-        self.recent = []        # (本文, 時刻) 二重投稿の判定用（新しい順に上限あり）
+        self.groups = []        # {"texts": [...], "reply_to_id": ...} の一覧
+        self.current = None     # いま溜めている区切り（同じ形）または None
+        self.recent = []        # (本文, 時刻) 二重投稿の判定用
 
     @property
     def pending(self):
-        texts = [t for group in self.groups for t in group]
-        return texts + list(self.current)
+        texts = [t for group in self.groups for t in group["texts"]]
+        if self.current:
+            texts += self.current["texts"]
+        return texts
 
     def _is_duplicate(self, text, now):
         if text in self.pending:
@@ -215,25 +286,31 @@ class AnnounceCoalescer:
         return any(text == old and now - at < self.dedupe_seconds
                    for old, at in self.recent)
 
-    def add(self, text, now, separate=False):
+    @staticmethod
+    def _group(text, reply_to_id=None):
+        return {"texts": [text],
+                "reply_to_id": str(reply_to_id) if str(reply_to_id or "").isdigit() else None}
+
+    def add(self, text, now, separate=False, reply_to_id=None):
         text = str(text or "").strip()
         if not text or self._is_duplicate(text, now):
             return False
         if separate:
             if self.current:
                 self.groups.append(self.current)
-                self.current = []
-            self.groups.append([text])
+                self.current = None
+            self.groups.append(self._group(text, reply_to_id))
         else:
-            self.current.append(text)
+            if self.current is None:
+                self.current = self._group(text, reply_to_id)
+            else:
+                self.current["texts"].append(text)
+                if reply_to_id and not self.current.get("reply_to_id"):
+                    self.current["reply_to_id"] = str(reply_to_id)
         return True
 
     def reserve(self, text, now):
-        """直接投稿する経路用：二重でなければ「出した」ことにして True。
-
-        クイズ出題のようにリアクションを付けるため直接送る経路でも、
-        同じ文が別経路からもう一度出ないよう、ここで先に押さえる。
-        """
+        """直接投稿する経路用：二重でなければ「出した」ことにして True。"""
         text = str(text or "").strip()
         if not text or self._is_duplicate(text, now):
             return False
@@ -244,27 +321,37 @@ class AnnounceCoalescer:
         self.recent.append((text, now))
         del self.recent[:-20]
 
-    def flush_segments(self, now):
-        """溜まっている分を区切りごとの本文一覧で返し、空にする。"""
+    def flush_segment_items(self, now):
+        """溜まっている分を [{"text", "reply_to_id"}] で返し、空にする。"""
         groups = list(self.groups)
         if self.current:
             groups.append(self.current)
         self.groups = []
-        self.current = []
-        segments = []
+        self.current = None
+        items = []
         for group in groups:
-            text = "\n".join(group)[:2000]
+            text = "\n".join(group["texts"])[:2000]
             if text:
-                segments.append(text)
-                for part in group:
+                items.append({"text": text,
+                              "reply_to_id": group.get("reply_to_id")})
+                for part in group["texts"]:
                     self._remember(part, now)
                 self._remember(text, now)
-        return segments
+        return items
+
+    def requeue_front(self, items):
+        """出せなかった区切りを、順番を保って先頭へ戻す。"""
+        groups = [self._group(item["text"], item.get("reply_to_id"))
+                  for item in items if item.get("text")]
+        self.groups = groups + self.groups
+
+    def flush_segments(self, now):
+        """互換用：区切りごとの本文だけを返す。"""
+        return [item["text"] for item in self.flush_segment_items(now)]
 
     def flush(self, now):
         segments = self.flush_segments(now)
         return "\n".join(segments)[:2000] if segments else None
-
 
 _VOTE_RE = re.compile(r"^[!！]投票[\s　]+(.+)$", re.S)
 

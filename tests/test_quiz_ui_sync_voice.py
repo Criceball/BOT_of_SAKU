@@ -3,7 +3,7 @@
 - 選択肢の色は六角形SVGで付け、四角い背景色ではみ出さない
 - 問題タイトルも六角形バーで2行まで、選択肢は必ず1行（文字を小さくする）
 - 途中ランキングの文字は白、「第4問／7問・最大50点」は出さず「2/7」だけ
-- アプリ側で選択したらDiscordへ数字を書いてすぐ消す
+- アプリ側で選択してもDiscordへ数字を書かない（区切りは返信形式、書き込みは最小限）
 - 「#」見出しに反応しない、「-」は外した形で出す、見出しは大きい太字
 - ゲーム中の入室挨拶はアプリ内表示と読み上げだけ
 - クイズ音声は1問目を先に生成してから開始し、次問を解いている間に作る
@@ -193,31 +193,23 @@ class GreetingDuringGameTest(ServerStateBase):
 
 
 class QuizAnswerMarkerTest(ServerStateBase):
-    async def test_answer_posts_digit_marker(self):
+    async def test_answer_does_not_post_digit_marker(self):
+        # 数字を書いてすぐ消しても、消えた時点で隣接関係が戻り区切りにならない。
+        # うるさいので廃止し、区切りは返信形式、クイズ投稿は編集で最小限にする。
         items = [{"q": f"Q{i}", "options": ["a", "b", "c", "d"],
                   "answer": 0, "why": "解説"} for i in range(7)]
         server.stage_state.start_quiz_set(time.time(), items,
                                           participants={"other"})
-        markers = []
-
-        async def marker(index):
-            markers.append(index)
-            return True
-
-        server.discord_bridge["post_quiz_answer_marker"] = marker
         poster = server.Poster(user_key="web:1", name="部員", avatar=None,
                                color=None)
         response = await server._stage_action_quiz_answer(poster, {"index": 2})
         self.assertEqual(response.status, 200)
-        self.assertEqual(markers, [2])   # bot側で「3」を書いてすぐ消す
+        self.assertNotIn("post_quiz_answer_marker", server.discord_bridge)
 
-    def test_bot_bridge_writes_and_deletes_digit(self):
+    def test_no_digit_marker_bridge(self):
         bot_src = read("bot.py")
-        self.assertIn("async def _bridge_post_quiz_answer_marker", bot_src)
-        self.assertIn("await sent.delete()", bot_src)
-        self.assertIn("post_quiz_answer_marker=_bridge_post_quiz_answer_marker",
-                      bot_src)
-
+        self.assertNotIn("_bridge_post_quiz_answer_marker", bot_src)
+        self.assertIn("post_quiz_result=_bridge_post_quiz_result", bot_src)
 
 class QuizVoicePrewarmTest(ServerStateBase):
     async def test_tts_cache_dedupes_generation(self):
