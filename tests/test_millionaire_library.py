@@ -51,15 +51,14 @@ class MillionaireLibraryTest(unittest.TestCase):
         self.assertIn('"millionaire.css": "text/css"', SERVER)
 
     def test_sounds_are_bundled_and_served(self):
-        # 音源はdata URIで同梱し、自サーバーから遅延読み込みする
-        bundle = ROOT / "web_talk" / "vendor" / "millionaire-sounds.js"
-        text = bundle.read_text(encoding="utf-8")
-        self.assertGreater(bundle.stat().st_size, 1_000_000)
-        self.assertEqual(text.count("data:audio/mpeg;base64,"), len(SOUND_NAMES))
+        # 音源は1つずつ1つずつのファイルに分け、鳴らすものだけ読む（全部入りJSにしない）
+        self.assertFalse((ROOT / "web_talk" / "vendor" / "millionaire-sounds.js").exists())
         for name in SOUND_NAMES:
-            self.assertIn(f"{name}: 'data:audio/mpeg;base64,", text)
-        self.assertIn('"millionaire-sounds.js": "text/javascript"', SERVER)
-        self.assertIn("vendor/millionaire-sounds.js", APP)
+            js = ROOT / "web_talk" / "vendor" / f"millionaire-sound-{name}.js"
+            self.assertTrue(js.exists(), name)
+            self.assertGreater(js.stat().st_size, 10_000, name)
+            self.assertIn(f'"millionaire-sound-{name}.js": "text/javascript"', SERVER)
+        self.assertIn("vendor/millionaire-sound-${name}.js", APP)
         # 外部CDNやReact本体は読み込まない
         self.assertNotIn("react.js", INDEX.lower())
         self.assertNotIn("react-dom", INDEX.lower())

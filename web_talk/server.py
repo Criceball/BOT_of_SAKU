@@ -284,7 +284,8 @@ async def gzip_middleware(request: web.Request, handler):
     key = (request.path, etag)
     compressed = _gzip_cache.get(key) if etag else None
     if compressed is None:
-        compressed = gzip.compress(body, compresslevel=6)
+        # 圧縮でイベントループを止めない（Render無料枠はCPUが細い）
+        compressed = await asyncio.to_thread(gzip.compress, body, 6)
         if etag:
             _gzip_cache[key] = compressed
             _gzip_cache.move_to_end(key)
@@ -407,8 +408,13 @@ VENDOR_FILES = {
     "quiz-bar-green.svg": "image/svg+xml",
     "quiz-bar-red.svg": "image/svg+xml",
     "millionaire.css": "text/css",
-    # millionaire-js の音源（data URI同梱。クイズ開始時に遅延読み込みする）
-    "millionaire-sounds.js": "text/javascript",
+    # millionaire-js の音源（1つずつのファイル。鳴らすものだけ読み込む）
+    "millionaire-sound-start.js": "text/javascript",
+    "millionaire-sound-select.js": "text/javascript",
+    "millionaire-sound-correct.js": "text/javascript",
+    "millionaire-sound-wrong.js": "text/javascript",
+    "millionaire-sound-scoreboard.js": "text/javascript",
+    "millionaire-sound-final.js": "text/javascript",
 }
 
 
