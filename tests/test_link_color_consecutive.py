@@ -1,4 +1,4 @@
-"""Webhook色バー・連続発言のまとめ・リンクプレビューのテスト。"""
+"""Webhook通常投稿・連続発言のまとめ・リンクプレビューのテスト。"""
 
 import unittest
 
@@ -6,13 +6,18 @@ from services import chat_sync, link_preview
 
 
 class WebhookColorTest(unittest.TestCase):
-    def test_color_becomes_embed_bar(self):
+    def test_color_no_longer_becomes_embed_bar(self):
+        # 名前の色は諦め、縦バー付き埋め込みはやめて通常投稿にする
         payload = chat_sync.webhook_payload("ソース", "こんにちは", color="#e91e63")
-        self.assertNotIn("content", payload)
-        self.assertEqual(payload["embeds"][0]["description"], "こんにちは")
-        self.assertEqual(payload["embeds"][0]["color"], 0xE91E63)
+        self.assertEqual(payload["content"], "こんにちは")
+        self.assertNotIn("embeds", payload)
         self.assertEqual(payload["allowed_mentions"], {"parse": []})
         self.assertEqual(payload["username"], "ソース")
+        self.assertEqual(payload["flags"], 4096)   # 既定は通知なし
+
+    def test_silent_false_notifies(self):
+        payload = chat_sync.webhook_payload("ソース", "hi", silent=False)
+        self.assertNotIn("flags", payload)
 
     def test_no_color_keeps_plain_content(self):
         payload = chat_sync.webhook_payload("ソース", "@everyone 見て")

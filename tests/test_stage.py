@@ -140,12 +140,13 @@ class ViewTest(unittest.TestCase):
     def test_quiz_view_hides_answer(self):
         s = Stage()
         self.assertIsNone(s.quiz_view(0))
-        s.start_quiz(0, ITEMS)   # 制限時間は10秒
+        s.start_quiz(0, ITEMS)   # 制限時間は20秒
         view = s.quiz_view(4)
         self.assertEqual(view["q"], "Q")
         self.assertEqual(view["options"], ["a", "b", "c", "d"])
-        self.assertEqual(view["ends_in"], 6)
-        self.assertEqual(view["duration"], 10)
+        self.assertEqual(view["ends_in"], 16)
+        self.assertEqual(view["duration"], 20)
+        self.assertEqual(view["countdown_show"], 15)
         self.assertNotIn("answer", view)
         self.assertNotIn("why", view)
         self.assertIsNone(s.quiz_view(999))   # 時間切れ後は出さない

@@ -121,7 +121,7 @@ class QuizDisplayTest(unittest.TestCase):
         self.assertNotIn("人選択", APP)
         self.assertNotIn("quizVotes", APP)
         self.assertNotIn("quizVotes", CSS)
-        self.assertIn("return String(Math.max(0,", APP)
+        self.assertIn("return left <= QUIZ_COUNTDOWN_SHOW_SECONDS ? String(left) : '';", APP)
 
     def test_picks_markup_and_cap(self):
         self.assertEqual(INDEX.count('class="quizPicks"'), 4)

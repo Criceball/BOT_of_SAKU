@@ -148,28 +148,25 @@ def format_bot_post(name, text):
     return f"{clean_name(name)}：{clean_text(text)}"
 
 
-def webhook_payload(name, text, avatar_url=None, color=None):
+def webhook_payload(name, text, avatar_url=None, color=None, silent=True):
     """Webhook 投稿のペイロード。メンションは一切飛ばさない。
 
     Discord の Webhook はサーバーのメンバーではないので、表示名に
     役職色を付ける仕様がない（username / avatar_url の上書きだけ）。
-    代わりに役職色が分かるときは、本文をその色の縦バー付き埋め込みで
-    出して、誰の発言か色で分かるようにする。色が無ければ通常投稿。
+    名前の色は諦め、通常投稿にする（color は互換のため受けるだけ）。
+    silent はメッセージ単位で全員共通。アクティビティを開いている人が
+    いるときだけ True にして、それ以外は通常どおり通知する。
     """
     username = clean_name(name)
     if username.lower() in _RESERVED_NAMES:
         username = f"{username}（Web）"
     payload = {
         "username": username[:80],
+        "content": clean_text(text, 2000),
         "allowed_mentions": {"parse": []},
-        "flags": 4096,   # SUPPRESS_NOTIFICATIONS: 通知（プッシュ・デスクトップ）を出さない
     }
-    role_color = safe_color(color)
-    if role_color:
-        payload["embeds"] = [{"description": clean_text(text, 2000),
-                              "color": int(role_color[1:], 16)}]
-    else:
-        payload["content"] = clean_text(text, 2000)
+    if silent:
+        payload["flags"] = 4096   # SUPPRESS_NOTIFICATIONS: 通知を出さない
     avatar = safe_avatar_url(avatar_url)
     if avatar:
         payload["avatar_url"] = avatar
@@ -177,7 +174,7 @@ def webhook_payload(name, text, avatar_url=None, color=None):
 
 
 def embed_text(embeds):
-    """埋め込みの description を本文として読む（色バー付き投稿の履歴再現用）。"""
+    """埋め込みの description を本文として読む（過去の色バー付き投稿の履歴再現用）。"""
     for embed in embeds or []:
         description = getattr(embed, "description", None)
         if description is None and isinstance(embed, dict):
