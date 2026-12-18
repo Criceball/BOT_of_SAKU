@@ -5,7 +5,7 @@
 - BOT_DRIVE_FOLDER_ID：フォルダの ID（フォルダの URL の最後の部分）
 
 フォルダには、次の名前のファイルを置く（ほかの名前は読まない）。
-- persona.txt（性格）、web_persona.txt（Web画面の性格）、club.txt（部活の情報）
+- persona.txt（性格）、web_persona.txt（Web画面の性格）、club.txt（部活の情報）、interests.txt（櫻井の好きなもの・得意分野。話題提供に使う）
 - knowledge.txt（参考資料）、web_package.zip（Web画面の言葉・動画のパッケージ）
 - quiz.csv（クイズ）、oogiri.txt（大喜利のお題）、quiz.mp4（クイズ中に流す動画）
 - oogiri-bg.png（大喜利中にサイトへ出す背景画像）
@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]  # 読むだけ。書き込みはしない
 FOLDER_MIME = "application/vnd.google-apps.folder"
-SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "knowledge.txt", "web_package.zip", "beta_persona.txt", "settings.txt", "quiz.csv", "oogiri.txt", "quiz.mp4", "oogiri-bg.png"}
+SUPPORTED_NAMES = {"persona.txt", "web_persona.txt", "club.txt", "interests.txt", "knowledge.txt", "web_package.zip", "beta_persona.txt", "settings.txt", "quiz.csv", "oogiri.txt", "quiz.mp4", "oogiri-bg.png"}
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 
 # 中身を持たず、Drive の ID だけ覚えるトップレベルのファイル（大きい動画・zip）

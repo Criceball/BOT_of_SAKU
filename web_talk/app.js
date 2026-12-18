@@ -1927,6 +1927,12 @@
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { statusEl.textContent = j.error || 'できませんでした'; showToast(j.error || 'できませんでした'); }
       if (j.chat) renderChatEntry(j.chat);
+      if (j.reply_chat) renderChatEntry(j.reply_chat);
+      if (j.id && j.sentences && !heard.has(j.id)) {
+        heard.add(j.id);
+        betaQueue.push({ sentences: j.sentences, crazy: !!j.crazy });
+        drainBeta();
+      }
       if (j.stage) updateStage(j.stage);   // 次のポーリングを待たずに舞台へ反映する
       if (j.superchat) superchatCard(j.superchat);
       if (r.ok) betaPoll();
@@ -2297,7 +2303,8 @@
     if (!act) return;
     $('plusMenu').hidden = true;
     const refocusChat = () => { if (plusMenuWasFocused && betaOn) $('chatText').focus(); };
-    if (act === 'quiz') { stageAction({ action: 'quiz' }); refocusChat(); }
+    if (act === 'topic') { stageAction({ action: 'topic' }); refocusChat(); }
+    else if (act === 'quiz') { stageAction({ action: 'quiz' }); refocusChat(); }
     else if (act === 'oogiri') { stageAction({ action: 'oogiri' }); refocusChat(); }
     else if (act === 'superchat') {
       const amount = prompt('スパチャの金額（0〜50000、実際の決済はありません）', '500');

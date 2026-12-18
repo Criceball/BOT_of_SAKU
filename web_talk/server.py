@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 # 性格・安全対策・文字数の上限は、リポジトリの prompts.py を使う
 sys.path.insert(0, str(REPO))
-from services import bot_drive, chat_sync, code_store, knowledge, model_budget, stage as stage_service, usage_store, web_search  # noqa: E402
+from services import bot_drive, chat_sync, code_store, knowledge, model_budget, stage as stage_service, topic as topic_service, usage_store, web_search  # noqa: E402
 from prompts import (  # noqa: E402
     MAX_CHAT_CHARS,
     build_system_prompt,
@@ -455,6 +455,24 @@ BETA_AUTO_MAX_SECONDS = 300
 BETA_ACTIVE_SECONDS = 120    # 最後に画面が見られてから、この時間が過ぎたら話さない
 beta = {"log": [], "next_id": 1, "at": 0.0, "auto_next": 0.0, "seen": 0.0,
         "typing": None}   # 返事を作っている間だけ {"name": 表示名, "until": 期限, "count": 件数}
+# 話題カード（事実担当は Gemini、話す担当は Groq）。プールと使用済み記録は
+# メモリ内だけなので、再起動すると同じ話題がまた出ることがある（舞台機能と同じ扱い）。
+topic_engine = topic_service.TopicEngine()
+
+
+def topic_materials() -> tuple[str, str, str]:
+    """話題カード生成に渡す (interests, knowledge, club)。Drive に無い分は既定値・空。"""
+    interests = bot_drive.get_text("interests.txt") or topic_service.DEFAULT_INTERESTS
+    return interests, bot_drive.get_text("knowledge.txt") or "", bot_drive.get_text("club.txt") or ""
+
+
+async def get_topic_card(category: str | None = None):
+    """話題カードを1枚取る。取れなければ None（呼び出し側が従来の話題出しに戻る）。"""
+    try:
+        return await topic_engine.get_card(category, *topic_materials())
+    except Exception as e:
+        print(f"[話題] カードを取れませんでした: {e!r}", flush=True)
+        return None
 BETA_TYPING_SECONDS = 300   # 万一消し忘れても、この時間が過ぎたら表示しない
 
 
@@ -500,6 +518,7 @@ CHAT_EPOCH = secrets.token_hex(8)   # サーバー起動ごとに変わる。ク
 _chat_history_loaded = False
 post_limiter = chat_sync.RateLimiter(limit=5, window=10)    # Web 投稿の連投対策（利用者ごと）
 action_limiter = chat_sync.RateLimiter(limit=10, window=10)  # 舞台の操作（クイズ開始等）
+topic_limiter = chat_sync.RateLimiter(limit=3, window=60)  # 「話題を振る」の連打対策（利用者ごと）
 # 絵文字リアクションはタップ即送信なので、通常発言とは別枠にする。
 # 通常発言と同じ枠だと連打で429になり「タップしても反応しない」ように見えた。
 # 荒らし対策として上限自体は残す（10秒に30回。超えた分は静かに間引く）。
@@ -864,16 +883,19 @@ def discord_force_crazy() -> bool:
         return False
 
 
-async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None) -> dict:
+async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None,
+                     force_topic: bool = False, topic_category: str | None = None) -> dict:
     # 返事を作っている間は、フィードに入力中インジケーターを出す。失敗しても必ず消す
     _beta_typing_start()
     try:
-        return await _beta_reply(name, text, crazy, avatar=avatar, color=color, reply_to=reply_to)
+        return await _beta_reply(name, text, crazy, avatar=avatar, color=color, reply_to=reply_to,
+                                 force_topic=force_topic, topic_category=topic_category)
     finally:
         _beta_typing_stop()
 
 
-async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None) -> dict:
+async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None,
+                      force_topic: bool = False, topic_category: str | None = None) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
     crazy = crazy or discord_force_crazy()
     now = time.time()
@@ -886,7 +908,22 @@ async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, a
     user_entry = beta_add(name, text, avatar=avatar, color=color, reply_to=reply_to) if name else None
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
-    ask = "次の発言に、AI として返事をしてください。" if user_entry else "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
+    # 話題提供: 自分から話すとき、「話題を振る」のとき、話題を頼まれたときは
+    # 話題カード（Gemini が素材から作った事実）を使って話す。カードが取れなければ
+    # 従来どおりキャラ設定だけで話題を出す（話題が止まらないように）。
+    want_topic, asked_category = (False, None)
+    if user_entry and text:
+        want_topic, asked_category = topic_service.detect_topic_request(text)
+    card = None
+    if force_topic or want_topic or not user_entry:
+        card = await get_topic_card(topic_category or asked_category)
+    if card is not None:
+        ask = ("次の話題カードを使って、みんなに話題を提供してください。\n"
+               f"{card.prompt_block()}")
+    elif user_entry:
+        ask = "次の発言に、AI として返事をしてください。"
+    else:
+        ask = "会話が止まっています。話題を出すか、自然に会話に入ってください。話題を振るときは、少し長めに話してもかまいません。"
     messages = [
         {"role": "system", "content": beta_persona(crazy, rough)},
         {"role": "user", "content": f"<会話>\n{lines}\n</会話>\n{ask}"},
@@ -907,7 +944,8 @@ async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, a
         )
     # 事実を聞かれたら必ず調べる（auto だと調べずに答えてしまうことが多かった）。
     # ただし、調べずに答えられると Groq がエラーにするので、そのときは auto で答え直す
-    want = "required" if searchable and user_entry and BETA_QUESTION.search(text) else "auto"
+    # 話題カードがあるときは検索しない（事実はカードの範囲だけ使う）
+    want = "required" if searchable and card is None and user_entry and BETA_QUESTION.search(text) else "auto"
     try:
         completion = await asyncio.to_thread(ask_model, want)
     except Exception as e:
@@ -920,7 +958,14 @@ async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, a
     if not answer.strip():
         raise RuntimeError("返事が空でした（もう一度、話しかけてください）")
     raw = sanitize_reply(answer, web_persona())
-    entry = beta_add("AI", strip_emotions(raw), parse_emotions(raw))
+    display = strip_emotions(raw)
+    if card is not None and card.source_line():
+        # 出典はチャット表示にだけ小さく添える（読み上げ・字幕には入れない）
+        display = f"{display}\n{card.source_line()}"
+    entry = beta_add("AI", display, parse_emotions(raw))
+    if card is not None:
+        entry["topic"] = {"category": card.category, "title": card.title,
+                          "source_name": card.source_name, "source_url": card.source_url}
     entry["crazy"] = crazy   # みんなの画面でも、狂気の動画に切り替えるため
     if user_entry is not None:
         entry["user_chat"] = user_entry.get("chat")
@@ -1276,6 +1321,25 @@ async def beta_post(request: web.Request) -> web.Response:
 
     # 舞台のコマンド
     vote = chat_sync.parse_vote_command(text)
+    if text in ("!話題", "！話題"):
+        if stage_state.active_event(time.time()):
+            return json_error("今はイベント中ですよ〜。終わってからにしてくださいね〜", 409)
+        if not topic_limiter.allow(user_key, time.time()):
+            return json_error("少し待ってくださいね〜", 429)
+        if not model_budget.any_available(WEB_CHAIN):
+            return json_error("もうあなたとは話したくない", 429)
+        entry = chat_add(name, text, avatar=avatar, color=color, src="web")
+        post_to_discord_later(name, text, avatar, entry=entry)
+        try:
+            reply = await beta_reply(None, None, force_topic=True)
+        except Exception as e:
+            return json_error(f"AIとの通信に失敗しました: {e}", 502)
+        announce_later(reply["text"])
+        return web.json_response({"ok": True, "kind": "topic", "id": reply["id"],
+                                  "reply": reply["text"], "sentences": reply["sentences"],
+                                  "crazy": reply["crazy"], "chat": entry,
+                                  "reply_chat": reply.get("chat"),
+                                  "stage": stage_snapshot()})
     if vote or text in ("!クイズ", "！クイズ", "!大喜利", "！大喜利"):
         entry = chat_add(name, text, avatar=avatar, color=color, src="web")
         post_to_discord_later(name, text, avatar, entry=entry)
@@ -1373,6 +1437,26 @@ async def stage_action(request: web.Request) -> web.Response:
             announce_later(sc_text)
             return web.json_response({"ok": True, "gauge": result["gauge"], "chat": chat,
                                       "stage": stage_snapshot(), "superchat": result})
+        if action == "topic":
+            # イベント中は話題を割り込ませない。連打は利用者ごとに間引く
+            if stage_state.active_event(time.time()):
+                return json_error("今はイベント中ですよ〜。終わってからにしてくださいね〜", 409)
+            if not topic_limiter.allow(user_key, time.time()):
+                return json_error("少し待ってくださいね〜", 429)
+            if not model_budget.any_available(WEB_CHAIN):
+                return json_error("もうあなたとは話したくない", 429)
+            category = str(data.get("category") or "") or None
+            if category not in topic_service.CATEGORY_WEIGHTS:
+                category = None
+            try:
+                reply = await beta_reply(None, None, force_topic=True, topic_category=category)
+            except Exception as e:
+                return json_error(f"AIとの通信に失敗しました: {e}", 502)
+            announce_later(reply["text"])
+            return web.json_response({"ok": True, "kind": "topic", "id": reply["id"],
+                                      "reply": reply["text"], "sentences": reply["sentences"],
+                                      "crazy": reply["crazy"], "reply_chat": reply.get("chat"),
+                                      "stage": stage_snapshot()})
         if action == "quiz":
             await start_quiz_from_web(user_key)
             return web.json_response({"ok": True, "stage": stage_snapshot()})
@@ -1575,8 +1659,23 @@ async def beta_loop(app: web.Application) -> None:
             print(f"[β] 自分から話せませんでした: {e!r}", flush=True)
 
 
+async def topic_loop(app: web.Application) -> None:
+    # 話題カードのプールを定期的に補充する（エンジン側で最小間隔と1日上限を持つ）。
+    # 失敗しても話題出しは従来方式に落ちるだけなので、ここでは止めない。
+    await asyncio.sleep(60)
+    while True:
+        try:
+            added = await topic_engine.refresh(*topic_materials())
+            if added:
+                print(f"[話題] カードを{added}枚補充しました（プール{topic_engine.pool_size()}枚）", flush=True)
+        except Exception as e:
+            print(f"[話題] カード補充に失敗しました: {e!r}", flush=True)
+        await asyncio.sleep(3600)
+
+
 async def start_beta(app: web.Application) -> None:
     app["beta_task"] = asyncio.create_task(beta_loop(app))
+    app["topic_task"] = asyncio.create_task(topic_loop(app))
 
 
 DRIVE_LOAD_RETRY_DELAYS = (5, 15, 45)   # 起動時の読み込みに失敗したら、この間隔で再試行する
