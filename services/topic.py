@@ -7,6 +7,9 @@
 設計上の約束:
 - 出典URLは素材のURLをそのまま使い、GeminiにURLを作らせない。
 - 重い話題（事件・事故・災害・戦争・死傷・逮捕・炎上・対立など）は出さない。
+- 成人向け寄り・お酒・ギャンブル寄りなど、高校生の部活向けでない話題も出さない。
+- フィード素材は公開日で鮮度を判定し、古い記事や公開日不明の記事は使わない。
+  公開日はGeminiと会話側へ渡し、「○月○日の発表です」と言える形にする。
 - 天気予報の数値や受験日程など、素材にない事実は捏造しない。
 - refresh は失敗しても例外を投げず 0 を返す（呼び出し側がフォールバックする）。
 """
@@ -14,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import html
 import inspect
 import json
@@ -31,10 +35,12 @@ log = logging.getLogger(__name__)
 
 JST = timezone(timedelta(hours=9), "JST")
 
-# カテゴリの重み（合計98。IT・ゲーム多め、政治・スポーツは控えめ）
+# カテゴリの重み（合計104。IT・ゲーム多め、一般ニュースは控えめ、
+# 政治・スポーツはさらに控えめ）
 CATEGORY_WEIGHTS: dict[str, int] = {
     "it": 18,
     "game": 18,
+    "news": 6,
     "science": 8,
     "math": 8,
     "season": 8,
@@ -51,6 +57,7 @@ CATEGORY_WEIGHTS: dict[str, int] = {
 CATEGORY_LABELS: dict[str, str] = {
     "it": "IT",
     "game": "ゲーム",
+    "news": "ニュース",
     "science": "科学",
     "math": "数学",
     "season": "季節",
@@ -68,12 +75,39 @@ CATEGORY_LABELS: dict[str, str] = {
 NEWS_TTL_HOURS = 48
 LONG_TTL_HOURS = 24 * 7
 
-# 取得先フィード。規約配慮:
-# - 4Gamer: RSSの範囲での利用は自由と明記されている。見出し・要約と出典リンクのみ使う。
+# フィード素材の鮮度上限（公開日からの日数）。これより古い記事は素材にしない。
+# ニュース系は短め、科学系は少し長め（公開日を添えて話す）、季節は暦の話題
+# なので1か月まで許す。カードの期限も「公開日＋鮮度上限」を超えない。
+FRESHNESS_DAYS: dict[str, int] = {
+    "it": 3,
+    "game": 3,
+    "news": 2,
+    "politics": 3,
+    "sports": 3,
+    "science": 14,
+    "earth": 14,
+    "chemistry": 14,
+    "physics": 14,
+    "math": 14,
+    "history": 14,
+    "exam": 14,
+    "season": 31,
+    "club": 31,
+}
+DEFAULT_FRESHNESS_DAYS = 3
+
+# 取得先フィード。規約配慮（いずれも非商用の部活内利用で、見出しと短い
+# 要約・出典名・出典リンクのみ使い、本文は転載しない）:
+# - 4Gamer: RSSの範囲での利用は自由と明記されている。
 # - Publickey: 見出しと出典リンクのみ利用し、本文は転載しない。
-# - JAXA / 国立天文台暦計算室: 公的機関の公開RSS。見出し・要約と出典リンクのみ使う。
-# - Zenn: 公開フィード。見出し・要約と出典リンクのみ使う。
+# - JAXA / 国立天文台暦計算室: 公的機関の公開RSS。
+# - Zenn: 公開フィード。
+# - Nature: 公式RSS。私的・非商用利用の範囲で、見出しと短い要約・出典
+#   リンクのみ使う。英語見出しはGeminiのカード化で日本語要約にする。
+# - NPR: 利用規約で、個人のサイトやアプリへのContent Feedsの表示・抜粋・
+#   リンクが出典明記を条件に認められている。一般ニュースとして使う。
 # なお ITmedia はアプリ組み込みに相談が必要、NHK は再配信禁止のため使わない。
+# BBC・朝日新聞・時事通信なども、再配信やAIへの素材利用に制限があるため使わない。
 FEEDS: list[dict] = [
     {"name": "4Gamer", "url": "https://www.4gamer.net/rss/index.xml", "category": "game"},
     {"name": "Publickey", "url": "https://www.publickey1.jp/atom.xml", "category": "it"},
@@ -81,6 +115,8 @@ FEEDS: list[dict] = [
     # 国立天文台暦計算室は季節・暦の素材として扱う（科学寄りの内容も含む）。
     {"name": "国立天文台暦計算室", "url": "https://eco.mtk.nao.ac.jp/koyomi/site/koyomi.rdf", "category": "season"},
     {"name": "Zenn", "url": "https://zenn.dev/feed", "category": "it"},
+    {"name": "Nature", "url": "https://www.nature.com/nature.rss", "category": "science"},
+    {"name": "NPR", "url": "https://feeds.npr.org/1001/rss.xml", "category": "news"},
 ]
 
 # 櫻井の好きなもの（初期値）。事実の主張ではなく、一般的な好みとして書く。
@@ -107,12 +143,103 @@ _HEAVY_KEYWORDS = (
 )
 
 
+# 英語フィード（Nature / NPR）向けの重い話題。単語境界で判定して
+# "warm" の "war" のような誤判定を避ける。
+_HEAVY_EN_RE = re.compile(
+    r"\b(?:death|deaths|died|dead|killed|killing|murder\w*|suicide|war|wars|"
+    r"attack\w*|bomb\w*|terror\w*|arrest\w*|shooting|hostage\w*|kidnap\w*|"
+    r"abuse|scandal|crash(?:ed|es)?|disaster|far-right|far-left)\b"
+)
+
+
 def is_heavy(text: str) -> bool:
     """事件・事故・災害・戦争・死傷・逮捕・炎上・対立など重い話題かどうか。"""
     if not text:
         return False
     lowered = str(text).lower()
-    return any(keyword in lowered for keyword in _HEAVY_KEYWORDS)
+    if any(keyword in lowered for keyword in _HEAVY_KEYWORDS):
+        return True
+    return bool(_HEAVY_EN_RE.search(lowered))
+
+
+# 部活向けでない話題（成人向け寄り・お酒・ギャンブル寄り・喫煙など）。
+# 対象は高校2〜3年生なので、安全側に倒して広めに取る。
+# 「酒」単体は人名（酒井など）に当たるため複合語で判定する。
+_INAPPROPRIATE_KEYWORDS = (
+    # 成人向け寄り
+    "成人向け", "18禁", "r-18", "エロ", "セクシー", "水着", "下着", "ヌード",
+    "裸の", "全裸", "風俗", "出会い系", "キャバクラ", "ホストクラブ",
+    # お酒
+    "お酒", "飲酒", "酒場", "酒造", "日本酒", "梅酒", "地酒", "ビール",
+    "ワイン", "ウイスキー", "焼酎", "カクテル", "シャンパン", "居酒屋",
+    "ほろ酔い", "泥酔", "酔っ払", "アルコール飲料", "乾杯",
+    # ギャンブル寄り
+    "ギャンブル", "カジノ", "パチンコ", "スロットマシン", "競馬", "競輪",
+    "競艇", "オートレース", "賭け", "賭博", "麻雀", "宝くじ",
+    # 喫煙・その他
+    "たばこ", "タバコ", "喫煙", "電子タバコ", "大麻",
+)
+_INAPPROPRIATE_EN_RE = re.compile(
+    r"\b(?:alcohol\w*|beer|wine|whisky|whiskey|cocktail\w*|drunk|casino\w*|"
+    r"gambling|betting|lottery|nude|erotic|porn\w*|sexual|tobacco|cigarette\w*)\b"
+)
+
+
+def is_inappropriate(text: str) -> bool:
+    """成人向け寄り・お酒・ギャンブル寄りなど部活向けでない話題かどうか。"""
+    if not text:
+        return False
+    lowered = str(text).lower()
+    if any(keyword in lowered for keyword in _INAPPROPRIATE_KEYWORDS):
+        return True
+    return bool(_INAPPROPRIATE_EN_RE.search(lowered))
+
+
+def is_excluded_topic(text: str) -> bool:
+    """重い話題、または部活向けでない話題なら True。"""
+    return is_heavy(text) or is_inappropriate(text)
+
+
+def parse_published(value: str) -> float | None:
+    """フィードの公開日文字列を epoch 秒へ変換する。読めなければ None。
+
+    RSS2.0 の RFC 2822 形式、Atom/RDF の ISO 8601 形式、日付だけの形式
+    （Nature の dc:date など）に対応する。時刻が無い場合は日本時間の
+    正午として扱う（日付単位の鮮度判定で前後1日ずれないように）。
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    # ISO 8601（2026-12-18T09:00:00+09:00 / 2026-12-17 など）
+    iso = text.replace("Z", "+00:00") if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            if "T" not in text and " " not in text:
+                parsed = parsed.replace(hour=12)
+            parsed = parsed.replace(tzinfo=JST)
+        return parsed.timestamp()
+    # RFC 2822（Fri, 18 Dec 2026 09:00:00 +0900 など）
+    try:
+        parsed = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def published_label(published_at: float | None) -> str:
+    """公開日を「2026年12月17日」形式にする。無ければ空文字。"""
+    if not published_at:
+        return ""
+    day = datetime.fromtimestamp(published_at, JST)
+    return f"{day.year}年{day.month}月{day.day}日"
 
 
 @dataclass
@@ -127,6 +254,8 @@ class TopicCard:
     question: str
     expires_at: float
     created_at: float
+    # 素材の公開日（epoch秒）。フィード素材以外は None。
+    published_at: float | None = None
 
     def source_line(self) -> str:
         """出典行。URLが無ければ空文字。"""
@@ -147,10 +276,16 @@ class TopicCard:
             f"切り口: {self.hook or '（指定なし）'}",
             f"質問: {self.question or '（指定なし）'}",
             f"出典名: {self.source_name or '（なし）'}",
+        ]
+        if self.published_at:
+            lines.append(f"公開日: {published_label(self.published_at)}")
+        lines += [
             "【話し方の指示】",
             "- カードにない事実を足さないこと。数字・日付・固有名詞を変えないこと。",
             "- 見た・行った・読んだとは言わないこと。体験したふりをしないこと。",
             "- 最初はニュースっぽく事実を伝え、そのあと感想や質問につなげること。",
+            "- 公開日が今日でない場合は「○月○日の発表です」のように日付に触れ、"
+            "今日の出来事のように言わないこと。",
             "- 出典名には触れてよいが、URLは自分で書かないこと（システムが添える）。",
         ]
         return "\n".join(lines)
@@ -162,6 +297,9 @@ class TopicCard:
 
 # カテゴリ判定用キーワード（英字は単語境界相当の判定をする）。
 _CATEGORY_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
+    # 「ニュース教えて」だけならカテゴリ指定なし（全般）として扱い、
+    # 明示的に一般ニュースと言われたときだけ news にする。
+    ("news", ("一般ニュース", "ニュース全般", "時事ニュース")),
     ("club", ("部活", "コンピューター班", "コンピュータ班", "深志学術ネットワーク", "学術ネットワーク")),
     ("exam", ("受験", "入試", "共通テスト", "模試", "試験勉強")),
     ("chemistry", ("化学",)),
@@ -382,7 +520,7 @@ _CATEGORY_ALIASES = {
     "technology": "it", "tech": "it", "games": "game", "gaming": "game",
     "maths": "math", "mathematics": "math", "exams": "exam",
     "geo": "earth", "geology": "earth", "chem": "chemistry",
-    "sport": "sports", "seasonal": "season",
+    "sport": "sports", "seasonal": "season", "general": "news",
 }
 
 
@@ -560,7 +698,7 @@ class TopicEngine:
             if len(materials) >= 5 or not isinstance(event, dict):
                 continue
             summary = _strip_html(str(event.get("text") or ""))
-            if not summary or is_heavy(summary):
+            if not summary or is_excluded_topic(summary):
                 continue
             year = event.get("year")
             title = (
@@ -615,11 +753,25 @@ class TopicEngine:
             text = await self._fetch_text(feed["url"])
             if not text:
                 continue
+            freshness_days = FRESHNESS_DAYS.get(
+                feed["category"], DEFAULT_FRESHNESS_DAYS
+            )
             count = 0
-            for item in parse_feed(text, feed["name"], feed["category"]):
+            # 除外・古い記事を飛ばして新しい順に最大8件。走査は40件まで。
+            for item in parse_feed(text, feed["name"], feed["category"])[:40]:
                 if count >= 8:
                     break
-                if is_heavy(f"{item['title']} {item['summary']}"):
+                if is_excluded_topic(f"{item['title']} {item['summary']}"):
+                    continue
+                published_at = parse_published(item["published"])
+                if published_at is None:
+                    # 公開日が読めない記事は鮮度を保証できないので使わない。
+                    continue
+                age_seconds = now - published_at
+                if age_seconds > freshness_days * 86400:
+                    continue
+                if age_seconds < -86400:
+                    # 1日以上未来の日付は誤りとみなして使わない。
                     continue
                 add(
                     {
@@ -629,6 +781,8 @@ class TopicEngine:
                         "source_url": item["link"],
                         "category": feed["category"],
                         "ttl_hours": NEWS_TTL_HOURS,
+                        "published_at": published_at,
+                        "freshness_days": freshness_days,
                     }
                 )
                 count += 1
@@ -662,7 +816,13 @@ class TopicEngine:
 - 事実は素材の見出し・要約の範囲内だけにし、素材にない事実・数字・日付・固有名詞を足さない。
 - 各カードは素材番号（source_index）で素材を参照すること。URLは出力しない（システムが素材のURLを使う）。
 - 事件・事故・災害・戦争・死傷・逮捕・炎上・対立など重い話題はカードにしない。
-- 政治は事実のみを書き、思想・賛否・政党や人物の評価を入れない。
+- 成人向け寄り・お酒・ギャンブル寄り・喫煙など、高校生の部活向けでない話題はカードにしない。
+- 素材に公開日がある場合は、その日付を事実に含めること（例:「12月17日に発表された」）。
+  今日の出来事のように書かない。公開日が今日なら日付は省略してよい。
+- 英語の素材（Nature、NPRなど）は、title・facts・hook・question をすべて日本語で書くこと。
+  固有名詞は日本語で一般的な表記にし、素材にない説明を足さない。
+- 一般ニュース（news）でも政治・スポーツは控えめにし、政治は事実のみを書き、
+  思想・賛否・政党や人物の評価を入れない。
 - 受験は時期に配慮し、日付は素材にあるものだけを使う。怪しい日付や試験日程を作らない。
 - 部活・深志学術ネットワークの賞賛は素材の範囲内だけにし、素材にない実績を作らない。
 - 天気予報の数値（気温・降水確率など）を作らない。季節は一般的な季節感として書く。
@@ -680,9 +840,12 @@ class TopicEngine:
         ]
         for index, material in enumerate(materials, start=1):
             label = CATEGORY_LABELS.get(material["category"], material["category"])
+            published = published_label(material.get("published_at"))
             lines.append(
                 f"[{index}] カテゴリ候補: {material['category']}({label}) / "
-                f"出典: {material['source_name']} / URL: {material['source_url'] or '（なし）'}"
+                f"出典: {material['source_name']} / "
+                f"公開日: {published or '（なし）'} / "
+                f"URL: {material['source_url'] or '（なし）'}"
             )
             lines.append(f"見出し: {material['title']}")
             if material["summary"]:
@@ -770,7 +933,23 @@ class TopicEngine:
             title = self._card_text(raw, "title", "見出し") or material["title"]
             hook = self._card_text(raw, "hook", "切り口")
             question = self._card_text(raw, "question", "質問")
-            if is_heavy(f"{title} {facts} {hook} {question}"):
+            # カード本文だけでなく素材自体も判定する（言い換えで
+            # 部活向けでない素材を通さないため）。
+            if is_excluded_topic(
+                f"{title} {facts} {hook} {question} "
+                f"{material['title']} {material.get('summary', '')}"
+            ):
+                continue
+            # 期限は「作成時刻＋TTL」と「公開日＋鮮度上限」の早い方。
+            expires_at = now + material["ttl_hours"] * 3600
+            published_at = material.get("published_at")
+            if published_at:
+                freshness_days = material.get(
+                    "freshness_days",
+                    FRESHNESS_DAYS.get(material["category"], DEFAULT_FRESHNESS_DAYS),
+                )
+                expires_at = min(expires_at, published_at + freshness_days * 86400)
+            if expires_at <= now:
                 continue
             # 同じ素材・同じタイトルのカードは繰り返さない。
             material_key = self._card_key(material["title"], material["source_url"])
@@ -794,8 +973,9 @@ class TopicEngine:
                     source_url=material["source_url"],
                     hook=hook[:200],
                     question=question[:200],
-                    expires_at=now + material["ttl_hours"] * 3600,
+                    expires_at=expires_at,
                     created_at=now,
+                    published_at=published_at,
                 )
             )
         return cards
