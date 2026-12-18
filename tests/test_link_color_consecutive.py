@@ -1,5 +1,6 @@
 """Webhook通常投稿・連続発言のまとめ・リンクプレビューのテスト。"""
 
+import asyncio
 import unittest
 
 from services import chat_sync, link_preview
@@ -76,6 +77,39 @@ class LinkPreviewTest(unittest.TestCase):
         # 解決先に1つでもプライベートが混ざれば止める（DNSリバインディング対策）
         self.assertIsNone(link_preview.validate_public_url(
             "https://example.com/", lambda host: ["93.184.216.34", "10.0.0.1"]))
+
+    def test_validate_rejects_ipv6_and_link_local(self):
+        # IPv6のループバック・ULA・リンクローカル、IPv4埋め込みのループバックも止める
+        for ip in ("::1", "fd00::1", "fc00::5", "fe80::1", "::ffff:127.0.0.1", "169.254.0.1"):
+            self.assertIsNone(link_preview.validate_public_url(
+                "https://example.com/", lambda host, ip=ip: [ip]), ip)
+            self.assertIsNone(link_preview.validate_public_url(f"http://[{ip}]/"), ip)
+
+    def test_check_returns_pinned_addresses(self):
+        # 検証で許可したIPを返し、取得側はそのIPへだけつなぐ（DNS再解決をしない）
+        checked = link_preview.check_public_url("https://example.com/x", lambda host: ["93.184.216.34"])
+        self.assertEqual(checked, ("https://example.com/x", ["93.184.216.34"]))
+        resolved = asyncio.run(link_preview.PinnedResolver(["93.184.216.34"]).resolve("example.com", 443))
+        self.assertEqual([(r["host"], r["hostname"], r["port"]) for r in resolved],
+                         [("93.184.216.34", "example.com", 443)])
+
+    def test_decode_body_uses_meta_charset_when_header_has_none(self):
+        body = '<html><head><meta charset="shift_jis"><title>日本語の題名</title></head></html>'.encode("shift_jis")
+        card = link_preview.parse_preview(link_preview.decode_body(body, None), "https://example.jp/")
+        self.assertEqual(card["title"], "日本語の題名")
+        # ヘッダーの charset があればそちらが優先される
+        self.assertIn("題名", link_preview.decode_body("<title>題名</title>".encode("utf-8"), "utf-8"))
+        self.assertTrue(link_preview.decode_body(b"abc", "no-such-charset"))
+
+    def test_read_limited_reads_until_limit(self):
+        class Stream:   # 1回の read は少なめにしか返さない
+            def __init__(self):
+                self.data = b"x" * 100
+            async def read(self, n):
+                chunk, self.data = self.data[:min(n, 7)], self.data[min(n, 7):]
+                return chunk
+        self.assertEqual(len(asyncio.run(link_preview.read_limited(Stream(), 50))), 50)
+        self.assertEqual(len(asyncio.run(link_preview.read_limited(Stream(), 500))), 100)
 
     def test_parse_preview(self):
         html = """<html><head>

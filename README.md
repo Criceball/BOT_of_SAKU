@@ -105,6 +105,7 @@
 | `ADMIN_ROLE_NAMES` | 任意 | 管理者用コマンドを使える役職の名前（既定は `幹部,班長,副班長`） |
 | `WEB_ACCESS_KEY` | ウェブ画面に必要 | ウェブで話す画面の合言葉。無いと画面は止まり、ボットだけ動きます |
 | `WEB_DEV_ACCESS_KEY` | 任意 | 開発者用の合言葉（回数制限がかかりません） |
+| `TRUSTED_PROXY_COUNT` | 任意 | 前段のプロキシの数（Render は `1`）。回数制限の利用者のIPを `X-Forwarded-For` の右から N 番目で数えます。既定の `0` はヘッダーを見ず接続元で数えます（偽装されて制限を抜けられないように） |
 | `WEB_TALK_URL` | 任意 | 画面のURL（無ければ Render が入れる `RENDER_EXTERNAL_URL` を使います） |
 | `PACKAGE_URL` | 任意 | ウェブ画面の言葉・動画のパッケージ（Google ドライブの zip） |
 | `DISCORD_WEBHOOK_URL` | 任意 | サイトの書き込みを同期チャンネルへ出す Webhook の URL。設定すると送信者の表示名（Discordログイン時はアイコンも）で投稿されます。無ければ bot が「名前：本文」と書きます |

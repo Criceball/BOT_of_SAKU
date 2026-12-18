@@ -1644,8 +1644,10 @@
   }
   function flowComment(raw, meta) {
     if (!commentOn) return;
-    const h = /^([#＃]{1,3})\s*(.*)$/s.exec(String(raw).replace(/<a?:(\w{2,32}):\d{5,25}>/g, ':$1:'));
-    const text = (h ? h[2] : String(raw)).slice(0, 75);
+    // カスタム絵文字は見出しの有無に関係なく :name: に置き換える
+    const flat = String(raw).replace(/<a?:(\w{2,32}):\d{5,25}>/g, ':$1:');
+    const h = /^([#＃]{1,3})\s*(.*)$/s.exec(flat);
+    const text = (h ? h[2] : flat).slice(0, 75);
     if (!text) return;
     const style = nicoStyle(meta, h ? Math.min(h[1].length, 3) : 0);
     emitCanvasComment(text, style);   // Canvas合成PiP中は、そちらの弾幕にも同じコメントを流す
@@ -2246,12 +2248,15 @@
     });
   }
   // 句読点・括弧類の送り幅を詰めて、Discordアプリの折り返し位置に寄せる（試作v8と同じ）
-  function appendChatText(el, text) {
+  function appendChatText(el, text, plainOnly) {
     // Discordの見出し記法（# / ## / ###）は、本家と同じ大きい太字で出す。
     // 見出しでない行は今までどおり（リンク・カスタム絵文字・句読点詰め）。
+    // 改行は \r や U+2028 でも切れるため、見出しの判定と同じ区切りで割る。
+    // plainOnly の行は再帰しない（判定と割り方がずれると同じ文字列で呼び続けてしまう）。
     const rawAll = String(text || '');
-    if (/^[#＃]{1,3}\s/m.test(rawAll)) {
-      rawAll.split('\n').forEach((line, i) => {
+    const lines = rawAll.split(/\r\n|\r|\n|\u2028|\u2029/);
+    if (!plainOnly && lines.some(line => /^[#＃]{1,3}\s/.test(line))) {
+      lines.forEach((line, i) => {
         if (i) el.appendChild(document.createTextNode('\n'));
         const m = /^([#＃]{1,3})\s+(.*)$/.exec(line);
         if (m) {
@@ -2259,7 +2264,7 @@
           h.className = `chatHeading chatHeading${m[1].length}`;
           appendChatText(h, m[2]);
           el.appendChild(h);
-        } else if (line) appendChatText(el, line);
+        } else if (line) appendChatText(el, line, true);
       });
       return;
     }
