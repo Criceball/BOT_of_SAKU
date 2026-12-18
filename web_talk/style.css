@@ -98,13 +98,18 @@
   .quizRow { position: relative; width: 100%; display: flex; justify-content: center; }
   .quizRow::before { content: ""; position: absolute; left: -6%; right: -6%; top: 50%; height: 2.5px;
     transform: translateY(-50%); background: #5db9ff; box-shadow: 0 0 2px rgba(60,160,255,.35); }
-  #quizQuestion { width: 88%; padding: 1.4cqw 6%; font-size: 22px; font-size: clamp(14px, 2.6cqw, 34px); }
+  #quizQuestion { width: 88%; padding: 1.4cqw 7%; font-size: 22px; font-size: clamp(14px, 2.6cqw, 34px);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    overflow-wrap: anywhere; }
   .quizOptions { position: relative; width: 88%; display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; gap: 1cqw 2.5%; }
   .quizOptions::before, .quizOptions::after { content: ""; position: absolute; left: -12%; right: -12%; height: 2.5px;
     transform: translateY(-50%); background: #5db9ff; box-shadow: 0 0 2px rgba(60,160,255,.35); }
   .quizOptions::before { top: 25%; } .quizOptions::after { top: 75%; }
-  .quizOption { padding: 1cqw 8% 1cqw 12%; text-align: left; font-size: 18px; font-size: clamp(12px, 2.1cqw, 27px); }
-  .quizOption .quizLabel { color: #ffb84d; margin-right: .6em; }
+  .quizOption { padding: 1cqw 8% 1cqw 12%; text-align: left; font-size: 18px; font-size: clamp(12px, 2.1cqw, 27px);
+    display: flex; align-items: center; min-width: 0; }
+  .quizOption .quizLabel { color: #ffb84d; margin-right: .6em; flex: none; }
+  /* 選択肢は必ず1行。長い文は app.js が文字を小さくして収める */
+  .quizOption .quizText { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; }
   .quizOption.correct { background-image: url("vendor/quiz-bar-green.svg");
     filter: drop-shadow(0 0 3px rgba(80,255,140,.3)); }
   #quizWhy { width: 88%; color: #fff; text-align: center; font-weight: 700; text-shadow: 0 1px 4px #000;
@@ -243,9 +248,12 @@
        アクティビティ内はCSS幅が412より広く、固定pxだと全体が約4%小さく出て
        1行の文字数まで変わっていたため、文字まわりはこの単位でそろえる */
     --cu: clamp(0.85px, calc(100vw / 412), 1.1px);
-    /* 入力欄の下余白。Androidのナビゲーションバーに近すぎたので通常時は
-       20cuまで上げ、キーボード表示時だけ10cuに詰める（app.jsが切り替える） */
-    --input-bottom-pad: calc(var(--cu)*20 + env(safe-area-inset-bottom));
+    /* 入力欄の下余白。本家と自アプリの実機スクショ（921px幅）を重ねて測ると
+       入力ピルの下端は本家が画面下から103px、自アプリは24pxで、差は79px
+       （412dp換算で約35cu）。通常時は28cu、ナビゲーションスペースと重なる
+       アクティビティ内は下の指定で55cuまで上げて本家に合わせる。
+       キーボード表示時だけ10cuに詰める（app.jsが切り替える） */
+    --input-bottom-pad: calc(var(--cu)*28 + env(safe-area-inset-bottom));
     -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
     font-family: "gg sans", "Figtree", Roboto, "Noto Sans CJK JP", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", sans-serif; }
   /* スクロールの滑らかさは scrollTo の behavior で都度指定する（初期表示は即時、新着は滑らかに） */
@@ -272,6 +280,11 @@
   .chatText { font-size: calc(var(--cu)*15.8); letter-spacing: -.03em; line-height: calc(var(--cu)*23.3); margin-top: calc(var(--cu)*1.5);
     word-break: break-word; color: #fff; white-space: pre-wrap; }
   .chatText .punc { letter-spacing: -.105em; }
+  /* Discordの見出し記法（# / ## / ###）は本家と同じく大きい太字で出す */
+  .chatText .chatHeading { display: block; font-weight: 700; color: #fff; }
+  .chatText .chatHeading1 { font-size: calc(var(--cu)*24); line-height: calc(var(--cu)*30); }
+  .chatText .chatHeading2 { font-size: calc(var(--cu)*20); line-height: calc(var(--cu)*26); }
+  .chatText .chatHeading3 { font-size: calc(var(--cu)*16); line-height: calc(var(--cu)*22); }
   .chatLink { color: #00a8fc; text-decoration: none; word-break: break-all; }
   .chatLink:hover { text-decoration: underline; }
   /* リンクプレビュー（Discordの埋め込みカード寄せ） */
@@ -305,7 +318,9 @@
   @keyframes typingBounce { 0%, 60%, 100% { transform: translateY(0); opacity: .45; } 30% { transform: translateY(-3px); opacity: 1; } }
   #chatDown svg { width: calc(var(--cu)*22); height: calc(var(--cu)*22); }
   #chatInputBar { flex: none; padding: calc(var(--cu)*6) calc(var(--cu)*15) var(--input-bottom-pad) calc(var(--cu)*15); }
-  #chatPanel.keyboard-open { --input-bottom-pad: calc(var(--cu)*10 + env(safe-area-inset-bottom)); }
+  html.activity #room.beta #chatPanel { --input-bottom-pad: calc(var(--cu)*55 + env(safe-area-inset-bottom)); }
+  #chatPanel.keyboard-open, html.activity #room.beta #chatPanel.keyboard-open {
+    --input-bottom-pad: calc(var(--cu)*10 + env(safe-area-inset-bottom)); }
   .chatPill { display: flex; align-items: center; background: #252429; border-radius: calc(var(--cu)*15); padding: calc(var(--cu)*4) calc(var(--cu)*6); min-height: calc(var(--cu)*54); }
   .chatPlus { width: calc(var(--cu)*44); height: calc(var(--cu)*44); display: grid; place-items: center; flex: none; border-radius: 50%;
     background: none; border: 0; color: #adacb2; cursor: pointer; padding: 0; }
@@ -524,9 +539,6 @@
     --motion-enter: cubic-bezier(0.16, 1, 0.3, 1);
     --motion-premium: cubic-bezier(0.4, 0, 0.2, 1);
   }
-  #quizMeta { color: var(--quiz-gold); font-weight: 800; text-align: center;
-    font-size: clamp(12px, 2cqw, 24px); letter-spacing: .06em;
-    text-shadow: 0 1px 4px #000, 0 0 3px rgba(255,215,94,.35); min-height: 1.3em; }
   /* カードの入場アニメーションは無し（実機で違和感があったため）。
      正解の点灯も色の切り替えだけにする。 */
 
@@ -550,11 +562,10 @@
     background-image: url("vendor/quiz-bar-blue.svg");
     background-size: 100% 100%; background-repeat: no-repeat;
     filter: drop-shadow(0 0 2px rgba(60,160,255,.25));
-  .quizScoreRow.top { color: #1a1a1a;
-    background-image: url("vendor/quiz-bar-gold.svg"); }
-  .quizScoreRank { color: var(--quiz-gold); font-weight: 800; min-width: 2.6em;
+  .quizScoreRow.top { color: #fff; }
+  .quizScoreRank { color: #fff; font-weight: 800; min-width: 2.6em;
     font-variant-numeric: tabular-nums; }
-  .quizScoreRow.top .quizScoreRank { color: #5c4304; }
+  .quizScoreRow.top .quizScoreRank { color: #fff; }
   .quizScoreAvatar { width: clamp(20px, 3.6cqw, 40px); aspect-ratio: 1; flex: none;
     border-radius: 50%; overflow: hidden; background: #3a3d46; color: #fff;
     border: 1.5px solid rgba(255,255,255,.85); display: grid; place-items: center;
@@ -562,12 +573,11 @@
   .quizScoreAvatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .quizScoreName { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .quizScoreDelta { font-size: .78em; font-weight: 800; min-width: 2.2em; text-align: right; }
-  .quizScoreDelta.up { color: #8dffab; } .quizScoreDelta.down { color: #ff8a80; }
-  .quizScoreRow.top .quizScoreDelta.up { color: #14702e; }
-  .quizScoreRow.top .quizScoreDelta.down { color: #7f1414; }
-  .quizScoreGain { color: #8dffab; font-weight: 800; min-width: 2.6em; text-align: right;
+  .quizScoreDelta.up, .quizScoreDelta.down,
+  .quizScoreRow.top .quizScoreDelta.up, .quizScoreRow.top .quizScoreDelta.down { color: #fff; }
+  .quizScoreGain { color: #fff; font-weight: 800; min-width: 2.6em; text-align: right;
     font-variant-numeric: tabular-nums; }
-  .quizScoreRow.top .quizScoreGain { color: #5c4304; }
+  .quizScoreRow.top .quizScoreGain { color: #fff; }
   .quizScorePoints { font-weight: 800; min-width: 3.6em; text-align: right;
     font-variant-numeric: tabular-nums; }
 

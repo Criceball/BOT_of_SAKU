@@ -1153,7 +1153,9 @@
       resolvePlay = null;
       if (myGen !== gen) return;
     }
+    hideSubtitle();   // 喋り終わったら字幕を消す
   }
+  function hideSubtitle() { $('subtitle').hidden = true; }
 
   let gen = 0;            // 返事ごとの番号。止めると番号が変わり、古い返事はやめる
   let abortCtl = null;    // 進行中の通信を中断するためのもの
@@ -1220,6 +1222,7 @@
 
   // 話すのをやめる：返事の音声と動画を止め、進行中の返事を捨てる
   function stopSpeaking() {
+    hideSubtitle();
     gen++;
     betaQueue.length = 0;
     if (abortCtl) abortCtl.abort();
@@ -1745,11 +1748,30 @@
     el.classList.toggle('warning', left <= 5 && left > 3);
     el.classList.toggle('urgent', left <= 3);
   }
+  // 選択肢は必ず1行、問題文は2行まで。収まらない分は文字を小さくする
+  // （18文字の選択肢でも折り返さず、六角形の中に収める）。
+  function fitQuizText(el, maxLines) {
+    if (!el) return;
+    el.style.fontSize = '';
+    let size = parseFloat(getComputedStyle(el).fontSize) || 16;
+    const min = 8;
+    const overflows = () => maxLines === 1
+      ? el.scrollWidth > el.clientWidth + 1
+      : el.scrollHeight > el.clientHeight + 1;
+    while (size > min && overflows()) {
+      size = Math.max(min, size - 1);
+      el.style.fontSize = `${size}px`;
+    }
+  }
   function renderQuiz(meta, answer) {
     quizView = { meta, answer };
+    $('quizOverlay').hidden = false;   // 文字を測る前に出しておく（隠れていると幅が取れない）
     $('quizQuestion').textContent = meta.q || '';
+    fitQuizText($('quizQuestion'), 2);
     [...document.querySelectorAll('.quizOption')].forEach((el, i) => {
-      el.querySelector('.quizText').textContent = (meta.options || [])[i] || '';
+      const textEl = el.querySelector('.quizText');
+      textEl.textContent = (meta.options || [])[i] || '';
+      fitQuizText(textEl, 1);
       // 終了時：正解は緑、間違えている選択肢は赤。回答中は自分の選択だけ黄色
       el.classList.toggle('correct', answer === i);
       el.classList.toggle('wrong', answer != null && answer !== i);
@@ -1765,13 +1787,9 @@
         renderQuizPicks(el, []);
       }
     });
-    const metaEl = $('quizMeta');
-    if (metaEl) metaEl.textContent = meta.question_no
-      ? `第${meta.question_no}問／${meta.total_questions || 7}問・最大${meta.max_points || 50}点` : '';
     const why = $('quizWhy');
     why.hidden = !(answer != null && meta.why);
     why.textContent = meta.why ? `解説：${meta.why}` : '';
-    $('quizOverlay').hidden = false;
     setStageRatio(1280, 720);
   }
   function syncQuiz(meta) {
@@ -1848,13 +1866,11 @@
     quizBackgroundOn = true;
     showQuizVideo();   // 途中順位・総合順位でも背景はquiz.mp4
     const box = $('quizScoreboard'), rows = $('quizScoreRows');
-    $('quizScoreTitle').textContent = board.final ? '最終ランキング' : '現在の順位';
-    // 表示は4位まで。5位以下がいても自分の行は足さず、人数だけ添える
-    const more = (board.total_players || board.ranking.length) > 4
-      ? `・全${board.total_players}人中4位まで` : '';
-    $('quizScoreSub').textContent = (board.final
-      ? '総合スコアがそのままS-coinになりますよ〜'
-      : `第${board.question_no}問／${board.total_questions}問 終了・次へ進みますよ〜`) + more;
+    // 途中順位は「2/7」だけ。最終ランキングだけ見出しと注記を出す
+    $('quizScoreTitle').textContent = board.final
+      ? '最終ランキング' : `${board.question_no}/${board.total_questions}`;
+    $('quizScoreSub').textContent = board.final
+      ? '総合スコアがそのままS-coinになりますよ〜' : '';
     const existing = new Map([...rows.children].map(el => [el.dataset.playerId, el]));
     const next = board.ranking.slice(0, 4).map(row => quizScoreRowEl(row, existing));
     rows.textContent = '';
@@ -2202,8 +2218,24 @@
   }
   // 句読点・括弧類の送り幅を詰めて、Discordアプリの折り返し位置に寄せる（試作v8と同じ）
   function appendChatText(el, text) {
+    // Discordの見出し記法（# / ## / ###）は、本家と同じ大きい太字で出す。
+    // 見出しでない行は今までどおり（リンク・カスタム絵文字・句読点詰め）。
+    const rawAll = String(text || '');
+    if (/^[#＃]{1,3}\s/m.test(rawAll)) {
+      rawAll.split('\n').forEach((line, i) => {
+        if (i) el.appendChild(document.createTextNode('\n'));
+        const m = /^([#＃]{1,3})\s+(.*)$/.exec(line);
+        if (m) {
+          const h = document.createElement('span');
+          h.className = `chatHeading chatHeading${m[1].length}`;
+          appendChatText(h, m[2]);
+          el.appendChild(h);
+        } else if (line) appendChatText(el, line);
+      });
+      return;
+    }
     // Discord サーバーのカスタム絵文字 <:name:id> / <a:name:id> は画像で出す
-    const raw = String(text || '');
+    const raw = rawAll;
     const emojiRe = /<(a?):(\w{2,32}):(\d{5,25})>/g;
     let last = 0, m;
     const appendPlain = (chunk) => {
@@ -2339,7 +2371,9 @@
     try {
       // 舞台操作は短めに打ち切る（クイズ開始がDiscord投稿待ちで固まらないように。
       // サーバー側もDiscord出題を後ろに回してすぐ返す）
-      const r = await post('api/stage/action', { name: betaName, ...body }, null, 12000);
+      // クイズ開始だけは、1問目の音声生成が終わるまでサーバーが待つので長めに取る
+      const r = await post('api/stage/action', { name: betaName, ...body }, null,
+        body.action === 'quiz' ? 30000 : 12000);
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { statusEl.textContent = j.error || 'できませんでした'; showToast(j.error || 'できませんでした'); }
       if (j.chat) renderChatEntry(j.chat);
@@ -2403,7 +2437,6 @@
         setLocalTyping(false);
         return;
       }
-      if (j.shared === false) showToast('「-」始まりは共有しませんでした');
       if (!override) setReplyTo(null);   // 送れたら返信バーは閉じる
       if (!j.id) setLocalTyping(false);   // 返事が無い送信（共有しない分など）は入力中表示を残さない
       if (j.chat) renderChatEntry(j.chat);
@@ -2970,24 +3003,26 @@
     cpCtx.textBaseline = 'middle';
     // 問題バー
     cpCtx.font = '700 25px sans-serif';
-    const qLines = wrapLines(meta.q || '', bw * 0.82);
+    const qLines = wrapLines(meta.q || '', bw * 0.82).slice(0, 2);
     const qH = Math.max(46, qLines.length * 32 + 18);
     // 選択肢バー（2列×2行）
-    cpCtx.font = '700 20px sans-serif';
     const ow = (bw - 22) / 2;
-    const optLines = [0, 1, 2, 3].map(i => wrapLines((meta.options || [])[i] || '', ow * 0.68));
+    // 選択肢は必ず1行。長い文は文字を小さくして収める
+    const optFont = [0, 1, 2, 3].map(i => {
+      let size = 20;
+      cpCtx.font = `700 ${size}px sans-serif`;
+      while (size > 10 && cpCtx.measureText((meta.options || [])[i] || '').width > ow * 0.68) {
+        size -= 1; cpCtx.font = `700 ${size}px sans-serif`;
+      }
+      return size;
+    });
+    const optLines = [0, 1, 2, 3].map(i => [(meta.options || [])[i] || '']);
     const oH = Math.max(40, Math.max(...optLines.map(l => l.length)) * 26 + 14);
     const why = (answer != null && meta.why) ? `解説：${meta.why}` : '';
     cpCtx.font = '700 18px sans-serif';
     const whyLines = why ? wrapLines(why, bw * 0.9) : [];
     const whyH = whyLines.length ? whyLines.length * 24 + 6 : 0;
     let y = CP_H - CP_H * 0.035 - (qH + 10 + oH * 2 + 8 + whyH);
-    if (meta.question_no) {
-      cpCtx.textAlign = 'center'; cpCtx.font = '700 18px sans-serif'; cpCtx.fillStyle = '#ffd75e';
-      cpCtx.shadowColor = '#000'; cpCtx.shadowBlur = 4;
-      cpCtx.fillText(`第${meta.question_no}問／${meta.total_questions || 7}問・最大${meta.max_points || 50}点`, CP_W / 2, y - 18);
-      cpCtx.shadowBlur = 0;
-    }
     drawQuizBar(bx, y, bw, qH, null);
     cpCtx.fillStyle = '#fff'; cpCtx.textAlign = 'center'; cpCtx.font = '700 25px sans-serif';
     qLines.forEach((ln, i) => cpCtx.fillText(ln, CP_W / 2, y + qH / 2 + (i - (qLines.length - 1) / 2) * 32));
@@ -2996,7 +3031,7 @@
     for (let i = 0; i < 4; i++) {
       const ox = bx + (i % 2) * (ow + 22), oy = y + Math.floor(i / 2) * (oH + 8);
       drawQuizBar(ox, oy, ow, oH, answer != null ? (answer === i ? 'correct' : 'wrong') : (myQuizChoice === i ? 'selected' : null));
-      cpCtx.textAlign = 'left'; cpCtx.font = '700 20px sans-serif';
+      cpCtx.textAlign = 'left'; cpCtx.font = `700 ${optFont[i]}px sans-serif`;
       cpCtx.fillStyle = '#ffb84d';
       cpCtx.fillText(labels[i], ox + ow * 0.14, oy + oH / 2);
       cpCtx.fillStyle = '#fff';
@@ -3062,23 +3097,23 @@
     cpCtx.fillStyle = grad; cpCtx.fillRect(0, 0, CP_W, CP_H);
     cpCtx.textAlign = 'center'; cpCtx.textBaseline = 'middle';
     cpCtx.fillStyle = '#ffd75e'; cpCtx.font = '800 34px sans-serif';
-    cpCtx.fillText(board.final ? '最終ランキング' : '現在の順位', CP_W / 2, 52);
+    cpCtx.fillText(board.final ? '最終ランキング' : `${board.question_no}/${board.total_questions}`, CP_W / 2, 52);
     const rows = (board.ranking || []).slice(0, 4);
     const rowH = Math.min(58, (CP_H - 110) / Math.max(rows.length, 1));
     rows.forEach((row, i) => {
       const y = 92 + i * rowH, x = CP_W * 0.14, w = CP_W * 0.72;
-      drawQuizBar(x, y, w, rowH - 8, row.rank === 1 ? 'selected' : null);
+      drawQuizBar(x, y, w, rowH - 8, null);
       cpCtx.font = '800 22px sans-serif'; cpCtx.textAlign = 'left';
-      cpCtx.fillStyle = row.rank === 1 ? '#1a1a1a' : '#ffd75e';
+      cpCtx.fillStyle = '#fff';
       cpCtx.fillText(`${row.rank}位`, x + 54, y + (rowH - 8) / 2);
-      cpCtx.fillStyle = row.rank === 1 ? '#1a1a1a' : '#fff';
+      cpCtx.fillStyle = '#fff';
       cpCtx.fillText(row.name || '参加者', x + 130, y + (rowH - 8) / 2);
       cpCtx.textAlign = 'right';
       if (row.gained) {
-        cpCtx.fillStyle = row.rank === 1 ? '#5c4304' : '#8dffab';
+        cpCtx.fillStyle = '#fff';
         cpCtx.fillText(`+${row.gained}`, x + w - 150, y + (rowH - 8) / 2);
       }
-      cpCtx.fillStyle = row.rank === 1 ? '#1a1a1a' : '#fff';
+      cpCtx.fillStyle = '#fff';
       cpCtx.fillText(`${row.score}点`, x + w - 54, y + (rowH - 8) / 2);
     });
   }

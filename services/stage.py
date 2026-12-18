@@ -500,7 +500,8 @@ class Stage:
         回答にかかった時間も残す（Kahoot式スコアと、発表時の速さ順表示用）。
         途中参加者は答えた時点でセット参加者に入る。
         """
-        if not self.quiz or now >= self.quiz["ends_at"] or not 0 <= index < len(self.quiz["options"]):
+        if not self.quiz or (self.quiz_set or {}).get("phase") == "preparing" \
+                or now >= self.quiz["ends_at"] or not 0 <= index < len(self.quiz["options"]):
             return None
         if str(user_key) in self.quiz["answers"]:
             return None   # 選び直しはできない（1人1回）
@@ -635,8 +636,9 @@ class Stage:
 
     def quiz_view(self, now):
         """サイト表示用のクイズ（出題中だけ。正解と解説は含めない）。"""
-        if not self.quiz or now >= self.quiz["ends_at"]:
-            return None
+        if not self.quiz or now >= self.quiz["ends_at"] \
+                or (self.quiz_set or {}).get("phase") == "preparing":
+            return None   # 1問目の音声を作っている間は問題を先に出さない
         # 選択している人数は画面に出さないので送らない（タイマーは数字だけ）
         return {"q": self.quiz["q"], "options": list(self.quiz["options"]),
                 "ends_in": round(max(0.0, self.quiz["ends_at"] - now), 1),

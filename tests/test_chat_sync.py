@@ -11,10 +11,12 @@ class CleanTest(unittest.TestCase):
         self.assertEqual(chat_sync.clean_name(""), "参加者")
         self.assertEqual(len(chat_sync.clean_name("あ" * 50)), chat_sync.NAME_LIMIT)
 
-    def test_private_prefix(self):
-        self.assertTrue(chat_sync.is_private("- 独り言"))
-        self.assertTrue(chat_sync.is_private("－独り言"))
-        self.assertFalse(chat_sync.is_private("こんにちは"))
+    def test_silent_prefix_display_text(self):
+        # 「-」は外した形、「#」は見出しのまま。どちらも無反応投稿
+        self.assertEqual(chat_sync.silent_display_text("- 独り言"), "独り言")
+        self.assertEqual(chat_sync.silent_display_text("－独り言"), "独り言")
+        self.assertEqual(chat_sync.silent_display_text("## 見出し"), "## 見出し")
+        self.assertIsNone(chat_sync.silent_display_text("こんにちは"))
 
     def test_avatar_only_discord_cdn(self):
         ok = "https://cdn.discordapp.com/avatars/123/abc.png?size=128"

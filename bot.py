@@ -521,6 +521,18 @@ async def _bridge_post_quiz_question(quiz) -> bool:
     return await _post_quiz_question(channel, quiz)
 
 
+async def _bridge_post_quiz_answer_marker(index: int) -> bool:
+    """アプリ側で選択した数字をDiscordへ書き、すぐ消してメッセージを区切る。"""
+    channel = find_sync_channel()
+    if channel is None:
+        return False
+    sent = await channel.send(str(int(index) + 1), silent=True,
+                              allowed_mentions=discord.AllowedMentions.none())
+    _stage_server().note_own_post(sent.id)
+    await sent.delete()
+    return True
+
+
 async def _bridge_finish_quiz(reason: str = "time") -> bool:
     channel = find_sync_channel()
     if channel is None:
@@ -548,6 +560,7 @@ def register_web_bridge() -> None:
     _stage_server().register_discord_bridge(
         post_user=_bridge_post, post_bot=_bridge_post, post_reply=_bridge_post_reply,
         post_quiz_question=_bridge_post_quiz_question,
+        post_quiz_answer_marker=_bridge_post_quiz_answer_marker,
         start_oogiri=_bridge_start_oogiri,
         finish_quiz=_bridge_finish_quiz, finish_oogiri=_bridge_finish_oogiri,
         resolve_member=_bridge_resolve_member, sync_guild_id=_bridge_sync_guild_id)

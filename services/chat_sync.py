@@ -122,13 +122,16 @@ def strip_dash(text):
     return re.sub(r"^[-－]\s*", "", str(text or "").strip())
 
 
-def is_private(text):
-    """サイト入力欄の「-」始まりはどこにも共有しない。
+def silent_display_text(text):
+    """無反応投稿（「-」独り言・「#」見出し）の表示用本文。
 
-    Discord 側の「-」始まりは独り言として「-」を外してサイトに出す
-    （リアルタイムも履歴も同じ）ので、こちらは Web 投稿専用の判定。
+    「-」は取り外した形でコメント・アプリのチャット・Discordへ出す。
+    「#」は見出しの大きさに使うので残す。どちらでもなければ None。
+    アプリ側でもDiscord側でも同じ扱いにそろえる。
     """
-    return str(text or "").strip().startswith(("-", "－"))
+    if not is_silent(text):
+        return None
+    return strip_dash(text)
 
 
 def safe_avatar_url(url):
