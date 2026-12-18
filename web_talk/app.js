@@ -2343,7 +2343,7 @@
       if (!options) return;
       stageAction({ action: 'poll', question, options: options.split('/').map(o => o.trim()).filter(Boolean) });
     } else if (act === 'settings') {
-      $('room').classList.toggle('show-settings');
+      openSettings();
     } else if (act === 'logout') {
       try { await post('api/auth/logout', {}); } catch (_) {}
       clearRememberToken();
@@ -2419,10 +2419,31 @@
     el.textContent = lines.slice(-3).join('\n');
     el.hidden = false;
   }
-  $('settingsClose').onclick = () => $('room').classList.remove('show-settings');
+  // 設定を開く前のキーボード状態を覚えて、閉じたら元に戻す。
+  // 設定内のボタンやスイッチをタップしても入力欄のフォーカスを奪わない
+  // （テキスト入力欄だけは、その欄へ入力できるようフォーカスを許す）。
+  let settingsWasFocused = false;
+  function openSettings() {
+    settingsWasFocused = plusMenuWasFocused || document.activeElement === $('chatText');
+    $('room').classList.add('show-settings');
+    if (settingsWasFocused && betaOn) $('chatText').focus();   // キーボードを開いたままにする
+  }
+  function closeSettings() {
+    if (!$('room').classList.contains('show-settings')) return;
+    $('room').classList.remove('show-settings');
+    if (settingsWasFocused && betaOn) $('chatText').focus();   // 開く前の状態に戻す
+    settingsWasFocused = false;
+  }
+  $('ui').addEventListener('pointerdown', e => {
+    if (!$('room').classList.contains('show-settings')) return;
+    const t = e.target;
+    if (t.closest && t.closest('input[type=text], input[type=password], textarea, select')) return;
+    if (t.closest && t.closest('button, .switch, summary, .btn')) e.preventDefault();
+  });
+  $('settingsClose').onclick = closeSettings;
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
-    $('room').classList.remove('show-settings');
+    closeSettings();
     closeEmojiPanel(true);
   });
   $('subtitleSwitch').onchange = e => { if (!e.target.checked) $('subtitle').hidden = true; };
