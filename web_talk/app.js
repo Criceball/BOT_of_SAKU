@@ -393,15 +393,8 @@
   document.addEventListener('mousemove', showUi);
   document.addEventListener('keydown', showUi);
 
-  // ---- 画像（ブラウザの中だけで扱い、サーバーには送らない） ----
-  $('file').addEventListener('change', e => {
-    const f = e.target.files[0];
-    if (!f) return;
-    pic.dataset.broken = '';
-    pic.src = URL.createObjectURL(f);
-    imageEntry = { blob: f, name: f.name };
-    saveState();
-  });
+  // 待機画像はパッケージ（サーバー）から読む。「画像を選ぶ」ボタンは無くした
+  // （保存済み画像の復元とパッケージ保存での imageEntry の扱いはそのまま残す）
   // 窓の縦横比を、画像・動画の大きさに合わせる
   function setStageRatio(w, h) {
     if (w > 0 && h > 0) $('stage').style.setProperty('--ar', (w / h).toFixed(4));
@@ -1471,7 +1464,7 @@
     }
     // 途中から入った人にも、いま出ているクイズ・大喜利を出す（同じものは出し直さない）
     if (stage.quiz && stage.quiz.q !== quizShownQ) showQuiz(stage.quiz);
-    else if (stage.quiz) syncQuiz(stage.quiz);   // カウントダウンと回答人数をサーバーに合わせる
+    else if (stage.quiz) syncQuiz(stage.quiz);   // カウントダウンをサーバーに合わせる
     if (stage.oogiri && stage.oogiri.prompt !== oogiriShownPrompt) showOogiri(stage.oogiri);
     else if (stage.oogiri) syncOogiri(stage.oogiri);
     updateOogiriAnswerBar(stage.oogiri || null);
@@ -1556,11 +1549,39 @@
   let quizShownQ = null, quizHideTimer = null;
   let quizView = null;   // Canvas合成PiP用に、いまのクイズ表示を覚えておく
   let myQuizChoice = null;   // 自分が選んだ選択肢（黄色く光らせる。本人の画面だけ）
-  let quizEndsAt = 0, quizCountTimer = null, quizAnswered = 0, quizTotal = 0;
+  let quizEndsAt = 0, quizCountTimer = null;
   function quizCountText() {
-    const left = Math.max(0, Math.ceil((quizEndsAt - Date.now()) / 1000));
-    const people = quizTotal ? `　${quizAnswered}/${quizTotal}人選択` : '';
-    return `あと${left}秒${people}`;
+    // タイマーは数字だけ。選択している人数は出さない
+    return String(Math.max(0, Math.ceil((quizEndsAt - Date.now()) / 1000)));
+  }
+  // 選択肢の右下に溜まる小さいアイコン。回答中は自分の分だけ、
+  // 正解発表ではその選択肢を選んだ全員を選択した速さ順（左が最速）に並べる。
+  // 多いときは10人まで重ねて出し、残りは「…」で示す（人数は出さない）
+  const QUIZ_PICK_MAX = 10;
+  function quizPickEl(person) {
+    const el = document.createElement('span');
+    el.className = 'quizPick';
+    el.title = person.name || '参加者';
+    if (person.avatar && /^https:\/\/cdn\.discordapp\.com\//.test(person.avatar)) {
+      const img = document.createElement('img');
+      img.src = person.avatar; img.alt = '';
+      img.onerror = () => { img.remove(); el.textContent = [...(person.name || '参')][0]; };
+      el.appendChild(img);
+    } else {
+      el.textContent = [...(person.name || '参')][0];   // アイコンが無い人は名前の頭文字
+    }
+    return el;
+  }
+  function renderQuizPicks(el, people) {
+    const box = el.querySelector('.quizPicks');
+    if (!box) return;
+    box.textContent = '';
+    (people || []).slice(0, QUIZ_PICK_MAX).forEach(person => box.appendChild(quizPickEl(person)));
+    if ((people || []).length > QUIZ_PICK_MAX) {
+      const more = document.createElement('span');
+      more.className = 'quizPick quizPickMore'; more.textContent = '…';
+      box.appendChild(more);
+    }
   }
   function tickQuizCount() {
     const el = $('quizCount');
@@ -1577,11 +1598,16 @@
       el.classList.toggle('correct', answer === i);
       el.classList.toggle('wrong', answer != null && answer !== i);
       el.classList.toggle('selected', answer == null && myQuizChoice === i);
-      let votes = el.querySelector('.quizVotes');
-      if (answer != null && Array.isArray(meta.counts)) {
-        if (!votes) { votes = document.createElement('span'); votes.className = 'quizVotes'; el.appendChild(votes); }
-        votes.textContent = `${meta.counts[i] || 0}人`;
-      } else if (votes) votes.remove();
+      if (answer != null) {
+        // 発表時：選んだ全員を速さ順に（サーバーが並べて渡す）
+        renderQuizPicks(el, Array.isArray(meta.choices) ? meta.choices[i] : []);
+      } else if (myQuizChoice === i) {
+        // 回答中：自分のアイコンだけ右下に溜まる
+        renderQuizPicks(el, [{ name: betaName,
+          avatar: discordIdentity ? discordIdentity.avatar : null }]);
+      } else {
+        renderQuizPicks(el, []);
+      }
     });
     const why = $('quizWhy');
     why.hidden = !(answer != null && meta.why);
@@ -1592,8 +1618,6 @@
   function syncQuiz(meta) {
     // サーバーの残り時間に合わせ直す（全員のカウントダウンがそろう）
     if (typeof meta.ends_in === 'number') quizEndsAt = Date.now() + meta.ends_in * 1000;
-    quizAnswered = meta.answered || 0;
-    quizTotal = meta.total || 0;
     tickQuizCount();
   }
   function showQuiz(meta) {
@@ -1774,7 +1798,8 @@
     // キーボードの開閉で resize/scroll が連続するので、描画のタイミングにまとめて高さを入れる
     requestAnimationFrame(() => {
       fitQueued = false;
-      const h = Math.round(vv.height);
+      // 切り捨てると画面下端に1px弱の隙間ができ、白い線に見えるので切り上げる
+      const h = Math.ceil(vv.height);
       if (h === lastAppHeight) return;   // 変わっていないときは style を触らない
       lastAppHeight = h;
       document.documentElement.style.setProperty('--app-height', `${h}px`);
@@ -2530,6 +2555,26 @@
       cpCtx.fillStyle = '#fff';
       optLines[i].forEach((ln, j) =>
         cpCtx.fillText(ln, ox + ow * 0.14 + 34, oy + oH / 2 + (j - (optLines[i].length - 1) / 2) * 26));
+      // 右下の小さい丸（回答中は自分だけ、発表時は選んだ全員を速さ順に。最大10＋…）
+      const people = answer != null
+        ? (Array.isArray(meta.choices) ? meta.choices[i] || [] : [])
+        : (myQuizChoice === i ? [{ name: betaName }] : []);
+      const shown = people.slice(0, QUIZ_PICK_MAX);
+      const r = 13, step = 18;
+      const totalW = shown.length ? r * 2 + (shown.length - 1) * step +
+        (people.length > QUIZ_PICK_MAX ? step : 0) : 0;
+      let px = ox + ow - ow * 0.06 - totalW + r;
+      const py = oy + oH - 2;
+      cpCtx.font = '700 13px sans-serif'; cpCtx.textAlign = 'center';
+      const drawPick = label => {
+        cpCtx.beginPath(); cpCtx.arc(px, py, r, 0, Math.PI * 2);
+        cpCtx.fillStyle = '#3a3d46'; cpCtx.fill();
+        cpCtx.strokeStyle = '#fff'; cpCtx.lineWidth = 2; cpCtx.stroke();
+        cpCtx.fillStyle = '#fff'; cpCtx.fillText(label, px, py + 1);
+        px += step;
+      };
+      shown.forEach(person => drawPick([...(person.name || '参')][0]));
+      if (people.length > QUIZ_PICK_MAX) drawPick('…');
     }
     y += oH * 2 + 8;
     if (whyLines.length) {

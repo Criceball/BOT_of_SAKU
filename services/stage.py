@@ -327,16 +327,23 @@ class Stage:
                      else self.participants(now)}
         return self.quiz
 
-    def answer_quiz(self, user_key, name, index, now):
-        """番号（0始まり）を受け付ける。その人の最初の答えだけ (名前, 番号) を返す。2回目以降と時間切れは None。"""
+    def answer_quiz(self, user_key, name, index, now, avatar=None):
+        """番号（0始まり）を受け付ける。その人の最初の答えだけ (名前, 番号) を返す。2回目以降と時間切れは None。
+
+        選択した時刻と順番（seq）も残す。正解発表で、選んだ人を選択した
+        速さ順に並べるため。avatar は呼び出し側で検証済みのアイコンURL。
+        """
         if not self.quiz or now >= self.quiz["ends_at"] or not 0 <= index < len(self.quiz["options"]):
             return None
         if str(user_key) in self.quiz["answers"]:
             return None   # 選び直しはできない（1人1回）
-        self.quiz["answers"][str(user_key)] = (_clean(name, 12) or "参加者", index)
+        entry = {"name": _clean(name, 12) or "参加者", "index": index,
+                 "avatar": _clean(avatar, 300) or None, "at": now,
+                 "seq": len(self.quiz["answers"])}
+        self.quiz["answers"][str(user_key)] = entry
         # Discord 側だけの人・途中参加者は、答えた時点で参加者に入る
         self.quiz.setdefault("participants", set()).add(str(user_key))
-        return self.quiz["answers"][str(user_key)]
+        return (entry["name"], index)
 
     def quiz_all_answered(self, now):
         """舞台にいる全員が選択済みか。参加者が分からないときは False（時間切れで終わる）。"""
@@ -346,14 +353,25 @@ class Stage:
         return bool(people) and people <= set(self.quiz["answers"])
 
     def quiz_result(self, quiz):
-        """終了したクイズの集計（選択肢ごとの人数・正解者・不正解者）。"""
+        """終了したクイズの集計（選択肢ごとに選んだ人・正解者・不正解者）。
+
+        choices は選択肢ごとに、選んだ人を選択した速さ順（時刻→受付順）で
+        並べたもの。正解発表でアイコンをその順に出す。人数そのものは
+        画面に出さない方針なので、集計は内部用にだけ持つ。
+        """
         counts = [0] * len(quiz["options"])
+        choices = [[] for _ in quiz["options"]]
         correct, wrong = [], []
-        for name, index in quiz.get("answers", {}).values():
+        entries = sorted(quiz.get("answers", {}).values(),
+                         key=lambda e: (e.get("at", 0), e.get("seq", 0)))
+        for entry in entries:
+            name, index = entry["name"], entry["index"]
             if 0 <= index < len(counts):
                 counts[index] += 1
+                choices[index].append({"name": name, "avatar": entry.get("avatar")})
             (correct if index == quiz["answer"] else wrong).append(name)
-        return {"counts": counts, "correct_names": correct, "wrong_names": wrong,
+        return {"counts": counts, "choices": choices,
+                "correct_names": correct, "wrong_names": wrong,
                 "answered": len(quiz.get("answers", {})),
                 "total": len(quiz.get("participants") or set())}
 
@@ -368,11 +386,10 @@ class Stage:
         """サイト表示用のクイズ（出題中だけ。正解と解説は含めない）。"""
         if not self.quiz or now >= self.quiz["ends_at"]:
             return None
+        # 選択している人数は画面に出さないので送らない（タイマーは数字だけ）
         return {"q": self.quiz["q"], "options": list(self.quiz["options"]),
                 "ends_in": round(max(0.0, self.quiz["ends_at"] - now), 1),
-                "duration": self.quiz.get("duration", QUIZ_SECONDS),
-                "answered": len(self.quiz["answers"]),
-                "total": len(self.quiz.get("participants") or set())}
+                "duration": self.quiz.get("duration", QUIZ_SECONDS)}
 
     def oogiri_view(self, now):
         """サイト表示用の大喜利（受付中だけ）。"""
