@@ -8,6 +8,7 @@
 - Discordへ番号を書いて参戦できる
 """
 
+import ast
 import asyncio
 import os
 import time
@@ -37,13 +38,80 @@ class ParseQuizAnswerTest(unittest.TestCase):
         self.assertEqual(parse_quiz_answer_text("2番", options), 1)
         self.assertEqual(parse_quiz_answer_text("３", options), 2)
         self.assertEqual(parse_quiz_answer_text("④", options), 3)
-        self.assertEqual(parse_quiz_answer_text("B", options), 1)
         self.assertEqual(parse_quiz_answer_text("ぶどう", options), 2)
 
     def test_not_an_answer(self):
         options = ["a", "b", "c", "d"]
         for text in ("5", "100", "こんにちは", "1番だと思う", "", "0"):
             self.assertIsNone(parse_quiz_answer_text(text, options), text)
+
+    def test_letters_are_not_answers(self):
+        # 英字の a〜d や Ａ〜Ｄ は、普通の発言に多いので回答にしない（番号と①〜④だけ）
+        options = ["りんご", "みかん", "ぶどう", "もも"]
+        for text in ("a", "B", "c", "D", "Ａ", "ｂ"):
+            self.assertIsNone(parse_quiz_answer_text(text, options), text)
+
+
+def _bot_quiz_helpers():
+    """bot.py の出題用の関数だけを取り出す（bot.py は Discord 接続を伴うので丸ごとは読まない）。"""
+    tree = ast.parse((ROOT / "bot.py").read_text(encoding="utf-8"))
+    nodes = [n for n in tree.body
+             if (isinstance(n, ast.FunctionDef) and n.name == "_quiz_msg_run")
+             or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "_quiz_msg_lock"
+                                                   for t in n.targets))]
+    namespace = {"asyncio": asyncio, "stage_tasks": set()}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "bot_quiz_helpers", "exec"), namespace)
+    return namespace
+
+
+class QuizMessageQueueTest(unittest.IsolatedAsyncioTestCase):
+    async def test_result_edit_cannot_overwrite_next_question(self):
+        ns = _bot_quiz_helpers()
+        shown = {"text": None}
+
+        async def slow_result_edit():
+            await asyncio.sleep(0.05)
+            shown["text"] = "結果"
+
+        async def next_question_post():
+            shown["text"] = "第2問"
+
+        first = ns["_quiz_msg_run"](slow_result_edit())
+        second = ns["_quiz_msg_run"](next_question_post())
+        await asyncio.gather(first, second)
+        self.assertEqual(shown["text"], "第2問")
+
+    async def test_send_that_outlives_wait_still_records_its_id(self):
+        # 8秒の待ちで打ち切られても、送信は最後まで走り、id が残る（リアクションも付けられる）
+        ns = _bot_quiz_helpers()
+        recorded = {}
+
+        async def slow_send():
+            await asyncio.sleep(0.1)
+            recorded["quiz_message_id"] = 42
+
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(ns["_quiz_msg_run"](slow_send())),
+                                   timeout=0.02)
+        await asyncio.sleep(0.2)
+        self.assertEqual(recorded, {"quiz_message_id": 42})
+
+    def test_bridges_go_through_the_queue_and_shield(self):
+        bot_src = (ROOT / "bot.py").read_text(encoding="utf-8")
+        self.assertIn("asyncio.shield(_quiz_msg_run(_post_quiz_question(channel, quiz)))", bot_src)
+        self.assertIn("asyncio.shield(_quiz_msg_run(_edit_quiz_message(channel, text)))", bot_src)
+
+
+class ReactionRemoveTest(unittest.TestCase):
+    def test_any_removal_error_does_not_skip_all_answered_check(self):
+        bot_src = (ROOT / "bot.py").read_text(encoding="utf-8")
+        start = bot_src.index("async def on_raw_reaction_add")
+        body = bot_src[start:bot_src.index("def color_hex", start)]
+        self.assertIn("except discord.Forbidden as e:", body)
+        self.assertIn("except Exception as e:", body)
+        self.assertIn("quiz_all_answered", body)
+        # 権限が無い場合は1回だけ出す
+        self.assertIn("if not _quiz_reaction_warned:", body)
 
 
 class RankingAvatarTest(unittest.TestCase):
