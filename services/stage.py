@@ -125,6 +125,34 @@ def quiz_score(max_points: int, elapsed: float, duration: float) -> int:
     return int(round(max_points * (1 - ratio / 2)))
 
 
+_QUIZ_ANSWER_NUMBERS = {"1": 0, "2": 1, "3": 2, "4": 3,
+                        "１": 0, "２": 1, "３": 2, "４": 3,
+                        "①": 0, "②": 1, "③": 2, "④": 3,
+                        "a": 0, "b": 1, "c": 2, "d": 3,
+                        "Ａ": 0, "Ｂ": 1, "Ｃ": 2, "Ｄ": 3}
+
+
+def parse_quiz_answer_text(text, options):
+    """Discordへ直接書かれた回答を0始まりの番号にする。違えば None。
+
+    「1」「1番」「①」「A」のような短い指定と、選択肢の文そのものだけを
+    回答として扱う。長い通常発言や、スパチャの金額（5以上）は拾わない。
+    """
+    body = str(text or "").strip()
+    if not body:
+        return None
+    normalized = body.rstrip("。.!！")
+    if normalized.endswith("番"):
+        normalized = normalized[:-1].strip()
+    index = _QUIZ_ANSWER_NUMBERS.get(normalized.lower())
+    if index is not None:
+        return index if index < len(options or []) else None
+    for i, option in enumerate(options or []):
+        if body == str(option).strip():
+            return i
+    return None
+
+
 class Stage:
     def __init__(self):
         self.gauge = 0.0
@@ -141,7 +169,7 @@ class Stage:
         self.poll = None           # 受付中の投票
         self.idle_name = None      # サーバーが決めた現在の待機動画（全員で同じものを見る）
         self.idle_until = 0.0      # 次に選び直す時刻
-        self.presence = {}         # 利用者キー -> (名前, 最後にサイトを見た時刻, アクティビティ内か)
+        self.presence = {}         # 利用者キー -> (名前, 最後にサイトを見た時刻, アクティビティ内か, Discordアイコン)
         self.superchat_until = 0.0  # スパチャのカードが出ている間（イベント排他用）
         self.quiz_reveal_until = 0.0  # クイズの正解を見せている間（イベント排他用）
         self.event_seq = 0         # イベントIDの連番（S-coinの二重加算防止に使う）
@@ -326,7 +354,7 @@ class Stage:
                 "gauge": gauge, "full": full}
 
     # ---- 舞台にいる人（クイズ・大喜利の「全員」の判定用） ----
-    def note_presence(self, user_key, name, now, activity=False):
+    def note_presence(self, user_key, name, now, activity=False, avatar=None):
         """サイトを見ている人を記録する。フィード取得・入室・投稿・操作のたびに呼ぶ。
 
         activity は Discord アクティビティ内で開いているか。通知の出し分けに使う。
@@ -338,7 +366,8 @@ class Stage:
         prev = self.presence.get(key)
         keep_activity = bool(activity) or bool(
             prev and len(prev) > 2 and prev[2] and now - prev[1] <= PRESENCE_TTL_SECONDS)
-        self.presence[key] = (_clean(name, 12) or "参加者", now, keep_activity)
+        keep_avatar = _clean(avatar, 300) or (prev[3] if prev and len(prev) > 3 else None)
+        self.presence[key] = (_clean(name, 12) or "参加者", now, keep_activity, keep_avatar)
         if len(self.presence) > 200:
             for old in [k for k, v in self.presence.items()
                         if now - v[1] > PRESENCE_TTL_SECONDS]:
@@ -423,7 +452,7 @@ class Stage:
         return self.quiz
 
     def start_quiz_set(self, now, items, duration=QUIZ_SECONDS, participants=None,
-                       participant_names=None):
+                       participant_names=None, participant_avatars=None):
         """7問セットを始めて1問目を返す。問題が7問未満なら重複を避けつつ循環する。"""
         self.ensure_event_free("quiz", now)
         if self.quiz_set or (self.quiz and now < self.quiz["ends_at"]) \
@@ -448,11 +477,16 @@ class Stage:
                          "players": {}, "player_seq": 0, "phase": "question",
                          "next_at": None, "paid": False}
         names = participant_names or {}
+        avatars = participant_avatars or {}
         for key in people:
             name = names.get(key, "")
-            if not name and key in self.presence:
-                name = self.presence[key][0]
-            self._quiz_player(key, name)
+            avatar = avatars.get(key)
+            if key in self.presence:
+                if not name:
+                    name = self.presence[key][0]
+                if not avatar and len(self.presence[key]) > 3:
+                    avatar = self.presence[key][3]
+            self._quiz_player(key, name, avatar)
         return self._start_quiz_question(now)
 
     def start_quiz(self, now, items, duration=QUIZ_SECONDS, participants=None):

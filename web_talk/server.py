@@ -402,6 +402,10 @@ VENDOR_FILES = {
     "discord-embedded-app-sdk.mjs": "text/javascript",
     "icon-emoji.svg": "image/svg+xml",
     "icon-send.svg": "image/svg+xml",
+    "quiz-bar-blue.svg": "image/svg+xml",
+    "quiz-bar-gold.svg": "image/svg+xml",
+    "quiz-bar-green.svg": "image/svg+xml",
+    "quiz-bar-red.svg": "image/svg+xml",
 }
 
 
@@ -581,6 +585,13 @@ own_post_ids: set[int] = set()
 
 def register_discord_bridge(**funcs) -> None:
     discord_bridge.update(funcs)
+    # bot接続前に溜まった投稿があれば、登録された時点ですぐ出す
+    if funcs.get("post_bot") and _announcer.pending:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        _ensure_announce_worker(0)
 
 
 def note_own_post(message_id) -> None:
@@ -798,7 +809,23 @@ def post_to_discord_later(name: str, text: str, avatar=None, entry: dict | None 
     ID が付くと、その発言への返信を Discord 側でも本物の返信にできる。
     """
     async def run():
-        sent_id = await post_to_discord(name, text, avatar, reply_discord_id, color)
+        # bot 未接続・同期チャンネル未発見の間に出た分を捨てない。
+        # 少し待って数回試し、それでもだめならログに残す（無言で消えないように）。
+        if not DISCORD_WEBHOOK_URL and not discord_bridge.get("post_user") \
+                and not discord_bridge.get("post_reply"):
+            print("[同期] Discordへの投稿先が未設定です（Webhookかbot接続を確認してください）",
+                  flush=True)
+            return None
+        sent_id = None
+        for attempt in range(6):
+            sent_id = await post_to_discord(name, text, avatar, reply_discord_id, color)
+            if sent_id:
+                break
+            if attempt < 5:
+                await asyncio.sleep(2 * (attempt + 1))
+        if not sent_id:
+            print("[同期] Discordへの投稿をあきらめました（接続と同期チャンネルを確認してください）",
+                  flush=True)
         if entry is not None and sent_id and str(sent_id).isdigit():
             entry["discord_id"] = str(sent_id)
         return sent_id
@@ -808,15 +835,19 @@ def post_to_discord_later(name: str, text: str, avatar=None, entry: dict | None 
     return task
 
 
-# 櫻井の Discord 投稿は、意味の切れ目で区切って順番に出す。
-# 以前は短時間に重なった分を1件にまとめていたが、挨拶・返事・クイズ出題・
-# 結果発表が1つの塊になって読みにくく、直接投稿の経路（クイズ出題など）は
-# まとめ判定を通らないため順番も二重投稿も守れていなかった。
-# いまは全経路がこのキューを通り、区切りごとに別メッセージで、順番どおりに
-# 出る。同じ文の二重投稿は直近の区切り全体を見て止める。
-ANNOUNCE_COALESCE_SECONDS = 2.0   # 返事などは少し待って、重なった分を順番に並べる
+# 櫻井の Discord 投稿は、時間で統合せず、意味の切れ目で明示的に区切る。
+# 区切る場面: 挨拶／返事／話題提供／クイズ出題／各問の結果／総合順位／
+# 大喜利の結果／投票結果／スパチャ告知（呼び出し側が1区切り=1回呼ぶ）。
+# 統合する場面: 1つの返事の中の複数文、クイズ出題の問題文と選択肢、
+# 結果文の中の正解と解説と途中順位（1メッセージの中で改行する）。
+# キューは順番と二重投稿防止のためだけに使い、待ち時間で束ねない。
+# 区切りが入ったらすぐ出し、画面応答を待たせない分だけ後ろで送る。
+ANNOUNCE_COALESCE_SECONDS = 0.0   # 互換用。時間統合はしない
 ANNOUNCE_SEND_TIMEOUT = 8.0       # Discord 投稿1件の上限（止まっても次へ進む）
-ANNOUNCE_GAP_SECONDS = 0.35       # 区切りと区切りの間隔
+ANNOUNCE_GAP_SECONDS = 0.1        # 区切りと区切りの最小間隔（順番維持用）
+ANNOUNCE_RETRY_SECONDS = 5.0      # Discord未接続のとき、捨てずに待って出し直す間隔
+ANNOUNCE_RETRY_MAX = 60           # 再送の上限（約5分）。超えたらログを出して捨てる
+ANNOUNCE_WAIT_SECONDS = 2.0       # 即時投稿で呼び出し側が待つ上限（超えたら後ろで続ける）
 _announcer = chat_sync.AnnounceCoalescer()
 _announce_task: asyncio.Task | None = None
 _announce_wake: asyncio.Event | None = None
@@ -833,7 +864,10 @@ def _background(coro) -> asyncio.Task:
 async def _send_announce(text: str) -> bool:
     send = discord_bridge.get("post_bot")
     if not send:
-        return False
+        # 橋渡し自体が無い間はタスクを回し続けず、キューに保持だけする。
+        # register_discord_bridge() が来たらその時点で出す。
+        print("[同期] Discordへの橋渡しが未登録です（bot接続待ち）。投稿は保持します", flush=True)
+        return None
     try:
         await asyncio.wait_for(send(text, silent=discord_silent()),
                                timeout=ANNOUNCE_SEND_TIMEOUT)
@@ -854,6 +888,7 @@ async def _announce_worker(delay: float) -> None:
                 await asyncio.wait_for(wake.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 pass
+        failures = 0
         while True:
             segments = _announcer.flush_segments(time.time())
             if not segments:
@@ -861,14 +896,37 @@ async def _announce_worker(delay: float) -> None:
             for i, segment in enumerate(segments):
                 if i:
                     await asyncio.sleep(ANNOUNCE_GAP_SECONDS)
-                await _send_announce(segment)
+                sent = await _send_announce(segment)
+                if sent:
+                    failures = 0
+                    continue
+                if sent is None:
+                    for rest in reversed(segments[i:]):
+                        _announcer.groups.insert(0, [rest])
+                    return   # 橋渡しの登録待ち。登録時に再開する
+                # bot未接続・同期チャンネル未発見で出せなかった分は捨てず、
+                # 残りと一緒に先頭へ戻して少し待ってから出し直す。
+                # （以前はここで消え、Discord側に何も同期されないことがあった）
+                failures += 1
+                if failures > ANNOUNCE_RETRY_MAX:
+                    print("[同期] Discordへの投稿をあきらめました（接続と同期チャンネルを確認してください）",
+                          flush=True)
+                    failures = 0
+                    continue
+                for rest in reversed(segments[i:]):
+                    _announcer.groups.insert(0, [rest])
+                await asyncio.sleep(ANNOUNCE_RETRY_SECONDS)
+                break
             # 出している間に新しい分が溜まっていたら、待たずに続けて出す
     finally:
         if _announce_wake is wake:
             _announce_wake = None
         _announce_task = None
-        # 終わりかけに新しい分が入っていたら、取りこぼさず次を回す
-        if _announcer.pending:
+        # 終わりかけに新しい分が入っていたら、取りこぼさず次を回す。
+        # ただし終了処理で止められているときは蘇らせない（無限に残るため）。
+        current = asyncio.current_task()
+        if (_announcer.pending and discord_bridge.get("post_bot")
+                and not (current and current.cancelling())):
             _ensure_announce_worker(0)
 
 
@@ -894,21 +952,25 @@ async def announce_to_discord(text: str, separate: bool = True) -> bool:
     """
     if not _announcer.add(text, time.time(), separate=separate):
         return False
-    await _ensure_announce_worker(0)
-    if str(text).strip() in _announcer.pending:   # 終わりかけに入った分
-        await _ensure_announce_worker(0)
+    task = _ensure_announce_worker(0)
+    try:
+        # 通常はすぐ送れるので待つ。未接続で再送中なら、呼び出し側は止めず
+        # キューに保持したまま後ろで続ける（同期待ちで返事全体を固めない）。
+        await asyncio.wait_for(asyncio.shield(task), timeout=ANNOUNCE_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        pass
     return True
 
 
 def announce_later(text: str, separate: bool = True) -> None:
     """Discord への書き込みを待たずに画面へ返すための、後ろでの書き込み。
 
-    すぐには書かず ANNOUNCE_COALESCE_SECONDS 待つ。その間に来た分も
-    区切りは保ったまま、順番どおりに別メッセージで出る。
+    「later」は画面応答を待たせないという意味だけで、投稿自体はすぐ始める。
+    時間で束ねると同期が遅れて見えるため、区切りごとに即時送信する。
     """
     if not _announcer.add(text, time.time(), separate=separate):
         return
-    _ensure_announce_worker(ANNOUNCE_COALESCE_SECONDS)
+    _ensure_announce_worker(0)
 
 
 def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = False,
@@ -1014,7 +1076,7 @@ async def beta_join(request: web.Request) -> web.Response:
     if not isinstance(data, dict):
         data = {}
     poster = await poster_identity_async(request, data)
-    stage_state.note_presence(poster.user_key, poster.name, time.time())
+    stage_state.note_presence(poster.user_key, poster.name, time.time(), avatar=poster.avatar)
     greeting = stage_greet(poster.name)
     chat = chat_buffer.snapshot()[-1] if greeting else None
     # S-coin：Discordログイン済みなら口座を用意する（初回100Sだけ。デイリーはなし）。
@@ -1195,12 +1257,16 @@ def _safe(text: str) -> str:
     return text.replace("<", "＜").replace(">", "＞")
 
 
-def beta_add(speaker: str, text: str, sentences: list | None = None, avatar=None, color=None, reply_to=None) -> dict:
+def beta_add(speaker: str, text: str, sentences: list | None = None, avatar=None, color=None, reply_to=None,
+             chat_entry: dict | None = None) -> dict:
     entry = {"id": beta["next_id"], "speaker": speaker, "text": text, "sentences": sentences}
     if speaker == "AI":
         entry["chat"] = chat_add(ai_display_name(), text, app=True, src="ai")
     elif speaker:
-        entry["chat"] = chat_add(speaker, text, avatar=avatar, src="chat", color=color, reply_to=reply_to)
+        # Discord側の発言は、先にチャットへ入れてから返事を作る（AIが止まっても
+        # 同期だけは残るように）。その場合は既存の1件を使い、二重に出さない。
+        entry["chat"] = chat_entry or chat_add(
+            speaker, text, avatar=avatar, src="chat", color=color, reply_to=reply_to)
     beta["next_id"] += 1
     beta["log"].append(entry)
     del beta["log"][:-BETA_LOG_LIMIT]
@@ -1233,16 +1299,18 @@ class BetaReplyRequest:
     reply_to: dict | None = None
     force_topic: bool = False
     topic_category: str | None = None
+    user_chat: dict | None = None   # 既にチャットへ入れた発言（Discord同期分）
 
 
 async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None,
-                     force_topic: bool = False, topic_category: str | None = None) -> dict:
+                     force_topic: bool = False, topic_category: str | None = None,
+                     user_chat: dict | None = None) -> dict:
     # 返事を作っている間は、フィードに入力中インジケーターを出す。失敗しても必ず消す
     _beta_typing_start()
     try:
         return await _beta_reply(BetaReplyRequest(
             name, text, crazy, avatar=avatar, color=color, reply_to=reply_to,
-            force_topic=force_topic, topic_category=topic_category))
+            force_topic=force_topic, topic_category=topic_category, user_chat=user_chat))
     finally:
         _beta_typing_stop()
 
@@ -1259,7 +1327,8 @@ async def _beta_reply(reply_request: BetaReplyRequest) -> dict:
     crazy = crazy or stage_state.is_crazy(now)   # 狂気状態の間は、ずっと狂って話す
     rough = stage_state.rough(now)
     user_entry = (beta_add(name, text, avatar=reply_request.avatar,
-                           color=reply_request.color, reply_to=reply_request.reply_to)
+                           color=reply_request.color, reply_to=reply_request.reply_to,
+                           chat_entry=reply_request.user_chat)
                   if name else None)
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
@@ -1359,7 +1428,7 @@ async def beta_feed(request: web.Request) -> web.Response:
     _activity = request.query.get("activity") == "1"
     if _ident:
         stage_state.note_presence(f"discord:{_ident['id']}", _ident["name"], time.time(),
-                                  activity=_activity)
+                                  activity=_activity, avatar=_ident.get("avatar"))
     else:
         stage_state.note_presence(f"web:{client_id(request)}",
                                   request.query.get("name", ""), time.time(),
@@ -1506,12 +1575,19 @@ def quiz_result_text(quiz: dict, reason: str, summary: dict | None = None) -> st
         text += f" 正解は{'、'.join(result['correct_names'])}さんですよ〜！"
     elif result["answered"]:
         text += " 正解者はいませんでしたね〜。"
-    if summary:
-        title = "最終ランキング" if summary["final"] else "現在の順位"
+    if summary and not summary["final"]:
         lines = quiz_ranking_lines(summary["ranking"])
         if lines:
-            text += f"\n{title}：\n" + "\n".join(lines)
+            text += "\n現在の順位：\n" + "\n".join(lines)
     return text
+
+
+def quiz_final_ranking_text(summary: dict) -> str:
+    """総合順位は、正解・解説とは区切って独立したメッセージで出す。"""
+    lines = quiz_ranking_lines(summary["ranking"])
+    if not lines:
+        return "最終ランキング：参加者はいませんでしたね〜。"
+    return "最終ランキングですよ〜！\n" + "\n".join(lines)
 
 
 def quiz_spoken_text(quiz: dict, reason: str, summary: dict | None = None) -> str:
@@ -1554,7 +1630,7 @@ def quiz_question_text(quiz: dict) -> str:
     lines = "\n".join(f"{i + 1}番 {o}" for i, o in enumerate(quiz["options"]))
     return (f"クイズですよ〜！第{quiz['question_no']}問／{quiz['total_questions']}問"
             f"（最大{quiz['max_points']}点）\n{quiz['q']}\n{lines}\n"
-            "20秒以内に答えてくださいね〜。速く正解するほど点が高くなりますよ〜。")
+            "20秒以内に答えてくださいね〜。Discordでは番号（1〜4）を書いても参戦できますよ〜。速く正解するほど点が高くなりますよ〜。")
 
 
 # クイズの出題先（Discordへ問題を出す関数）。セットの間だけ保持する。
@@ -1598,7 +1674,9 @@ async def _announce_quiz_question(quiz: dict) -> None:
     await _post_quiz_question_to_discord(quiz)
 
 
-async def start_quiz_from_web(user_key: str | None = None, post_question=None) -> dict:
+async def start_quiz_from_web(user_key: str | None = None, post_question=None,
+                              starter_name: str | None = None,
+                              starter_avatar: str | None = None) -> dict:
     """7問セットを開始する。Discord経由でもサイト経由でもここを通す。
 
     サイト表示と締め切りタイマーを先に済ませ、Discord出題は後ろで出す。
@@ -1608,7 +1686,9 @@ async def start_quiz_from_web(user_key: str | None = None, post_question=None) -
     items = stage_service.parse_quiz_csv(bot_drive.get_text("quiz.csv") or "")
     now = time.time()
     quiz = stage_state.start_quiz_set(
-        now, items, participants=stage_state.participants(now, [user_key]))
+        now, items, participants=stage_state.participants(now, [user_key]),
+        participant_names={user_key: starter_name} if user_key and starter_name else None,
+        participant_avatars={user_key: starter_avatar} if user_key and starter_avatar else None)
     _quiz_post_question = post_question
     _present_quiz_question(quiz)
     _schedule_quiz_finish(quiz)
@@ -1640,16 +1720,24 @@ async def finish_quiz_now(reason: str = "time") -> bool:
         quiz = summary["quiz"]
         stage_event("quiz", "", quiz_finish_meta(summary))
         text = quiz_result_text(quiz, reason, summary)
+        ranking_text = None
         if summary["final"]:
-            text += await quiz_set_payout(summary)
+            ranking_text = quiz_final_ranking_text(summary) + await quiz_set_payout(summary)
         bot_say(text, spoken_text=quiz_spoken_text(quiz, reason, summary))
+        if ranking_text:
+            # 総合順位は区切って別メッセージ（アプリ側もDiscord側も同じ順番）
+            bot_say(ranking_text, spoken_text="")
         # 次問／終了のタイマーを先に張り、Discordへの結果発表は後ろで出す
         # （投稿が遅いと合間5秒が削れて進行が止まったように見えるため）
         if summary["final"]:
             _background(_close_quiz_set_later(summary["set_id"]))
         else:
             _background(_advance_quiz_later(summary["set_id"]))
-        _background(announce_to_discord(text))
+        async def announce_result():
+            await announce_to_discord(text)
+            if ranking_text:
+                await announce_to_discord(ranking_text)
+        _background(announce_result())
         return True
 
 
@@ -1868,7 +1956,8 @@ async def _beta_post_stage_command(poster: Poster, text: str, vote) -> web.Respo
         if vote:
             await start_poll_from_web(*vote)
         elif "クイズ" in text:
-            await start_quiz_from_web(poster.user_key)
+            await start_quiz_from_web(poster.user_key, starter_name=poster.name,
+                                      starter_avatar=poster.avatar)
         else:
             await start_oogiri_from_web(poster.user_key)
     except stage_service.StageError as e:
@@ -1957,7 +2046,7 @@ async def beta_post(request: web.Request) -> web.Response:
     if not text:
         return json_error("入力が空です", 400)
     poster = await poster_identity_async(request, data)
-    stage_state.note_presence(poster.user_key, poster.name, time.time())
+    stage_state.note_presence(poster.user_key, poster.name, time.time(), avatar=poster.avatar)
     reply_to = reply_quote(find_reply_target(data))
     if chat_sync.is_private(text):
         return web.json_response({"ok": True, "shared": False})
@@ -2014,7 +2103,8 @@ async def _stage_action_topic(poster: Poster, data: dict) -> web.Response:
 
 
 async def _stage_action_quiz(poster: Poster, data: dict) -> web.Response:
-    await start_quiz_from_web(poster.user_key)
+    await start_quiz_from_web(poster.user_key, starter_name=poster.name,
+                                      starter_avatar=poster.avatar)
     return web.json_response({"ok": True, "stage": stage_snapshot()})
 
 
@@ -2116,7 +2206,7 @@ async def stage_action(request: web.Request) -> web.Response:
     data = await request.json()
     action = str(data.get("action", ""))
     poster = await poster_identity_async(request, data)
-    stage_state.note_presence(poster.user_key, poster.name, time.time())
+    stage_state.note_presence(poster.user_key, poster.name, time.time(), avatar=poster.avatar)
     # リアクションは連打が前提なので別枠（超えた分は429にせず間引く）
     if action == "react":
         if not reaction_limiter.allow(poster.user_key, time.time()):

@@ -346,6 +346,7 @@
       setBeta(true, savedName || undefined);   // 前回の続き。名前の聞き直しはしない
     } else if (voiceOn) beginListening();   // 声入力は、入ったら自動で聞き始める
     loadPackageFromServer();   // パッケージ読み込みで画面を待たせない（後ろで読む）
+    loadQuizUrl();   // quiz.mp4も先に取っておく（クイズ開始で背景が遅れないように）
   }
   $('join-btn').onclick = async () => {
     $('join-btn').disabled = true;
@@ -405,7 +406,7 @@
 
   // 待機中の表示：基本の画像を出す（動画と話している時の画像は隠す）。画像がなければ案内の文字
   // クイズ中は、Drive の quiz.mp4 をループで流す（一度だけ取って、そのあとは使い回す）
-  let quizOn = false, quizUrl = null, quizTimer = null, quizUrlPromise = null;
+  let quizOn = false, quizBackgroundOn = false, quizUrl = null, quizTimer = null, quizUrlPromise = null;
   function loadQuizUrl() {
     if (quizUrl) return Promise.resolve(quizUrl);
     if (!quizUrlPromise) {
@@ -420,12 +421,16 @@
   }
   // クイズ中は読み上げ中でも司会者姿（quiz.mp4）を優先してすぐ出す
   function showQuizVideo() {
-    if (!quizOn) return;
+    if (!quizBackgroundOn) return;
     if (quizUrl) { playVideo(quizUrl); return; }
-    loadQuizUrl().then(() => { if (quizOn && quizUrl) playVideo(quizUrl); });
+    loadQuizUrl().then(() => { if (quizBackgroundOn && quizUrl) playVideo(quizUrl); });
+  }
+  function endQuizBackground() {
+    quizBackgroundOn = false;
+    if (!speaking) showIdle();
   }
   function showIdle() {
-    if (quizOn) { if (quizUrl) playVideo(quizUrl); else showQuizVideo(); return; }
+    if (quizBackgroundOn) { if (quizUrl) playVideo(quizUrl); else showQuizVideo(); return; }
     if (cur) { cur.classList.remove('on'); cur.pause(); cur = null; }
     talkPic.hidden = true;
     if (idleVids.length && betaOn) {
@@ -524,7 +529,7 @@
   }
   // サーバーが決めた待機動画へ切り替える（話している間・クイズ中は戻ったときに合わせる）
   function switchIdleTo(name) {
-    if (!idleOn || speaking || quizOn || idleFront.dataset.name === name) return;
+    if (!idleOn || speaking || quizBackgroundOn || idleFront.dataset.name === name) return;
     loadIdle(idleBack, name).then(() => {
       if (idleOn && idleBack.dataset.name === name) swapIdleToBack();
     });
@@ -1101,7 +1106,7 @@
       let cueTimes = null;   // 音声の解析ができたら、秒で持つ（できるまでは割合で代用）
       let shown = base;
       const show = u => {
-        if (quizOn) { showQuizVideo(); return; }   // クイズ中は司会者姿を優先（読み上げで待機姿に戻さない）
+        if (quizBackgroundOn) { showQuizVideo(); return; }   // クイズ中は司会者姿を優先（読み上げで待機姿に戻さない）
         if (u) playVideo(u); else showTalkBase();
       };
       if (!url) {
@@ -1126,7 +1131,7 @@
         let hit;
         if (cueTimes) hit = cueTimes.find(c => now >= c.from && now < c.to);
         else { const t = now / d; hit = cuesFrac.find(c => t >= c.start && t < c.end); }
-        if (quizOn) { /* クイズ中は言葉の動画に切り替えない */ }
+        if (quizBackgroundOn) { /* クイズ中は言葉の動画に切り替えない */ }
         else if (hit && !fired.has(hit) && !moodOn) {
           fired.add(hit); moodOn = true; shown = hit.url;
           playVideo(hit.url, { once: true, speed: d, onEnd: back });
@@ -1158,7 +1163,7 @@
     stopRec();
     if (betaOn) { noteBetaActivity(); setLocalTyping(true); }   // 返事待ちの間、入力中表示を出す
     const myGen = ++gen;
-    if (quizOn) showQuizVideo();
+    if (quizBackgroundOn) showQuizVideo();
     else if (talkUrl) playVideo(talkUrl); else showTalkBase();   // 待っている間も、話している時の動画（か画像）を出す
     abortCtl = new AbortController();
     const signal = abortCtl.signal;
@@ -1737,6 +1742,7 @@
   }
   function showQuiz(meta) {
     quizOn = true;
+    quizBackgroundOn = true;   // 解説・順位・総合順位まで背景はquiz.mp4のまま
     quizShownQ = meta.q || null;
     quizShownNo = meta.question_no || null;
     myQuizChoice = null;
@@ -1744,10 +1750,7 @@
     clearTimeout(quizScoreTimer);
     $('quizScoreboard').hidden = true;
     renderQuiz(meta, null);
-    const overlay = $('quizOverlay');
-    overlay.classList.remove('enter', 'reveal');
-    void overlay.offsetWidth;   // 選択肢の入場アニメーションを毎問再生する
-    overlay.classList.add('enter');
+    $('quizOverlay').classList.remove('enter', 'reveal');   // カードの入場アニメーションは無し
     syncQuiz(meta);
     clearInterval(quizCountTimer);
     quizCountTimer = setInterval(tickQuizCount, 200);
@@ -1757,23 +1760,9 @@
     quizTimer = setTimeout(() => finishQuiz({}), wait);
     showQuizVideo();   // 読み上げ中でも待たずに司会者姿へ（idle の切り替え待ちにしない）
   }
-  // ---- 順位カード：Kahoot風の並び替えを、ミリオネアの青と金で見せる ----
-  // 動きは Premium 寄り（350〜600ms、オーバーシュートなし、ずらしは合計500ms以内）。
-  // 位置は FLIP（transform）だけで動かし、レイアウト計算を増やさない。
+  // ---- 順位カード：ミリオネアの青と金で見せる（入場・並び替えアニメーションは無し） ----
   let quizScoreShownKey = null;
   let quizScoreboardView = null;   // Canvas合成PiP用
-  function countUpScore(el, from, to) {
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (from === to || reduced) { el.textContent = `${to}点`; return; }
-    const started = performance.now(), span = 550;
-    const step = now => {
-      const t = Math.min(1, (now - started) / span);
-      const eased = 1 - Math.pow(1 - t, 3);   // ease-out
-      el.textContent = `${Math.round(from + (to - from) * eased)}点`;
-      if (t < 1) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  }
   function showQuizScoreboard(board, fromSnapshot = false) {
     if (!board || !Array.isArray(board.ranking)) return;
     const key = `${board.set_id || ''}:${board.question_no}:${board.final ? 'f' : 'q'}`;
@@ -1781,6 +1770,8 @@
     if (fromSnapshot && key === quizScoreShownKey && !$('quizScoreboard').hidden) return;
     quizScoreShownKey = key;
     quizScoreboardView = board;
+    quizBackgroundOn = true;
+    showQuizVideo();   // 途中順位・総合順位でも背景はquiz.mp4
     const box = $('quizScoreboard'), rows = $('quizScoreRows');
     $('quizScoreTitle').textContent = board.final ? '最終ランキング' : '現在の順位';
     // 表示は4位まで。5位以下がいても自分の行は足さず、人数だけ添える
@@ -1789,9 +1780,6 @@
     $('quizScoreSub').textContent = (board.final
       ? '総合スコアがそのままS-coinになりますよ〜'
       : `第${board.question_no}問／${board.total_questions}問 終了・次へ進みますよ〜`) + more;
-    // 既存カードの位置を覚えてから並び替え、差分だけ transform で滑らせる（FLIP）
-    const before = new Map();
-    [...rows.children].forEach(el => before.set(el.dataset.playerId, el.getBoundingClientRect().top));
     const existing = new Map([...rows.children].map(el => [el.dataset.playerId, el]));
     const next = board.ranking.slice(0, 4).map((row, i) => {
       let el = existing.get(row.player_id);
@@ -1807,7 +1795,6 @@
           + '<span class="quizScorePoints"></span>';
       }
       el.classList.toggle('top', row.rank === 1);
-      el.style.setProperty('--stagger', `${Math.min(i * 60, 420)}ms`);
       el.querySelector('.quizScoreRank').textContent = `${row.rank}位`;
       const avatar = el.querySelector('.quizScoreAvatar');
       avatar.textContent = '';
@@ -1824,9 +1811,8 @@
       deltaEl.className = `quizScoreDelta ${delta > 0 ? 'up' : delta < 0 ? 'down' : ''}`;
       el.querySelector('.quizScoreGain').textContent = row.gained ? `+${row.gained}` : '';
       const points = el.querySelector('.quizScorePoints');
-      const fromScore = Number(el.dataset.score || 0);
       el.dataset.score = row.score;
-      countUpScore(points, fromScore, row.score);
+      points.textContent = `${row.score}点`;   // 数え上げアニメーションは無し
       return el;
     });
     rows.textContent = '';
@@ -1839,19 +1825,9 @@
       quizHideTimer = setTimeout(() => {
         hideQuizScoreboard();
         quizShownQ = null; quizShownNo = null; myQuizChoice = null;
-        if (!speaking) showIdle();
+        endQuizBackground();
       }, Math.max(0, board.ends_in * 1000));
     }
-    // FLIP：前の位置から新しい位置へ、オーバーシュートなしで滑らせる
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (!reduced) next.forEach(el => {
-      const oldTop = before.get(el.dataset.playerId);
-      if (oldTop == null) return;
-      const dy = oldTop - el.getBoundingClientRect().top;
-      if (!dy) return;
-      el.animate([{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }],
-                 { duration: 550, easing: 'cubic-bezier(0.4, 0, 0.2, 1)' });
-    });
   }
   function hideQuizScoreboard() {
     quizRevealKey = null; quizRevealUntil = 0;
@@ -1861,7 +1837,8 @@
     quizScoreboardView = null;
   }
   function finishQuiz(meta) {
-    quizOn = false;
+    quizOn = false;   // 回答受付は終わり。背景は解説・順位が終わるまでquiz.mp4のまま
+    if (meta && typeof meta.answer === 'number') { quizBackgroundOn = true; showQuizVideo(); }
     clearTimeout(quizTimer);
     clearInterval(quizCountTimer);
     $('quizCount').textContent = ''; $('quizCount').classList.remove('show', 'warning', 'urgent', 'tick');
@@ -1891,7 +1868,7 @@
         $('quizOverlay').hidden = true;
         hideQuizScoreboard();
         quizShownQ = null; quizShownNo = null; myQuizChoice = null;
-        if (!speaking) showIdle();
+        endQuizBackground();
       }, revealMs + boardMs);
     } else {
       $('quizOverlay').hidden = true;
@@ -1899,7 +1876,7 @@
       quizShownQ = null;
       quizShownNo = null;
       myQuizChoice = null;
-      if (!speaking) showIdle();
+      endQuizBackground();
     }
   }
   // ---- 大喜利表示：背景画像を全面に出し、中央の画面にお題を重ねる ----
@@ -1939,9 +1916,7 @@
     $('quizOverlay').hidden = true;
     hideQuizScoreboard();
     $('oogiriOverlay').hidden = false;
-    $('oogiriOverlay').classList.remove('enter', 'reveal');
-    void $('oogiriOverlay').offsetWidth;   // お題カードの入場を毎回再生する
-    $('oogiriOverlay').classList.add('enter');
+    $('oogiriOverlay').classList.remove('enter', 'reveal');   // カードの入場アニメーションは無し
     setStageRatio(1280, 720);
     loadOogiriBg().then(url => { if (url) $('oogiriBg').src = url; });
     clearTimeout(oogiriTimer);
