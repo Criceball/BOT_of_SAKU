@@ -131,7 +131,8 @@ class QuizTest(unittest.TestCase):
         quiz = s.start_quiz(0, ITEMS)
         self.assertEqual(s.answer_quiz("u", "a", 0, 1), ("a", 0))
         self.assertIsNone(s.answer_quiz("u", "a", 1, 2))   # 2回目は数えない
-        self.assertEqual(quiz["answers"]["u"], ("a", 0))
+        self.assertEqual(quiz["answers"]["u"]["name"], "a")
+        self.assertEqual(quiz["answers"]["u"]["index"], 0)
         self.assertIsNone(s.answer_quiz("v", "b", 0, 999))   # 時間切れ後
 
 

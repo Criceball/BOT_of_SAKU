@@ -1118,7 +1118,9 @@ def quiz_result_text(quiz: dict, reason: str) -> str:
     """クイズ終了後の櫻井のメッセージ（正解・解説・正解者は終了後にだけ出す）。"""
     right = quiz["answer"]
     result = stage_state.quiz_result(quiz)
-    head = "全員選択しましたね〜。" if reason == "all" else "時間切れですよ〜。"
+    # 「時間切れですね〜。」は、誰も選ばずに時間が来たときだけ。
+    # 誰か選んで時間切れ／全員選択で終了したときは、そのまま正解発表にする
+    head = "時間切れですね〜。" if reason == "time" and not result["answered"] else ""
     text = f"{head}正解は {right + 1}番「{quiz['options'][right]}」でした。{quiz['why']}"
     if result["correct_names"]:
         text += f" 正解は{'、'.join(result['correct_names'])}さんですよ〜！"
@@ -1129,8 +1131,10 @@ def quiz_result_text(quiz: dict, reason: str) -> str:
 
 def quiz_finish_meta(quiz: dict, reason: str) -> dict:
     result = stage_state.quiz_result(quiz)
+    # 画面へは選択肢ごとに選んだ人（速さ順）だけ渡す。人数は出さない
     return {"on": False, "q": quiz["q"], "options": quiz["options"],
-            "answer": quiz["answer"], "why": quiz["why"], "reason": reason, **result}
+            "answer": quiz["answer"], "why": quiz["why"], "reason": reason,
+            "choices": result["choices"]}
 
 
 async def start_quiz_from_web(user_key: str | None = None) -> None:
@@ -1478,7 +1482,7 @@ async def stage_action(request: web.Request) -> web.Response:
             return web.json_response({"ok": True, "poll": view})
         if action == "quiz_answer":
             index = int(data.get("index", -1))
-            accepted = stage_state.answer_quiz(user_key, name, index, time.time())
+            accepted = stage_state.answer_quiz(user_key, name, index, time.time(), avatar=avatar)
             if not accepted:
                 return json_error("答えは受け付けていませんね〜", 409)
             # 正解かどうかは終了後にだけ出す（回答中に漏らさない）

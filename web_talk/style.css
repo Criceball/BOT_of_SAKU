@@ -207,7 +207,16 @@
   #pollCard button span { position: relative; }
 
   #room.beta { background: #1a191e; height: var(--app-height, 100svh); }
+  /* β版のときは文書の背景も同じ暗さにする。高さの丸め等で部屋が表示領域より
+     わずかに短くなっても、下端に明るい白線が出ないようにするため */
+  html:has(#room.beta:not([hidden])), body:has(#room.beta:not([hidden])) { background: #1a191e; }
   #room.beta #stage { width: 100%; max-width: none; aspect-ratio: 16 / 9; margin: 0; flex: none; }
+  /* 舞台とチャットの境目：YouTubeライブ中の赤いバー。映像の下端に重ねるので
+     レイアウトは動かさない（PC幅の左右配置では境目が縦になるので出さない） */
+  @media (max-width: 899px) {
+    #room.beta #stage::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0;
+      height: 3px; background: #ff0033; z-index: 11; pointer-events: none; }
+  }
   #room.beta #ui { display: none; }
   #room.beta.show-settings #ui { display: flex; position: absolute; left: 0; right: 0; bottom: 0; z-index: 30;
     max-height: 72%; overflow-y: auto; border-radius: 16px 16px 0 0; box-shadow: 0 -8px 28px rgba(0,0,0,.5); }
@@ -387,7 +396,18 @@
     filter: drop-shadow(0 0 8px rgba(255,210,60,.8)); }
   .quizOption.wrong { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%20preserveAspectRatio%3D%27none%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%270%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%23c62828%27%2F%3E%3Cstop%20offset%3D%270.5%27%20stop-color%3D%27%237f1414%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%234d0a0a%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpolygon%20points%3D%273.5%2C1.5%2096.5%2C1.5%2099.5%2C50%2096.5%2C98.5%203.5%2C98.5%200.5%2C50%27%20fill%3D%27url%28%23g%29%27%20stroke%3D%27%23ff8a80%27%20stroke-width%3D%272%27%20vector-effect%3D%27non-scaling-stroke%27%2F%3E%3C%2Fsvg%3E");
     filter: drop-shadow(0 0 8px rgba(255,80,80,.7)); }
-  .quizOption .quizVotes { float: right; margin-left: .6em; color: #cfe6ff; font-size: .85em; }
+  /* 選択肢の右下に溜まる小さいアイコン（回答中は自分だけ、発表時は選んだ
+     全員を速さ順に左から。少し重ねて並べ、10人を超えたら「…」を足す） */
+  .quizOptions .quizOption:nth-child(-n+2) { z-index: 2; }   /* 上段のアイコンが下段に隠れないように */
+  .quizPicks { position: absolute; right: 7%; bottom: -10px; z-index: 2;
+    display: flex; align-items: center; pointer-events: none; }
+  .quizPick { width: 20px; width: clamp(18px, 4.6cqw, 30px); aspect-ratio: 1;
+    border-radius: 50%; overflow: hidden; flex: none; margin-left: -5px;
+    background: #3a3d46; color: #fff; border: 1.5px solid #fff;
+    display: grid; place-items: center; font-size: 11px; font-size: clamp(10px, 2.6cqw, 16px);
+    font-weight: 700; line-height: 1; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+  .quizPick:first-child { margin-left: 0; }
+  .quizPick img { width: 100%; height: 100%; object-fit: cover; display: block; }
 
   /* 返信の引用表示 */
   .chatQuote { display: flex; gap: calc(var(--cu)*6); align-items: baseline; min-width: 0;

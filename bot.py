@@ -701,10 +701,14 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if channel is None:
         return
     member = payload.member
-    name = member_identity(member, getattr(channel, "guild", None))["name"] if member else "参加者"
+    ident = member_identity(member, getattr(channel, "guild", None)) if member else {}
+    name = ident.get("name") or "参加者"
+    from services import chat_sync
+    avatar = chat_sync.safe_avatar_url(ident.get("avatar"))
     web_server = _stage_server()
     idx = NUMBER_EMOJIS.index(str(payload.emoji))
-    accepted = web_server.stage_state.answer_quiz(f"discord:{payload.user_id}", name, idx, time.time())
+    accepted = web_server.stage_state.answer_quiz(
+        f"discord:{payload.user_id}", name, idx, time.time(), avatar=avatar)
     try:
         await channel.get_partial_message(payload.message_id).remove_reaction(payload.emoji, member or discord.Object(id=payload.user_id))
     except discord.HTTPException as e:   # 「メッセージの管理」権限がないと消せない。理由をログに出す

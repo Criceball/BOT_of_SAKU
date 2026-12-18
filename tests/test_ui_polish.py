@@ -1,0 +1,132 @@
+"""UI改善（メニュー整理・赤バー・下端の白線・クイズのアイコンと文言）のテスト。"""
+import re
+import unittest
+from pathlib import Path
+
+from services.stage import Stage
+
+ROOT = Path(__file__).resolve().parent.parent
+ITEMS = [{"q": "Q", "options": ["a", "b", "c", "d"], "answer": 1, "why": "理由"}]
+INDEX = (ROOT / "web_talk" / "index.html").read_text(encoding="utf-8")
+APP = (ROOT / "web_talk" / "app.js").read_text(encoding="utf-8")
+CSS = (ROOT / "web_talk" / "style.css").read_text(encoding="utf-8")
+
+
+def quiz_with(answers):
+    """answers: [(user_key, name, index, at)] を受け付けた終了済みクイズ。"""
+    s = Stage()
+    s.start_quiz(0, ITEMS, participants={a[0] for a in answers})
+    for key, name, index, at in answers:
+        s.answer_quiz(key, name, index, at)
+    return s, s.end_quiz(9)
+
+
+class MenuTest(unittest.TestCase):
+    def test_no_image_pick_button(self):
+        self.assertNotIn(">画像を選ぶ<", INDEX)
+        self.assertNotIn('id="file"', INDEX)
+        self.assertNotIn("$('file')", APP)
+        # 話している時の画像（設定の折りたたみ内）は残す
+        self.assertIn("話している時の画像を選ぶ", INDEX)
+
+    def test_menu_order_and_logout_label(self):
+        acts = re.findall(r'data-act="(\w+)"', INDEX)
+        self.assertEqual(acts, ["topic", "quiz", "vote", "oogiri", "superchat",
+                                "normal", "settings", "logout"])
+        self.assertIn(">ログアウト</button>", INDEX)
+        self.assertNotIn("ログイン保持を消す", INDEX)
+
+
+class StageBarTest(unittest.TestCase):
+    def test_red_bar_between_stage_and_chat(self):
+        self.assertIn("#room.beta #stage::after", CSS)
+        self.assertIn("background: #ff0033", CSS)
+
+    def test_no_white_line_at_bottom(self):
+        # β版では文書背景も暗くし、高さは切り上げて隙間を作らない
+        self.assertIn("body:has(#room.beta:not([hidden])) { background: #1a191e; }", CSS)
+        self.assertIn("Math.ceil(vv.height)", APP)
+        self.assertNotIn("Math.round(vv.height)", APP)
+
+
+class QuizChoicesTest(unittest.TestCase):
+    def test_choices_sorted_by_speed(self):
+        s, quiz = quiz_with([("u1", "遅い", 1, 5), ("u2", "速い", 1, 2),
+                             ("u3", "中間", 1, 3), ("u4", "別", 0, 1)])
+        result = s.quiz_result(quiz)
+        self.assertEqual([c["name"] for c in result["choices"][1]],
+                         ["速い", "中間", "遅い"])
+        self.assertEqual([c["name"] for c in result["choices"][0]], ["別"])
+        self.assertEqual(result["choices"][2], [])
+        # 正解者も速い順
+        self.assertEqual(result["correct_names"], ["速い", "中間", "遅い"])
+
+    def test_same_time_keeps_arrival_order(self):
+        s, quiz = quiz_with([("u1", "先", 1, 2), ("u2", "後", 1, 2)])
+        names = [c["name"] for c in s.quiz_result(quiz)["choices"][1]]
+        self.assertEqual(names, ["先", "後"])
+
+    def test_avatar_carried(self):
+        s = Stage()
+        s.start_quiz(0, ITEMS)
+        url = "https://cdn.discordapp.com/avatars/1/x.png?size=64"
+        s.answer_quiz("u1", "a", 1, 1, avatar=url)
+        s.answer_quiz("u2", "b", 1, 2)   # アイコン無し
+        choices = s.quiz_result(s.end_quiz(3))["choices"][1]
+        self.assertEqual(choices[0]["avatar"], url)
+        self.assertIsNone(choices[1]["avatar"])
+
+    def test_view_sends_no_counts(self):
+        s = Stage()
+        s.start_quiz(0, ITEMS)
+        s.answer_quiz("u1", "a", 1, 1)
+        view = s.quiz_view(2)
+        self.assertNotIn("answered", view)
+        self.assertNotIn("total", view)
+        self.assertNotIn("choices", view)   # 回答中は他人の選択を見せない
+
+
+class QuizTextTest(unittest.TestCase):
+    def result_text(self, answers, reason):
+        from web_talk import server
+        _s, quiz = quiz_with(answers)
+        return server.quiz_result_text(quiz, reason)
+
+    def test_timeout_phrase_only_when_nobody_answered(self):
+        text = self.result_text([], "time")
+        self.assertTrue(text.startswith("時間切れですね〜。正解は"))
+
+    def test_no_timeout_phrase_when_someone_answered(self):
+        text = self.result_text([("u1", "a", 1, 1)], "time")
+        self.assertNotIn("時間切れ", text)
+        self.assertTrue(text.startswith("正解は"))
+
+    def test_all_answered_is_plain_announcement(self):
+        text = self.result_text([("u1", "a", 1, 1)], "all")
+        self.assertNotIn("時間切れ", text)
+        self.assertTrue(text.startswith("正解は"))
+
+    def test_finish_meta_has_choices_not_counts(self):
+        from web_talk import server
+        _s, quiz = quiz_with([("u1", "a", 1, 1)])
+        meta = server.quiz_finish_meta(quiz, "all")
+        self.assertEqual([c["name"] for c in meta["choices"][1]], ["a"])
+        for key in ("counts", "answered", "total"):
+            self.assertNotIn(key, meta)
+
+
+class QuizDisplayTest(unittest.TestCase):
+    def test_timer_is_number_only_and_no_people_count(self):
+        self.assertNotIn("人選択", APP)
+        self.assertNotIn("quizVotes", APP)
+        self.assertNotIn("quizVotes", CSS)
+        self.assertIn("return String(Math.max(0,", APP)
+
+    def test_picks_markup_and_cap(self):
+        self.assertEqual(INDEX.count('class="quizPicks"'), 4)
+        self.assertIn("QUIZ_PICK_MAX = 10", APP)
+        self.assertIn(".quizPicks", CSS)
+
+
+if __name__ == "__main__":
+    unittest.main()
