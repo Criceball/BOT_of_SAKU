@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 # 性格・安全対策・文字数の上限は、リポジトリの prompts.py を使う
 sys.path.insert(0, str(REPO))
-from services import bot_drive, chat_sync, code_store, knowledge, model_budget, stage as stage_service, topic as topic_service, usage_store, web_search  # noqa: E402
+from services import bot_drive, chat_sync, code_store, knowledge, link_preview, model_budget, stage as stage_service, topic as topic_service, usage_store, web_search  # noqa: E402
 from services.common import SkipHealthzLog, today_jst  # noqa: E402
 from services.model_chain import web_models  # noqa: E402
 from prompts import (  # noqa: E402
@@ -673,7 +673,71 @@ async def guild_emojis(request: web.Request) -> web.Response:
     return web.json_response({"emojis": GUILD_EMOJIS})
 
 
-async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=None):
+# ---- リンクプレビュー（Discord風カード） ----
+# 取得はサーバー側だけ。SSRF対策として、公開IPへ解決する http/https のみ、
+# リダイレクト先も毎回検証し、時間・大きさ・回数に上限を付ける。
+LINK_PREVIEW_CACHE_LIMIT = 128
+LINK_PREVIEW_TTL = 3600.0
+LINK_PREVIEW_FAIL_TTL = 300.0
+_link_preview_cache: OrderedDict = OrderedDict()   # url -> (期限, カード or None)
+link_preview_limiter = chat_sync.RateLimiter(limit=30, window=60)
+
+
+async def _fetch_link_preview(url: str):
+    current = url
+    timeout = aiohttp.ClientTimeout(total=5)
+    headers = {"User-Agent": "BOT_of_SAKU link preview", "Accept": "text/html"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for _ in range(4):   # リダイレクトは3回まで、各回で検証し直す
+            # DNS解決はブロッキングなので別スレッドで
+            checked = await asyncio.to_thread(link_preview.validate_public_url, current)
+            if not checked:
+                return None
+            async with session.get(checked, allow_redirects=False) as resp:
+                if resp.status in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("Location", "")
+                    if not location:
+                        return None
+                    from urllib.parse import urljoin
+                    current = urljoin(checked, location)
+                    continue
+                if resp.status != 200:
+                    return None
+                ctype = resp.headers.get("Content-Type", "")
+                if "html" not in ctype:
+                    return None
+                body = await resp.content.read(512 * 1024)
+                charset = resp.charset or "utf-8"
+                return link_preview.parse_preview(
+                    body.decode(charset, errors="replace"), checked)
+    return None
+
+
+async def link_preview_api(request: web.Request) -> web.Response:
+    """URL1件のプレビューカード。取れなければ preview=null（リンクだけ出す）。"""
+    url = str(request.query.get("url", "")).strip()[:2000]
+    if not url or not link_preview.extract_urls(url):
+        return json_error("URLが違います", 400)
+    now = time.time()
+    cached = _link_preview_cache.get(url)
+    if cached and cached[0] > now:
+        _link_preview_cache.move_to_end(url)
+        return web.json_response({"preview": cached[1]})
+    if not link_preview_limiter.allow(client_id(request), now):
+        return web.json_response({"preview": None})
+    try:
+        card = await _fetch_link_preview(url)
+    except Exception:
+        card = None
+    ttl = LINK_PREVIEW_TTL if card else LINK_PREVIEW_FAIL_TTL
+    _link_preview_cache[url] = (now + ttl, card)
+    _link_preview_cache.move_to_end(url)
+    while len(_link_preview_cache) > LINK_PREVIEW_CACHE_LIMIT:
+        _link_preview_cache.popitem(last=False)
+    return web.json_response({"preview": card})
+
+
+async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=None, color=None):
     """Web 投稿を同期チャンネルへ出す。戻り値は Discord メッセージID（無ければ None）。
 
     返信のときは bot 経由で本物の返信として出す（Webhook では返信にできない）。
@@ -683,7 +747,7 @@ async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=No
         send_reply = discord_bridge.get("post_reply")
         if send_reply:
             try:
-                sent_id = await send_reply(name, text, str(reply_discord_id))
+                sent_id = await send_reply(name, text, str(reply_discord_id), color)
                 if sent_id:
                     return sent_id
             except Exception as e:
@@ -692,7 +756,7 @@ async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=No
         if target:
             text = f"> {target['name']}：{target['text'][:80]}\n{text}"
     if DISCORD_WEBHOOK_URL:
-        payload = chat_sync.webhook_payload(name, text, avatar)
+        payload = chat_sync.webhook_payload(name, text, avatar, color)
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.post(DISCORD_WEBHOOK_URL, params={"wait": "true"}, json=payload) as resp:
@@ -708,7 +772,7 @@ async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=No
     send = discord_bridge.get("post_user")
     if send:
         try:
-            sent_id = await send(chat_sync.format_bot_post(name, text))
+            sent_id = await send(chat_sync.format_bot_post(name, text), color)
             if sent_id:
                 return sent_id if isinstance(sent_id, (int, str)) else True
         except Exception as e:
@@ -717,13 +781,13 @@ async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=No
 
 
 def post_to_discord_later(name: str, text: str, avatar=None, entry: dict | None = None,
-                          reply_discord_id=None) -> asyncio.Task:
+                          reply_discord_id=None, color=None) -> asyncio.Task:
     """同期チャンネルへの投稿を後ろで進め、終わったら発言に Discord ID を付ける。
 
     ID が付くと、その発言への返信を Discord 側でも本物の返信にできる。
     """
     async def run():
-        sent_id = await post_to_discord(name, text, avatar, reply_discord_id)
+        sent_id = await post_to_discord(name, text, avatar, reply_discord_id, color)
         if entry is not None and sent_id and str(sent_id).isdigit():
             entry["discord_id"] = str(sent_id)
         return sent_id
@@ -733,8 +797,14 @@ def post_to_discord_later(name: str, text: str, avatar=None, entry: dict | None 
     return task
 
 
-async def announce_to_discord(text: str) -> None:
-    """櫻井の返事・結果発表を同期チャンネルへ bot 名義で書く。"""
+# 櫻井の Discord 投稿が連続しないよう、短時間に重なった分は1件にまとめる。
+# 挨拶→返事、話題→結果発表などが別メッセージで並ぶのを防ぐ。
+ANNOUNCE_COALESCE_SECONDS = 2.0
+_announcer = chat_sync.AnnounceCoalescer()
+_announce_task: asyncio.Task | None = None
+
+
+async def _send_announce(text: str) -> None:
     send = discord_bridge.get("post_bot")
     if not send:
         return
@@ -744,19 +814,50 @@ async def announce_to_discord(text: str) -> None:
         print(f"[同期] Discord への書き込みに失敗しました: {e!r}", flush=True)
 
 
+async def _flush_announce(delay: float = 0.0) -> None:
+    global _announce_task
+    if delay:
+        await asyncio.sleep(delay)
+    _announce_task = None
+    text = _announcer.flush(time.time())
+    if text:
+        await _send_announce(text)
+
+
+async def announce_to_discord(text: str) -> None:
+    """櫻井の返事・結果発表を同期チャンネルへ bot 名義で書く（即時）。
+
+    溜まっている分があれば先に出して順番を守り、同じ文の二重投稿は止める。
+    """
+    global _announce_task
+    if _announce_task is not None:
+        _announce_task.cancel()
+        _announce_task = None
+    pending = _announcer.flush(time.time())
+    if pending:
+        await _send_announce(pending)
+    if _announcer.add(text, time.time()):
+        merged = _announcer.flush(time.time())
+        if merged:
+            await _send_announce(merged)
+
+
 _background_tasks: set = set()
 
 
 def announce_later(text: str) -> None:
     """Discord への書き込みを待たずに画面へ返すための、後ろでの書き込み。
 
-    Webhook / bot 経由の書き込みは遅いことがあり、応答を待たせると
-    「タップしても反応しない」ように見える。失敗は announce_to_discord
-    側でログに残る。
+    すぐには書かず ANNOUNCE_COALESCE_SECONDS 待って、その間に来た分と
+    1件にまとめる（櫻井の発言が Discord 側で連続しないように）。
     """
-    task = asyncio.create_task(announce_to_discord(text))
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    global _announce_task
+    if not _announcer.add(text, time.time()):
+        return
+    if _announce_task is None or _announce_task.done():
+        _announce_task = asyncio.create_task(_flush_announce(ANNOUNCE_COALESCE_SECONDS))
+        _background_tasks.add(_announce_task)
+        _announce_task.add_done_callback(_background_tasks.discard)
 
 
 def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = False) -> dict:
@@ -1423,7 +1524,7 @@ async def _beta_post_topic(poster: Poster, text: str) -> web.Response:
     if (error := _topic_gate(poster)) is not None:
         return error
     entry = chat_add(poster.name, text, avatar=poster.avatar, color=poster.color, src="web")
-    post_to_discord_later(poster.name, text, poster.avatar, entry=entry)
+    post_to_discord_later(poster.name, text, poster.avatar, entry=entry, color=poster.color)
     try:
         reply = await beta_reply(None, None, force_topic=True)
     except Exception as e:
@@ -1435,7 +1536,7 @@ async def _beta_post_topic(poster: Poster, text: str) -> web.Response:
 async def _beta_post_stage_command(poster: Poster, text: str, vote) -> web.Response:
     """「!クイズ」「!大喜利」「!投票 …」→ 舞台のイベントを始める。"""
     entry = chat_add(poster.name, text, avatar=poster.avatar, color=poster.color, src="web")
-    post_to_discord_later(poster.name, text, poster.avatar, entry=entry)
+    post_to_discord_later(poster.name, text, poster.avatar, entry=entry, color=poster.color)
     try:
         if vote:
             await start_poll_from_web(*vote)
@@ -1464,7 +1565,8 @@ def _beta_post_oogiri_answer(poster: Poster, text: str, reply_to) -> web.Respons
     accepted = stage_state.submit_oogiri(poster.user_key, poster.name, text, time.time())
     stage_comment(poster.name, text)
     post_to_discord_later(poster.name, text, poster.avatar, entry=entry,
-                          reply_discord_id=(reply_to or {}).get("discord_id"))
+                          reply_discord_id=(reply_to or {}).get("discord_id"),
+                          color=poster.color)
     if accepted:
         maybe_finish_oogiri_early()   # 全員回答なら制限時間を待たずに終了
     return web.json_response({"ok": True, "kind": "oogiri_answer", "chat": entry,
@@ -1479,18 +1581,20 @@ async def _beta_post_chat(request: web.Request, poster: Poster, text: str,
     if (error := _talk_gate(request)) is not None:
         return error
     greeting = stage_greet(poster.name)   # チャット一覧への追加は stage_greet が行う
-    if greeting:
-        announce_later(greeting)
+    # 挨拶は返事と1件にまとめて Discord へ出す（連続発言にしない）
     # 同期チャンネルへの投稿は返事の生成と並行に行う（直列に待つと、
     # Webhook が遅いときに画面の応答まで遅れて無反応に見える）
     post_task = post_to_discord_later(poster.name, text, poster.avatar,
-                                      reply_discord_id=(reply_to or {}).get("discord_id"))
+                                      reply_discord_id=(reply_to or {}).get("discord_id"),
+                                      color=poster.color)
     stage_comment(poster.name, text)   # 弾幕にも流す
     try:
         entry = await beta_reply(poster.name, text, is_crazy(text),
                                  avatar=poster.avatar, color=poster.color,
                                  reply_to=reply_to)
     except Exception as e:
+        if greeting:
+            announce_later(greeting)
         _refund_use(request)
         return _ai_error(e)
     # Discord へ出した自分の発言のIDを、チャット側にも付ける（返信先にできるように）
@@ -1499,7 +1603,7 @@ async def _beta_post_chat(request: web.Request, poster: Poster, text: str,
         sent_id = post_task.result()
         if sent_id and str(sent_id).isdigit():
             user_chat["discord_id"] = str(sent_id)
-    announce_later(entry["text"])
+    announce_later(f"{greeting}\n{entry['text']}" if greeting else entry["text"])
     return web.json_response({
         "ok": True, "kind": "chat", "id": entry["id"], "reply": entry["text"],
         "sentences": entry["sentences"], "crazy": entry["crazy"],
@@ -2188,6 +2292,7 @@ app.router.add_post("/api/beta/say", beta_say)
 app.router.add_post("/api/beta/post", beta_post)
 app.router.add_post("/api/beta/join", beta_join)
 app.router.add_get("/api/emojis", guild_emojis)
+app.router.add_get("/api/link-preview", link_preview_api)
 app.router.add_post("/api/auth/logout", auth_logout)
 app.router.add_post("/api/stage/action", stage_action)
 app.router.add_post("/api/client-error", client_error)

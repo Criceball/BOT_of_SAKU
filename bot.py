@@ -400,13 +400,22 @@ def history_entry(message) -> dict | None:
     is_webhook = message.webhook_id is not None
     if message.author.bot and not is_own_bot and not is_webhook:
         return None
-    text = (message.clean_content or "").strip()
+    from services import chat_sync as _cs
+    text = (message.clean_content or "").strip() or _cs.embed_text(
+        getattr(message, "embeds", None))
     if message.attachments:
         names = "、".join(a.filename for a in message.attachments[:3])
         text = f"{text} [添付: {names}]".strip()
     if not text:
         return None
     ident = member_identity(message.author, getattr(message, "guild", None))
+    if not ident.get("color"):
+        # 色バー付き埋め込み（サイト投稿）の色を役職色として拾う
+        for _e in getattr(message, "embeds", None) or []:
+            _c = color_hex(getattr(_e, "color", None))
+            if _c:
+                ident["color"] = _c
+                break
     # 返信の引用（履歴でも返信先が分かるように）
     reply_to = None
     ref = getattr(message, "reference", None)
@@ -475,7 +484,16 @@ def find_sync_channel():
     return None
 
 
-async def _bridge_post(text: str) -> bool:
+def _color_embed(color):
+    """役職色の縦バー付き埋め込み。色が無ければ None。"""
+    from services import chat_sync
+    role_color = chat_sync.safe_color(color)
+    if not role_color:
+        return None
+    return discord.Embed(color=int(role_color[1:], 16))
+
+
+async def _bridge_post(text: str, color=None) -> bool:
     """サイトの投稿・櫻井の返事を同期チャンネルへ bot 名義で書く。
 
     書いたメッセージの ID を記録しておき、自分たちの投稿には反応しない。
@@ -484,13 +502,14 @@ async def _bridge_post(text: str) -> bool:
     if channel is None:
         return False
     # silent: サイトから来た発言は、通知を出さない（Discord のアプリを見ている人に通知が出ないように）
-    sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], silent=True,
+    embed = _color_embed(color)
+    sent = await channel.send(text[:DISCORD_MESSAGE_LIMIT], silent=True, embed=embed,
                               allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
     return sent.id
 
 
-async def _bridge_post_reply(name: str, text: str, reply_discord_id: str):
+async def _bridge_post_reply(name: str, text: str, reply_discord_id: str, color=None):
     """サイトからの返信を、同期チャンネルで本物の返信として出す。"""
     channel = find_sync_channel()
     if channel is None or not str(reply_discord_id).isdigit():
@@ -498,7 +517,7 @@ async def _bridge_post_reply(name: str, text: str, reply_discord_id: str):
     from services import chat_sync
     reference = channel.get_partial_message(int(reply_discord_id))
     sent = await channel.send(chat_sync.format_bot_post(name, text)[:DISCORD_MESSAGE_LIMIT],
-                              reference=reference, silent=True,
+                              reference=reference, silent=True, embed=_color_embed(color),
                               allowed_mentions=discord.AllowedMentions.none())
     _stage_server().note_own_post(sent.id)
     return sent.id
@@ -790,8 +809,7 @@ async def sync_channel_reply(message: discord.Message) -> None:
     if not web_server.model_budget.any_available(web_server.WEB_CHAIN):
         return
     greeting = web_server.stage_greet(name)   # 新しい発言者なら入室挨拶
-    if greeting:
-        await _stage_post(message.channel, greeting, already_in_chat=True)
+    # 挨拶は返事と1件にまとめて出す（櫻井の発言が連続しないように）
     try:
         async with message.channel.typing():
             reply_to = None
@@ -805,8 +823,11 @@ async def sync_channel_reply(message: discord.Message) -> None:
                                                 color=color, reply_to=reply_to)
     except Exception as e:
         print(f"[同期] 返事を作れませんでした: {e!r}", flush=True)
+        if greeting:
+            await _stage_post(message.channel, greeting, already_in_chat=True)
         return
-    sent = await message.channel.send(entry["text"], allowed_mentions=discord.AllowedMentions.none())
+    body = f"{greeting}\n{entry['text']}" if greeting else entry["text"]
+    sent = await message.channel.send(body, allowed_mentions=discord.AllowedMentions.none())
     web_server.note_own_post(sent.id)
 
 

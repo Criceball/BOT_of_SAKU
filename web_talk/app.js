@@ -1829,6 +1829,54 @@
     if ($('chatDown').hidden !== hide) $('chatDown').hidden = hide;
   }
   $('chatMsgs').addEventListener('scroll', updateChatDown, { passive: true });
+  // URLはクリックできるリンクにする（Discordと同じ青色）。
+  // プレビューカードはサーバーが取得した分だけ後から付ける
+  const CHAT_URL_RE = /https?:\/\/[^\s<>"'、。）」』】]+/gi;
+  function chatUrls(text) {
+    const out = [];
+    for (const m of String(text || '').matchAll(CHAT_URL_RE)) {
+      let url = m[0].replace(/[.,;:!?…]+$/, '');
+      while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) url = url.slice(0, -1);
+      if (url && !out.includes(url)) out.push(url);
+    }
+    return out;
+  }
+  const linkPreviewCache = new Map();
+  let linkPreviewQueue = Promise.resolve();
+  function loadLinkPreview(url, bodyEl) {
+    if (!linkPreviewCache.has(url)) {
+      linkPreviewCache.set(url, linkPreviewQueue = linkPreviewQueue.then(async () => {
+        try {
+          const r = await fetch(`api/link-preview?url=${encodeURIComponent(url)}`,
+            { headers: authHeaders() });
+          const j = r.ok ? await r.json() : null;
+          return j && j.preview ? j.preview : null;
+        } catch (_) { return null; }
+      }));
+    }
+    linkPreviewCache.get(url).then(card => {
+      if (!card || !bodyEl.isConnected || bodyEl.querySelector('.linkCard')) return;
+      const a = document.createElement('a');
+      a.className = 'linkCard'; a.href = card.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      const site = document.createElement('div'); site.className = 'linkSite';
+      site.textContent = card.site_name || '';
+      const title = document.createElement('div'); title.className = 'linkTitle';
+      title.textContent = card.title || card.url;
+      a.append(site, title);
+      if (card.description) {
+        const desc = document.createElement('div'); desc.className = 'linkDesc';
+        desc.textContent = card.description; a.appendChild(desc);
+      }
+      if (card.image && /^https?:\/\//.test(card.image)) {
+        const img = document.createElement('img');
+        img.className = 'linkImg'; img.loading = 'lazy'; img.alt = ''; img.src = card.image;
+        img.onerror = () => img.remove();
+        a.appendChild(img);
+      }
+      bodyEl.appendChild(a);
+      if (chatNearBottom()) scrollChatBottom(false);
+    });
+  }
   // 句読点・括弧類の送り幅を詰めて、Discordアプリの折り返し位置に寄せる（試作v8と同じ）
   function appendChatText(el, text) {
     // Discord サーバーのカスタム絵文字 <:name:id> / <a:name:id> は画像で出す
@@ -1836,7 +1884,21 @@
     const emojiRe = /<(a?):(\w{2,32}):(\d{5,25})>/g;
     let last = 0, m;
     const appendPlain = (chunk) => {
-    for (const part of chunk.split(/([、。！？：；」』）】〜・…])/)) {
+    for (const seg of chunk.split(/(https?:\/\/[^\s<>"'、。）」』】]+)/gi)) {
+      if (/^https?:\/\//i.test(seg)) {
+        let url = seg.replace(/[.,;:!?…]+$/, '');
+        let tail = seg.slice(url.length);
+        while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) {
+          tail = ')' + tail; url = url.slice(0, -1);
+        }
+        const a = document.createElement('a');
+        a.className = 'chatLink'; a.href = url; a.target = '_blank';
+        a.rel = 'noopener noreferrer'; a.textContent = url;
+        el.appendChild(a);
+        if (tail) el.appendChild(document.createTextNode(tail));
+        continue;
+      }
+    for (const part of seg.split(/([、。！？：；」』）】〜・…])/)) {
       if (!part) continue;
       if (/^[、。！？：；」』）】〜・…]$/.test(part)) {
         const span = document.createElement('span');
@@ -1846,6 +1908,7 @@
       } else {
         el.appendChild(document.createTextNode(part));
       }
+    }
     }
     };
     while ((m = emojiRe.exec(raw)) !== null) {
@@ -1927,6 +1990,8 @@
       body.append(nameRow, textEl);
     }
     wrap.append(av, body);
+    const urls = chatUrls(entry.text || '');
+    if (urls.length) loadLinkPreview(urls[0], body);
     const list = $('chatMsgs');
     (frag || list).appendChild(wrap);
     if (!frag) while (list.children.length > 120) list.firstChild.remove();
