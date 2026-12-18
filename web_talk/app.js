@@ -1313,6 +1313,7 @@
     if (!on) {
       $('room').classList.remove('show-settings'); $('subtitle').hidden = true;
       $('plusMenu').hidden = true;
+      $('scoinPanel').hidden = true;
       closeEmojiPanel(false);
       serverTypingName = null;
       setLocalTyping(false);
@@ -1331,6 +1332,7 @@
       // 入室をサーバーへ知らせ、入室挨拶をチャットに出す（本人の画面にも届く）。
       // 挨拶の追加が終わってからフィードを取り、スナップショットに含める。
       post('api/beta/join', { name: betaName })
+        .then(async r => { const j = await r.json().catch(() => ({})); if (j.scoin) updateScoin(j.scoin); })
         .catch(() => {})
         .finally(() => { if (betaOn) betaPoll(); });   // スナップショットに履歴→挨拶の順で入る
     }
@@ -1348,6 +1350,7 @@
       if (!r.ok) { betaPollFailures++; return; }
       betaPollFailures = 0;
       const j = await r.json();
+      if (j.scoin) updateScoin(j.scoin);
       const typingName = j.typing && j.typing.name ? String(j.typing.name) : null;
       if (typingName !== serverTypingName) { serverTypingName = typingName; noteBetaActivity(); }
       updateTypingIndicator();
@@ -1415,6 +1418,127 @@
         statusEl.textContent = listening ? "聞いています…" : "";
         startRec();
       }
+    }
+  }
+
+  // ---- S-coin（残高・履歴・ランキング・賭け・S-coinスパチャ） ----
+  // 口座はDiscordログイン済みの人だけ。匿名の人はパネルでその旨を見せる。
+  let scoinInfo = null;   // サーバーから受けた最新の残高まわり
+  let quizBet = 0;        // クイズで選んでいる賭け金（答えるときに一緒に送る）
+  function updateScoin(info) {
+    if (!info) return;
+    scoinInfo = { ...(scoinInfo || {}), ...info };
+    const label = $('scoinMenuLabel');
+    if (label) {
+      label.textContent = scoinInfo.eligible && typeof scoinInfo.balance === 'number'
+        ? `S-coin（${scoinInfo.balance.toLocaleString()} S）` : 'S-coin';
+    }
+    if (!$('scoinPanel').hidden) renderScoinPanel();
+    renderQuizBet();
+  }
+  function scoinRow(left, right, cls) {
+    const row = document.createElement('div');
+    row.className = 'scoinRow';
+    const a = document.createElement('span'); a.textContent = left;
+    const b = document.createElement('span'); b.textContent = right;
+    if (cls) b.className = cls;
+    row.append(a, b);
+    return row;
+  }
+  function renderScoinPanel() {
+    const body = $('scoinBody');
+    body.textContent = '';
+    const info = scoinInfo || {};
+    if (!info.eligible) {
+      const note = document.createElement('p');
+      note.className = 'scoinNote';
+      note.textContent = 'S-coinはDiscordログインした人の口座に貯まりますよ〜。'
+        + '匿名のままでもクイズや大喜利には参加できますが、貯めるにはログインしてくださいね〜。'
+        + '同期チャンネルで「!残高」と書いても確認できますよ〜。';
+      body.appendChild(note);
+    } else {
+      const bal = document.createElement('div');
+      bal.className = 'scoinBalance';
+      bal.textContent = `${Number(info.balance || 0).toLocaleString()} `;
+      const unit = document.createElement('small'); unit.textContent = 'S-coin';
+      bal.appendChild(unit);
+      body.appendChild(bal);
+      if (!info.persistent) {
+        const note = document.createElement('p');
+        note.className = 'scoinNote';
+        note.textContent = '保存先が未設定なので、サーバーの再起動で残高は消えますよ〜。';
+        body.appendChild(note);
+      }
+      const earn = document.createElement('p');
+      earn.className = 'scoinNote';
+      earn.textContent = '稼ぎ方：初回100S・毎日20S・クイズ正解30S（参加5S）・'
+        + '大喜利参加10S（入賞+50S）・投票5S・リアクション1S。1日の上限がありますよ〜。'
+        + 'クイズは答える前に賭けると正解で3倍、大喜利は自分の回答に賭けて入賞で4倍ですよ〜'
+        + '（賭け金は10〜50S、残高の半分まで）。';
+      body.appendChild(earn);
+      const scHead = document.createElement('div');
+      scHead.className = 'scoinSection'; scHead.textContent = 'S-coinでスパチャ';
+      const scBtns = document.createElement('div'); scBtns.className = 'scoinBtns';
+      for (const amount of [10, 50, 100]) {
+        const btn = document.createElement('button');
+        btn.type = 'button'; btn.textContent = `${amount} S`;
+        btn.dataset.scoinSuperchat = String(amount);
+        btn.disabled = Number(info.balance || 0) < amount;
+        scBtns.appendChild(btn);
+      }
+      body.append(scHead, scBtns);
+      const betHead = document.createElement('div');
+      betHead.className = 'scoinSection';
+      betHead.textContent = oogiriOn ? '大喜利の自分の回答に賭ける（入賞で4倍）'
+        : '大喜利の賭け（大喜利の受付中に、回答してから賭けられます）';
+      const betBtns = document.createElement('div'); betBtns.className = 'scoinBtns';
+      for (const amount of [10, 30, 50]) {
+        const btn = document.createElement('button');
+        btn.type = 'button'; btn.textContent = `${amount} S`;
+        btn.dataset.scoinBetOogiri = String(amount);
+        btn.disabled = !oogiriOn || amount > Number(info.bet_cap || 0);
+        betBtns.appendChild(btn);
+      }
+      body.append(betHead, betBtns);
+      if ((info.history || []).length) {
+        const head = document.createElement('div');
+        head.className = 'scoinSection'; head.textContent = '直近の増減';
+        body.appendChild(head);
+        for (const e of info.history) {
+          body.appendChild(scoinRow(e.label || e.reason,
+            `${e.delta > 0 ? '+' : ''}${e.delta} S`, e.delta > 0 ? 'plus' : 'minus'));
+        }
+      }
+    }
+    if ((info.ranking || []).length) {
+      const head = document.createElement('div');
+      head.className = 'scoinSection'; head.textContent = 'ランキング';
+      body.appendChild(head);
+      info.ranking.forEach((row, i) => {
+        body.appendChild(scoinRow(`${i + 1}位 ${row.name}さん`,
+          `${Number(row.balance).toLocaleString()} S`));
+      });
+    }
+  }
+  function renderQuizBet() {
+    const bar = $('quizBet');
+    if (!bar) return;
+    const cap = scoinInfo && scoinInfo.eligible ? Number(scoinInfo.bet_cap || 0) : 0;
+    const show = quizOn && myQuizChoice === null && cap >= 10;
+    bar.hidden = !show;
+    if (!show) return;
+    bar.textContent = '';
+    const label = document.createElement('span');
+    label.textContent = `賭ける（正解で3倍・残高${Number(scoinInfo.balance || 0).toLocaleString()}S）`;
+    bar.appendChild(label);
+    for (const amount of [0, 10, 30, 50]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = amount ? `${amount}S` : 'なし';
+      btn.dataset.quizBet = String(amount);
+      btn.classList.toggle('on', quizBet === amount);
+      btn.disabled = amount > cap;
+      bar.appendChild(btn);
     }
   }
 
@@ -1638,6 +1762,8 @@
     quizOn = true;
     quizShownQ = meta.q || null;
     myQuizChoice = null;
+    quizBet = 0;
+    renderQuizBet();
     clearTimeout(quizHideTimer);
     renderQuiz(meta, null);
     syncQuiz(meta);
@@ -1651,6 +1777,7 @@
   }
   function finishQuiz(meta) {
     quizOn = false;
+    renderQuizBet();
     clearTimeout(quizTimer);
     clearInterval(quizCountTimer);
     $('quizCount').textContent = ''; $('quizCount').classList.remove('show', 'warning', 'urgent', 'tick');
@@ -1723,11 +1850,13 @@
     name.textContent = meta.name || '参加者';
     const amount = document.createElement('span');
     amount.className = 'scAmount';
-    amount.textContent = `¥${Number(meta.amount || 0).toLocaleString()}`;
+    amount.textContent = meta.unit === 'S-coin'
+      ? `${Number(meta.amount || 0).toLocaleString()} S`
+      : `¥${Number(meta.amount || 0).toLocaleString()}`;
     head.append(name, amount);
     const body = document.createElement('div');
     body.className = 'scBody';
-    body.textContent = 'スパチャ（実際の決済はありません）';
+    body.textContent = meta.unit === 'S-coin' ? 'S-coinスパチャ' : 'スパチャ（実際の決済はありません）';
     card.append(head, body);
     clearTimeout(scTimer);
     scTimer = setTimeout(() => card.classList.remove('on'), 9000);
@@ -2055,6 +2184,7 @@
       }
       if (j.stage) updateStage(j.stage);   // 次のポーリングを待たずに舞台へ反映する
       if (j.superchat) superchatCard(j.superchat);
+      if (j.scoin) updateScoin(j.scoin);
       if (r.ok) betaPoll();
       return j;
     } catch (_) {
@@ -2113,6 +2243,7 @@
       if (j.reply_chat) renderChatEntry(j.reply_chat);
       if (j.stage) updateStage(j.stage);
       if (j.superchat) superchatCard(j.superchat);
+      if (j.scoin) updateScoin(j.scoin);
       if (j.id && !heard.has(j.id)) {
         heard.add(j.id);
         betaQueue.push({ sentences: j.sentences || [{ emotion: null, text: j.reply }], crazy: !!j.crazy });
@@ -2370,6 +2501,10 @@
   };
   document.addEventListener('click', e => {
     if (!$('plusMenu').contains(e.target)) $('plusMenu').hidden = true;
+    if (!$('scoinPanel').contains(e.target)
+        && !(e.target.closest && e.target.closest('[data-act="scoin"]'))) {
+      $('scoinPanel').hidden = true;
+    }
     // パネルの外（チャットなど）をタップしたら閉じる。入力欄・絵文字ボタン・＋ボタンはそれぞれの処理に任せる
     if (emojiOpen && !$('emojiPanel').contains(e.target) && !$('chatInputBar').contains(e.target)) closeEmojiPanel(false);
   });
@@ -2437,6 +2572,11 @@
       refocusChat();
       if (!options) return;
       stageAction({ action: 'poll', question, options: options.split('/').map(o => o.trim()).filter(Boolean) });
+    } else if (act === 'scoin') {
+      $('scoinPanel').hidden = false;
+      renderScoinPanel();
+      stageAction({ action: 'scoin_me' });   // 最新の残高・履歴・ランキングを取り直す
+      refocusChat();
     } else if (act === 'settings') {
       openSettings();
     } else if (act === 'logout') {
@@ -2450,16 +2590,41 @@
       setBeta(false);
     }
   });
+  $('scoinClose').onclick = () => { $('scoinPanel').hidden = true; };
+  $('scoinPanel').addEventListener('pointerdown', e => e.preventDefault());
+  $('scoinPanel').addEventListener('click', async e => {
+    const sc = e.target.closest ? e.target.closest('[data-scoin-superchat]') : null;
+    const bet = e.target.closest ? e.target.closest('[data-scoin-bet-oogiri]') : null;
+    if (sc) {
+      const j = await stageAction({ action: 'superchat_scoin',
+        amount: Number(sc.dataset.scoinSuperchat) });
+      if (j && j.ok) { $('scoinPanel').hidden = true; showToast('S-coinスパチャを送りましたよ〜'); }
+    } else if (bet) {
+      const j = await stageAction({ action: 'scoin_bet_oogiri',
+        amount: Number(bet.dataset.scoinBetOogiri) });
+      if (j && j.ok) showToast(`${j.bet}Sを賭けましたよ〜。入賞で4倍ですよ〜`);
+    }
+  });
+  $('quizBet').addEventListener('click', e => {
+    const btn = e.target.closest ? e.target.closest('[data-quiz-bet]') : null;
+    if (!btn || btn.disabled) return;
+    quizBet = Number(btn.dataset.quizBet) || 0;
+    renderQuizBet();
+  });
   // クイズの選択肢を押して答える（β版のみ）
   document.querySelectorAll('.quizOption').forEach((el, i) => {
     el.addEventListener('click', async () => {
       if (!betaOn || !quizOn || myQuizChoice !== null) return;
       myQuizChoice = i;   // 自分の選択はすぐ黄色く光らせる（選び直しはできない）
       if (quizView) renderQuiz(quizView.meta, null);
-      const j = await stageAction({ action: 'quiz_answer', index: i });
+      renderQuizBet();   // 答えたら賭けチップは消す
+      const j = await stageAction({ action: 'quiz_answer', index: i, bet: quizBet });
       if (!j || j.selected !== i) {   // 受け付けられなかったら戻す
         myQuizChoice = null;
         if (quizView && quizOn) renderQuiz(quizView.meta, null);
+        renderQuizBet();
+      } else if (quizBet) {
+        showToast(`${quizBet}Sを賭けましたよ〜。正解で3倍ですよ〜`);
       }
     });
   });

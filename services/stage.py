@@ -124,6 +124,12 @@ class Stage:
         self.presence = {}         # 利用者キー -> (名前, 最後にサイトを見た時刻, アクティビティ内か)
         self.superchat_until = 0.0  # スパチャのカードが出ている間（イベント排他用）
         self.quiz_reveal_until = 0.0  # クイズの正解を見せている間（イベント排他用）
+        self.event_seq = 0         # イベントIDの連番（S-coinの二重加算防止に使う）
+
+    def _next_event_id(self, kind, now):
+        """イベント1回ごとに一意なID。S-coinの報酬・賭けの冪等キーになる。"""
+        self.event_seq += 1
+        return f"{kind}-{int(now)}-{self.event_seq}"
 
     # ---- 狂気ゲージ ----
     def _update(self, now):
@@ -335,7 +341,8 @@ class Stage:
             raise StageError("今のクイズが終わるまで待ってくださいね〜")
         if not items:
             raise StageError("クイズの問題（quiz.csv）が見つかりませんでした〜")
-        self.quiz = {**random.choice(items), "ends_at": now + duration,
+        self.quiz = {**random.choice(items), "event_id": self._next_event_id("quiz", now),
+                     "ends_at": now + duration,
                      "duration": duration, "answers": {},
                      "participants": set(participants) if participants is not None
                      else self.participants(now)}
@@ -426,7 +433,9 @@ class Stage:
             raise StageError("今の大喜利が終わるまで待ってくださいね〜")
         if not items:
             raise StageError("大喜利のお題（oogiri.txt）が見つかりませんでした〜")
-        self.oogiri = {"prompt": random.choice(items), "ends_at": now + duration,
+        self.oogiri = {"prompt": random.choice(items),
+                       "event_id": self._next_event_id("oogiri", now),
+                       "ends_at": now + duration,
                        "duration": duration, "answers": {},
                        "participants": set(participants) if participants is not None
                        else self.participants(now),
@@ -466,15 +475,18 @@ class Stage:
         if not _clean(question, 80) or not 2 <= len(options) <= 6:
             raise StageError("投票は「!投票 質問：選択肢1/選択肢2」の形で送ってくださいね〜")
         self.poll = {"q": _clean(question, 80), "options": options,
-                     "ends_at": now + duration, "votes": {}}
+                     "event_id": self._next_event_id("poll", now),
+                     "ends_at": now + duration, "votes": {}, "names": {}}
         return self.poll
 
-    def vote_poll(self, user_key, index, now):
+    def vote_poll(self, user_key, index, now, name=None):
         """票を受け付ける。受付中なら集計を返し、そうでなければ None。"""
         poll = getattr(self, "poll", None)
         if not poll or now >= poll["ends_at"] or not 0 <= index < len(poll["options"]):
             return None
         poll["votes"][str(user_key)] = index
+        if name:
+            poll.setdefault("names", {})[str(user_key)] = _clean(name, 12) or "参加者"
         return self.poll_view(now)
 
     def poll_counts(self):
