@@ -11,11 +11,15 @@ from services.topic import (
     CATEGORY_WEIGHTS,
     DEFAULT_INTERESTS,
     FEEDS,
+    FRESHNESS_DAYS,
     TopicCard,
     TopicEngine,
     detect_topic_request,
+    is_excluded_topic,
     is_heavy,
+    is_inappropriate,
     parse_feed,
+    parse_published,
 )
 
 JST = timezone(timedelta(hours=9))
@@ -64,6 +68,40 @@ RDF_XML = """<?xml version="1.0" encoding="UTF-8"?>
   <dc:date>2026-12-18T09:00:00+09:00</dc:date>
 </item>
 </rdf:RDF>
+"""
+
+
+# Nature（RDF、dc:dateは日付のみ）とNPR（RSS2.0）の形を模したフィクスチャ。
+NATURE_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns="http://purl.org/rss/1.0/"
+         xmlns:dc="http://purl.org/dc/elements/1.1/">
+<channel rdf:about="https://www.nature.com/nature.rss"><title>Nature</title></channel>
+<item rdf:about="https://www.nature.com/articles/example-1">
+  <title>Naked mole rats can breathe through their skin</title>
+  <link>https://www.nature.com/articles/example-1</link>
+  <description>Newborn mole rats absorb oxygen through their skin.</description>
+  <dc:date>2026-12-17</dc:date>
+</item>
+<item rdf:about="https://www.nature.com/articles/example-2">
+  <title>Gene-editing study retracted following death of child</title>
+  <link>https://www.nature.com/articles/example-2</link>
+  <description>The therapy was given to a girl who subsequently died.</description>
+  <dc:date>2026-12-17</dc:date>
+</item>
+</rdf:RDF>
+"""
+
+NPR_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>NPR Topics: News</title>
+<item>
+  <title>City library opens a new makerspace for students</title>
+  <link>https://www.npr.org/example/library</link>
+  <description>A public library opened a makerspace with 3D printers.</description>
+  <pubDate>Fri, 18 Dec 2026 01:00:00 -0500</pubDate>
+</item>
+</channel></rss>
 """
 
 
@@ -146,6 +184,7 @@ class DetectTopicRequestTest(unittest.TestCase):
             "受験の話題ちょうだい": "exam",
             "歴史の話して": "history",
             "今日は何の日？": "history",
+            "一般ニュースの話題ちょうだい": "news",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -178,13 +217,102 @@ class HeavyAndWeightsTest(unittest.TestCase):
 
     def test_feeds_and_interests(self):
         names = {feed["name"] for feed in FEEDS}
-        self.assertTrue({"4Gamer", "Publickey", "JAXA", "国立天文台暦計算室", "Zenn"} <= names)
+        self.assertTrue(
+            {"4Gamer", "Publickey", "JAXA", "国立天文台暦計算室", "Zenn",
+             "Nature", "NPR"} <= names
+        )
         for feed in FEEDS:
             self.assertIn(feed["category"], CATEGORY_WEIGHTS)
             self.assertNotIn("itmedia", feed["url"])
             self.assertNotIn("nhk", feed["url"])
+            self.assertNotIn("bbc", feed["url"])
+            self.assertNotIn("asahi", feed["url"])
+            self.assertNotIn("jiji", feed["url"])
+        by_name = {feed["name"]: feed for feed in FEEDS}
+        self.assertEqual(by_name["Nature"]["category"], "science")
+        self.assertIn("nature.com", by_name["Nature"]["url"])
+        self.assertEqual(by_name["NPR"]["category"], "news")
+        # 一般ニュースはIT・ゲームより控えめ、政治・スポーツはさらに控えめ
+        self.assertLess(CATEGORY_WEIGHTS["news"], CATEGORY_WEIGHTS["it"])
+        self.assertLess(CATEGORY_WEIGHTS["politics"], CATEGORY_WEIGHTS["news"])
+        self.assertLess(CATEGORY_WEIGHTS["sports"], CATEGORY_WEIGHTS["news"])
         self.assertIn("Python", DEFAULT_INTERESTS)
         self.assertIn("深志学術ネットワーク", DEFAULT_INTERESTS)
+
+    def test_is_inappropriate(self):
+        for text in (
+            "お酒とハプニングの麻雀ゲームが登場",  # 実フィードで見つかった型
+            "成人向けゲームの新作", "地ビール祭りが開催", "カジノを舞台にした作品",
+            "パチンコ新台が発表", "水着姿のキャラクター", "競馬の予想特集",
+            "A new beer festival opens", "Casino gambling update",
+            "Erotic art exhibition",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(is_inappropriate(text))
+                self.assertTrue(is_excluded_topic(text))
+        for text in (
+            "新しいゲームが発売された", "酒井選手が活躍した", "Pythonの新機能",
+            "Warm ocean currents shift", "Adult stem cells act young again",
+            "The science of selection",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(is_inappropriate(text))
+
+    def test_english_heavy(self):
+        for text in (
+            "Gene-editing study retracted following death of child",
+            "Scientists vow to protect academic freedom after far-right win",
+            "Three people killed in an attack",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(is_heavy(text))
+        self.assertFalse(is_heavy("Warm ocean currents shift"))
+
+
+class PublishedDateTest(unittest.TestCase):
+    def test_parse_formats(self):
+        # RFC 2822（RSS2.0）
+        self.assertEqual(
+            parse_published("Fri, 18 Dec 2026 09:00:00 +0900"),
+            datetime(2026, 12, 18, 9, 0, tzinfo=JST).timestamp(),
+        )
+        # ISO 8601（Atom/RDF）
+        self.assertEqual(
+            parse_published("2026-12-18T09:00:00+09:00"),
+            datetime(2026, 12, 18, 9, 0, tzinfo=JST).timestamp(),
+        )
+        self.assertEqual(
+            parse_published("2026-12-18T00:00:00Z"),
+            datetime(2026, 12, 18, 9, 0, tzinfo=JST).timestamp(),
+        )
+        # 日付のみ（Natureのdc:date）は日本時間の正午
+        self.assertEqual(
+            parse_published("2026-12-17"),
+            datetime(2026, 12, 17, 12, 0, tzinfo=JST).timestamp(),
+        )
+        for bad in ("", "不明", "2026/13/40", None):
+            with self.subTest(bad=bad):
+                self.assertIsNone(parse_published(bad))
+
+    def test_new_feed_fixtures_parse(self):
+        nature = parse_feed(NATURE_XML, "Nature", "science")
+        self.assertEqual(len(nature), 2)
+        self.assertEqual(nature[0]["published"], "2026-12-17")
+        self.assertEqual(
+            nature[0]["link"], "https://www.nature.com/articles/example-1"
+        )
+        npr = parse_feed(NPR_XML, "NPR", "news")
+        self.assertEqual(len(npr), 1)
+        self.assertEqual(
+            parse_published(npr[0]["published"]),
+            datetime(2026, 12, 18, 15, 0, tzinfo=JST).timestamp(),
+        )
+
+    def test_freshness_days_shape(self):
+        # ニュース系は短め、科学系は長め、季節はさらに長め
+        self.assertLess(FRESHNESS_DAYS["news"], FRESHNESS_DAYS["it"])
+        self.assertLess(FRESHNESS_DAYS["it"], FRESHNESS_DAYS["science"])
+        self.assertLess(FRESHNESS_DAYS["science"], FRESHNESS_DAYS["season"])
 
 
 class TopicCardTest(unittest.TestCase):
@@ -330,6 +458,117 @@ class RefreshTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("高校2〜3年生", system)
         self.assertIn("[1]", user)
         self.assertIn("https://www.4gamer.net/games/example/001/", user)
+
+    async def test_refresh_filters_stale_and_inappropriate(self):
+        # 基準時刻は2026-12-18 12:00 JST。ITの鮮度上限は3日。
+        mixed_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>mixed</title>
+<item><title>古いIT記事</title><link>https://example.invalid/old</link>
+<description>12月10日の記事。</description>
+<pubDate>Thu, 10 Dec 2026 09:00:00 +0900</pubDate></item>
+<item><title>公開日不明のIT記事</title><link>https://example.invalid/nodate</link>
+<description>日付が読めない記事。</description>
+<pubDate>不明</pubDate></item>
+<item><title>未来すぎるIT記事</title><link>https://example.invalid/future</link>
+<description>12月25日の記事。</description>
+<pubDate>Fri, 25 Dec 2026 09:00:00 +0900</pubDate></item>
+<item><title>お酒と麻雀のゲーム</title><link>https://example.invalid/sake</link>
+<description>部活向けでない見出し。</description>
+<pubDate>Fri, 18 Dec 2026 09:00:00 +0900</pubDate></item>
+<item><title>新しいIT記事</title><link>https://example.invalid/new</link>
+<description>12月17日の記事。</description>
+<pubDate>Thu, 17 Dec 2026 09:00:00 +0900</pubDate></item>
+</channel></rss>
+"""
+        payload = [{
+            "source_index": 1, "category": "it", "title": "新しいIT記事",
+            "facts": "12月17日に新しいIT記事が公開された。",
+            "hook": "気になりますね〜", "question": "君はどう思う？",
+        }]
+        engine = TopicEngine(
+            gemini_generate=self.make_gemini(payload),
+            fetch=self.make_fetch({"publickey1": mixed_xml}),
+            now=self.clock,
+        )
+        self.assertEqual(await engine.refresh("", "", ""), 1)
+        system, user = self.gemini_calls[0]
+        # 古い・日付不明・未来・部活向けでない記事は素材に入っていない
+        for excluded in ("古いIT記事", "公開日不明", "未来すぎる", "お酒と麻雀"):
+            self.assertNotIn(excluded, user)
+        # 公開日がGeminiへ渡っている
+        self.assertIn("公開日: 2026年12月17日", user)
+        self.assertIn("成人向け寄り・お酒・ギャンブル寄り", system)
+        card = engine.take("it")
+        self.assertEqual(
+            card.published_at,
+            datetime(2026, 12, 17, 9, 0, tzinfo=JST).timestamp(),
+        )
+        # 期限は公開日＋3日（12月20日9時）と作成＋48時間（12月20日12時）の早い方
+        self.assertEqual(
+            card.expires_at,
+            datetime(2026, 12, 20, 9, 0, tzinfo=JST).timestamp(),
+        )
+        # 会話側にも公開日が渡る
+        self.assertIn("公開日: 2026年12月17日", card.prompt_block())
+        self.assertIn("今日の出来事のように言わない", card.prompt_block())
+
+    async def test_refresh_nature_and_npr_cards(self):
+        # 素材順: Nature（重い1件は除外）→ NPR → 季節
+        payload = [
+            {
+                "source_index": 1, "category": "science",
+                "title": "ハダカデバネズミは皮膚でも呼吸する",
+                "facts": "12月17日のNatureの記事で、新生児のハダカデバネズミが"
+                         "皮膚から酸素を取り込むことが紹介された。",
+                "hook": "不思議ですね〜", "question": "君は知ってた？",
+            },
+            {
+                "source_index": 2, "category": "news",
+                "title": "図書館に学生向け工作スペース",
+                "facts": "公共図書館に3Dプリンターのある工作スペースが開かれた。",
+                "hook": "いいですね〜", "question": "何を作ってみたい？",
+            },
+        ]
+        engine = TopicEngine(
+            gemini_generate=self.make_gemini(payload),
+            fetch=self.make_fetch({"nature.com": NATURE_XML, "npr.org": NPR_XML}),
+            now=self.clock,
+        )
+        self.assertEqual(await engine.refresh("", "", ""), 2)
+        system, user = self.gemini_calls[0]
+        # 英語素材は日本語で書く指示と公開日が渡っている
+        self.assertIn("英語の素材", system)
+        self.assertIn("公開日: 2026年12月17日", user)
+        # deathの記事は素材段階で除外されている
+        self.assertNotIn("death of child", user)
+
+        science = engine.take("science")
+        self.assertEqual(science.source_name, "Nature")
+        self.assertEqual(
+            science.source_url, "https://www.nature.com/articles/example-1"
+        )
+        self.assertEqual(
+            science.published_at,
+            datetime(2026, 12, 17, 12, 0, tzinfo=JST).timestamp(),
+        )
+        news = engine.take("news")
+        self.assertEqual(news.source_name, "NPR")
+        self.assertEqual(news.source_line(),
+                         "出典: NPR https://www.npr.org/example/library")
+
+    async def test_refresh_validation_rejects_inappropriate_card(self):
+        # 素材は無害でも、カード本文が部活向けでなければ捨てる
+        payload = [{
+            "source_index": 1, "category": "game", "title": "新作ゲーム発表",
+            "facts": "お酒を飲みながら遊ぶゲームが発表された。",
+            "hook": "", "question": "",
+        }]
+        engine = TopicEngine(
+            gemini_generate=self.make_gemini(payload),
+            fetch=self.make_fetch({"4gamer": RSS_XML}),
+            now=self.clock,
+        )
+        self.assertEqual(await engine.refresh("", "", ""), 0)
 
     async def test_refresh_gemini_failure_returns_zero(self):
         async def broken_gemini(system, user, **kwargs):
