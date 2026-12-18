@@ -1,0 +1,89 @@
+/* Millionaire quiz card styling adapted from mistermantas/millionaire-js
+   (dist/main.css), used under the MIT License. See
+   LICENSE-millionaire-js.txt in this directory.
+   Copyright (c) 2017-2018 Mantas Vilcinskas & Lukasz Wlodarczyk.
+
+   The upstream stylesheet is a full-page React app theme (global reset,
+   Google Fonts @import, lifeline/logo/background images). Only the quiz
+   card rules are taken here, scoped to the stage quiz elements so the
+   Discord-style chat UI is untouched and no external request is made.
+   Values below (colours, radii, shadows, label colour) are the upstream
+   ones; the hexagonal bar shape stays as the local SVG asset. */
+
+/* .questionContainer */
+#quizQuestion {
+  color: #fff;
+  border-radius: 0.3rem;
+  background: rgb(16, 48, 112);
+  background-image: linear-gradient(135deg, rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.5));
+  box-shadow: 0 1.5rem 3rem rgba(0, 0, 0, .2);
+  text-align: center;
+  border: 0;
+  filter: none;
+}
+
+/* .answerBtn */
+.quizOption {
+  border: 0;
+  color: #fff;
+}
+.quizOption:hover {
+  background-color: rgba(255, 255, 255, .1);
+  cursor: pointer;
+}
+/* .answerBtn::before label colour */
+.quizOption .quizLabel {
+  font-weight: bold;
+  color: rgb(255, 210, 133);
+}
+
+/* .selected / .correct / .wrong state colours (upstream values).
+   No transition: card entrance/state animation was removed on purpose. */
+.quizOption.selected {
+  background-color: rgba(251, 158, 0, 0.81);
+  color: black;
+  filter: none;
+}
+.quizOption.correct {
+  background-color: rgba(0, 255, 3, 0.75);
+  color: black;
+  filter: none;
+}
+.quizOption.wrong {
+  background-color: rgba(255, 0, 0, 0.75);
+  color: black;
+  filter: none;
+}
+.quizOption.selected .quizLabel,
+.quizOption.correct .quizLabel,
+.quizOption.wrong .quizLabel {
+  color: black;
+}
+
+/* .bestScoreTable rows for the scoreboard / final ranking.
+   The translucent backdrop keeps quiz.mp4 visible behind the cards. */
+#quizScoreboard {
+  background:
+    linear-gradient(135deg, rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.5)),
+    linear-gradient(180deg, rgba(16, 48, 112, .42), rgba(3, 10, 46, .55));
+}
+.quizScoreRow {
+  border: 0;
+  border-radius: 0.3rem;
+  background-color: rgba(0, 0, 0, 0.2);
+  box-shadow: 0 1.5rem 3rem rgba(0, 0, 0, .2);
+  filter: none;
+}
+.quizScoreRow:nth-child(2n) {
+  background-color: rgba(0, 0, 0, 0.7);
+}
+.quizScoreRow.top {
+  background-color: rgba(251, 158, 0, 0.81);
+  color: black;
+}
+.quizScoreRank {
+  color: rgb(255, 210, 133);
+}
+.quizScoreRow.top .quizScoreRank {
+  color: black;
+}
