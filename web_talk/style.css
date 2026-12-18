@@ -94,19 +94,19 @@
     display: flex; flex-direction: column; align-items: center; gap: 1.2cqw; padding: 0 2%; }
   .quizBar { position: relative; z-index: 1; color: #fff; text-align: center; font-weight: 700; line-height: 1.3;
     background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%20preserveAspectRatio%3D%27none%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%270%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%231a3fae%27%2F%3E%3Cstop%20offset%3D%270.45%27%20stop-color%3D%27%230a1e6e%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%2306124a%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpolygon%20points%3D%273.5%2C1.5%2096.5%2C1.5%2099.5%2C50%2096.5%2C98.5%203.5%2C98.5%200.5%2C50%27%20fill%3D%27url%28%23g%29%27%20stroke%3D%27%237fd0ff%27%20stroke-width%3D%272%27%20vector-effect%3D%27non-scaling-stroke%27%2F%3E%3C%2Fsvg%3E"); background-size: 100% 100%; background-repeat: no-repeat;
-    filter: drop-shadow(0 0 6px rgba(60,160,255,.55)); }
+    filter: drop-shadow(0 0 2px rgba(60,160,255,.25)); }
   .quizRow { position: relative; width: 100%; display: flex; justify-content: center; }
   .quizRow::before { content: ""; position: absolute; left: -6%; right: -6%; top: 50%; height: 2.5px;
-    transform: translateY(-50%); background: #5db9ff; box-shadow: 0 0 6px rgba(60,160,255,.8); }
+    transform: translateY(-50%); background: #5db9ff; box-shadow: 0 0 2px rgba(60,160,255,.35); }
   #quizQuestion { width: 88%; padding: 1.4cqw 6%; font-size: 22px; font-size: clamp(14px, 2.6cqw, 34px); }
   .quizOptions { position: relative; width: 88%; display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; gap: 1cqw 2.5%; }
   .quizOptions::before, .quizOptions::after { content: ""; position: absolute; left: -12%; right: -12%; height: 2.5px;
-    transform: translateY(-50%); background: #5db9ff; box-shadow: 0 0 6px rgba(60,160,255,.8); }
+    transform: translateY(-50%); background: #5db9ff; box-shadow: 0 0 2px rgba(60,160,255,.35); }
   .quizOptions::before { top: 25%; } .quizOptions::after { top: 75%; }
   .quizOption { padding: 1cqw 8% 1cqw 12%; text-align: left; font-size: 18px; font-size: clamp(12px, 2.1cqw, 27px); }
   .quizOption .quizLabel { color: #ffb84d; margin-right: .6em; }
   .quizOption.correct { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%20preserveAspectRatio%3D%27none%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%270%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%232fae4e%27%2F%3E%3Cstop%20offset%3D%270.5%27%20stop-color%3D%27%2314702e%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%230a4a1e%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpolygon%20points%3D%273.5%2C1.5%2096.5%2C1.5%2099.5%2C50%2096.5%2C98.5%203.5%2C98.5%200.5%2C50%27%20fill%3D%27url%28%23g%29%27%20stroke%3D%27%238dffab%27%20stroke-width%3D%272%27%20vector-effect%3D%27non-scaling-stroke%27%2F%3E%3C%2Fsvg%3E");
-    filter: drop-shadow(0 0 8px rgba(80,255,140,.7)); }
+    filter: drop-shadow(0 0 3px rgba(80,255,140,.3)); }
   #quizWhy { width: 88%; color: #fff; text-align: center; font-weight: 700; text-shadow: 0 1px 4px #000;
     font-size: 16px; font-size: clamp(12px, 1.9cqw, 24px); }
   /* 大喜利：IPPONグランプリ風の背景画像を全面に出し、中央の画面にお題を重ねる */
@@ -210,12 +210,14 @@
   /* β版のときは文書の背景も同じ暗さにする。高さの丸め等で部屋が表示領域より
      わずかに短くなっても、下端に明るい白線が出ないようにするため */
   html:has(#room.beta:not([hidden])), body:has(#room.beta:not([hidden])) { background: #1a191e; }
-  #room.beta #stage { width: 100%; max-width: none; aspect-ratio: 16 / 9; margin: 0; flex: none; }
+  #room.beta #stage { width: 100%; max-width: none; aspect-ratio: 16 / 9; margin: 0; flex: none; z-index: 1; }
   /* 舞台とチャットの境目：YouTubeライブ中の赤いバー。映像の下端に重ねるので
-     レイアウトは動かさない（PC幅の左右配置では境目が縦になるので出さない） */
+     レイアウトは動かさない（PC幅の左右配置では境目が縦になるので出さない）。
+     舞台（z-index:1）ごとチャット側（z-index:2）より下に置くので、
+     ＋メニューやシートが舞台側へはみ出しても赤バーが上に来ない */
   @media (max-width: 899px) {
     #room.beta #stage::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0;
-      height: 3px; background: #ff0033; z-index: 11; pointer-events: none; }
+      height: 2px; background: #ff0033; z-index: 11; pointer-events: none; }
   }
   #room.beta #ui { display: none; }
   #room.beta.show-settings #ui { display: flex; position: absolute; left: 0; right: 0; bottom: 0; z-index: 30;
@@ -235,7 +237,7 @@
     background: #1e1f22; color: #dbdee1; border: 1px solid #1e1f22; border-radius: 4px; }
   #room.beta.show-settings #ui #settingsClose { background: #5865f2; }
   #chatPanel { display: none; }
-  #room.beta #chatPanel { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative;
+  #room.beta #chatPanel { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative; z-index: 2;
     background: #1a191e; color: #fff;
     /* 本家スクショ（412dp幅）で測った寸法を基準に、表示幅へ比例させる。
        アクティビティ内はCSS幅が412より広く、固定pxだと全体が約4%小さく出て
@@ -308,7 +310,7 @@
   .chatPill.typing #chatSend { opacity: 1; visibility: visible; transform: scale(1);
     transition: opacity .14s ease, transform .22s cubic-bezier(.34,1.56,.64,1), visibility 0s; }
   .chatPill.typing #chatSend:active { transform: scale(.9); }
-  #plusMenu { position: absolute; bottom: calc(96px + var(--below-chat, 0px) + env(safe-area-inset-bottom)); z-index: 7;
+  #plusMenu { position: absolute; bottom: calc(96px + var(--below-chat, 0px) + env(safe-area-inset-bottom)); z-index: 40;
     background: #232228; border: 1px solid rgba(255,255,255,.09); border-radius: 14px; padding: 6px;
     box-shadow: 0 5px 20px rgba(0,0,0,.35); }
   #plusMenu { left: 14px; min-width: 190px; }
@@ -390,21 +392,21 @@
   /* クイズ：カウントダウン・自分の選択（黄色）・終了時の不正解（赤） */
   #quizCount { color: #fff; font-weight: 800; text-align: center; line-height: 1.2;
     font-size: 20px; font-size: clamp(14px, 2.6cqw, 34px);
-    text-shadow: 0 1px 4px #000, 0 0 10px rgba(60,160,255,.8); font-variant-numeric: tabular-nums; }
+    text-shadow: 0 1px 4px #000, 0 0 3px rgba(60,160,255,.35); font-variant-numeric: tabular-nums; }
   #quizCount.urgent { color: #ff5a5a; }
   .quizOption.selected { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%20preserveAspectRatio%3D%27none%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%270%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%23d9a514%27%2F%3E%3Cstop%20offset%3D%270.5%27%20stop-color%3D%27%238a6408%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%235c4304%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpolygon%20points%3D%273.5%2C1.5%2096.5%2C1.5%2099.5%2C50%2096.5%2C98.5%203.5%2C98.5%200.5%2C50%27%20fill%3D%27url%28%23g%29%27%20stroke%3D%27%23ffe27a%27%20stroke-width%3D%272%27%20vector-effect%3D%27non-scaling-stroke%27%2F%3E%3C%2Fsvg%3E");
-    filter: drop-shadow(0 0 8px rgba(255,210,60,.8)); }
+    filter: drop-shadow(0 0 3px rgba(255,210,60,.35)); }
   .quizOption.wrong { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%20preserveAspectRatio%3D%27none%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%270%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%23c62828%27%2F%3E%3Cstop%20offset%3D%270.5%27%20stop-color%3D%27%237f1414%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%234d0a0a%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpolygon%20points%3D%273.5%2C1.5%2096.5%2C1.5%2099.5%2C50%2096.5%2C98.5%203.5%2C98.5%200.5%2C50%27%20fill%3D%27url%28%23g%29%27%20stroke%3D%27%23ff8a80%27%20stroke-width%3D%272%27%20vector-effect%3D%27non-scaling-stroke%27%2F%3E%3C%2Fsvg%3E");
-    filter: drop-shadow(0 0 8px rgba(255,80,80,.7)); }
+    filter: drop-shadow(0 0 3px rgba(255,80,80,.3)); }
   /* 選択肢の右下に溜まる小さいアイコン（回答中は自分だけ、発表時は選んだ
      全員を速さ順に左から。少し重ねて並べ、10人を超えたら「…」を足す） */
   .quizOptions .quizOption:nth-child(-n+2) { z-index: 2; }   /* 上段のアイコンが下段に隠れないように */
-  .quizPicks { position: absolute; right: 7%; bottom: -10px; z-index: 2;
+  .quizPicks { position: absolute; right: 3%; bottom: -8px; z-index: 2;
     display: flex; align-items: center; pointer-events: none; }
-  .quizPick { width: 20px; width: clamp(18px, 4.6cqw, 30px); aspect-ratio: 1;
-    border-radius: 50%; overflow: hidden; flex: none; margin-left: -5px;
+  .quizPick { width: 16px; width: clamp(15px, 3.8cqw, 24px); aspect-ratio: 1;
+    border-radius: 50%; overflow: hidden; flex: none; margin-left: -4px;
     background: #3a3d46; color: #fff; border: 1.5px solid #fff;
-    display: grid; place-items: center; font-size: 11px; font-size: clamp(10px, 2.6cqw, 16px);
+    display: grid; place-items: center; font-size: 10px; font-size: clamp(9px, 2.2cqw, 13px);
     font-weight: 700; line-height: 1; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
   .quizPick:first-child { margin-left: 0; }
   .quizPick img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -436,8 +438,8 @@
     line-height: 1; cursor: pointer; padding: calc(var(--cu)*4); }
 
   /* 長押しメニュー（本家写真を参考にしたボトムシート） */
-  #msgSheetBackdrop { position: absolute; inset: 0; background: rgba(0,0,0,.55); z-index: 9; }
-  #msgSheet { position: absolute; left: 0; right: 0; bottom: 0; z-index: 10;
+  #msgSheetBackdrop { position: absolute; inset: 0; background: rgba(0,0,0,.55); z-index: 38; }
+  #msgSheet { position: absolute; left: 0; right: 0; bottom: 0; z-index: 39;
     background: #2b2a31; border-radius: 18px 18px 0 0; padding: 8px 14px calc(16px + env(safe-area-inset-bottom));
     box-shadow: 0 -6px 24px rgba(0,0,0,.45); animation: msgSheetUp .18s ease-out; }
   @keyframes msgSheetUp { from { transform: translateY(24px); opacity: .4; } to { transform: none; opacity: 1; } }

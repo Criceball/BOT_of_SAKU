@@ -1,4 +1,5 @@
-"""UI改善（メニュー整理・赤バー・下端の白線・クイズのアイコンと文言）のテスト。"""
+"""UI改善（メニュー整理・赤バー・下端の白線・クイズのアイコンと文言、
+実機確認後の赤バー細さ・重なり順・キーボード維持・発光・アイコン位置）のテスト。"""
 import re
 import unittest
 from pathlib import Path
@@ -126,6 +127,41 @@ class QuizDisplayTest(unittest.TestCase):
         self.assertEqual(INDEX.count('class="quizPicks"'), 4)
         self.assertIn("QUIZ_PICK_MAX = 10", APP)
         self.assertIn(".quizPicks", CSS)
+
+
+class RealDeviceFixTest(unittest.TestCase):
+    def test_red_bar_thinner(self):
+        self.assertIn("height: 2px; background: #ff0033", CSS)
+        self.assertNotIn("height: 3px; background: #ff0033", CSS)
+
+    def test_menus_above_red_bar(self):
+        # 舞台（赤バーを含む）よりチャット側が上、メニューはその中でも最上位
+        self.assertIn("#room.beta #stage {", CSS)
+        self.assertRegex(CSS, r"#room\.beta #stage \{[^}]*z-index: 1;")
+        self.assertRegex(CSS, r"#room\.beta #chatPanel \{[^}]*z-index: 2;")
+        self.assertRegex(CSS, r"#plusMenu \{[^}]*z-index: 40;")
+        self.assertRegex(CSS, r"#msgSheet \{[^}]*z-index: 39;")
+        self.assertRegex(CSS, r"#msgSheetBackdrop \{[^}]*z-index: 38;")
+
+    def test_settings_keeps_keyboard_state(self):
+        self.assertIn("function openSettings()", APP)
+        self.assertIn("function closeSettings()", APP)
+        self.assertIn("settingsWasFocused", APP)
+        self.assertIn("$('settingsClose').onclick = closeSettings;", APP)
+        # 設定内のボタン等でフォーカスを奪わない
+        self.assertIn("$('ui').addEventListener('pointerdown'", APP)
+
+    def test_quiz_glow_reduced_but_colors_kept(self):
+        for strong in ("drop-shadow(0 0 6px", "drop-shadow(0 0 8px",
+                       "box-shadow: 0 0 6px rgba(60,160,255,.8)"):
+            self.assertNotIn(strong, CSS)
+        for color in ("%232fae4e", "%23d9a514", "%23c62828"):   # 緑・黄・赤の塗りは残す
+            self.assertIn(color, CSS)
+
+    def test_picks_smaller_and_further_right(self):
+        self.assertIn(".quizPicks { position: absolute; right: 3%;", CSS)
+        self.assertIn("width: clamp(15px, 3.8cqw, 24px)", CSS)
+        self.assertNotIn("right: 7%; bottom: -10px", CSS)
 
 
 if __name__ == "__main__":
