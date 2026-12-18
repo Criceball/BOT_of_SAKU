@@ -4,11 +4,14 @@ URL抽出・SSRF対策の検証・Open Graph の読み取りだけを持つ。
 実際の取得（HTTP）は web_talk/server.py が行い、ここは単体でテストできる。
 """
 
+import codecs
 import html
 import ipaddress
 import re
 import socket
 from urllib.parse import urljoin, urlparse
+
+from aiohttp.abc import AbstractResolver
 
 URL_RE = re.compile(r"https?://[^\s<>\"'、。）」』】]+", re.I)
 _TRAILING = ".,;:!?…"
@@ -37,11 +40,18 @@ def _default_resolver(host):
 
 
 def validate_public_url(url, resolver=None):
-    """取得してよい公開URLなら正規化したURLを、だめなら None を返す。
+    """取得してよい公開URLなら正規化したURLを、だめなら None を返す。"""
+    checked = check_public_url(url, resolver)
+    return checked[0] if checked else None
+
+
+def check_public_url(url, resolver=None):
+    """(正規化URL, 許可したIPの一覧) を返す。だめなら None。
 
     SSRF対策: http/https のみ、認証情報なし、ポートは 80/443 のみ、
     ホスト名が解決するIPがすべて公開IP（is_global）のときだけ通す。
     リダイレクト先も呼び出し側で毎回これを通すこと。
+    取得は PinnedResolver で、ここで許可したIPへ直接つなぐこと（DNS の再解決で別IPに変わらないように）。
     """
     try:
         parsed = urlparse(str(url or "").strip())
@@ -74,9 +84,61 @@ def validate_public_url(url, resolver=None):
             addresses = [ipaddress.ip_address(a) for a in resolved]
         except ValueError:
             return None
-    if not all(a.is_global for a in addresses):
-        return None
-    return parsed.geturl()
+    # IPv4 を IPv6 で包んだもの（::ffff:127.0.0.1 など）は中身の IPv4 で判定する
+    for a in addresses:
+        if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+            a = a.ipv4_mapped
+        if not a.is_global:
+            return None
+    return parsed.geturl(), [str(a) for a in addresses]
+
+
+class PinnedResolver(AbstractResolver):
+    """接続先を、検証済みのIPだけに固定する名前解決。
+
+    aiohttp は接続のたびに名前を引き直すため、検証時と別のIPへ
+    つながれることがある（DNS rebinding）。これを渡すと、検証で許可した
+    IPへだけ接続する。Host ヘッダーと TLS の名前はURLのホストのまま。
+    """
+
+    def __init__(self, addresses):
+        self.addresses = list(addresses)
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        return [{"hostname": host, "host": ip, "port": port,
+                 "family": socket.AF_INET6 if ":" in ip else socket.AF_INET,
+                 "proto": 0, "flags": 0} for ip in self.addresses]
+
+    async def close(self):
+        pass
+
+
+async def read_limited(stream, limit):
+    """stream.read は limit より少なく返すことがあるので、上限まで読み続ける。"""
+    buf = bytearray()
+    while len(buf) < limit:
+        chunk = await stream.read(limit - len(buf))
+        if not chunk:
+            break
+        buf += chunk
+    return bytes(buf)
+
+
+_META_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?\s*([\w.:-]+)", re.I)
+
+
+def decode_body(body, header_charset=None):
+    """HTTPヘッダーの charset が無ければ、HTML冒頭の meta charset で読む。"""
+    charset = header_charset
+    if not charset:
+        head = body[:4096].decode("ascii", errors="ignore")
+        m = _META_CHARSET_RE.search(head)
+        charset = m.group(1) if m else None
+    try:
+        codecs.lookup(charset or "utf-8")
+    except LookupError:
+        charset = None
+    return body.decode(charset or "utf-8", errors="replace")
 
 
 _META_RE = re.compile(r"<meta\s+[^>]*>", re.I)

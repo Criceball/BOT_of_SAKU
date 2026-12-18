@@ -104,6 +104,17 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(chat_sync.verify_session("", "secret", now=101))
 
 
+class ReplyGroupTest(unittest.TestCase):
+    def test_reply_joins_group_without_splitting(self):
+        # separate=False の返信先は、区切りを分けず、返信先がまだ無い区切りに付くだけ
+        c = chat_sync.AnnounceCoalescer()
+        c.add("一つ目", 100.0)
+        c.add("二つ目", 101.0, reply_to_id="555")
+        c.add("三つ目", 102.0, reply_to_id="666")
+        self.assertEqual(c.flush_segment_items(103.0),
+                         [{"text": "一つ目\n二つ目\n三つ目", "reply_to_id": "555"}])
+
+
 class PollTest(unittest.TestCase):
     def test_vote_and_view(self):
         s = Stage()

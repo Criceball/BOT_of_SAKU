@@ -115,9 +115,17 @@ def json_error(message: str, status: int) -> web.Response:
 web_usage: dict[tuple[str, str], int] = defaultdict(int)
 
 
+# 前段のプロキシ（Render など）の数。X-Forwarded-For は各プロキシが末尾に
+# 接続元を足すので、右から N 番目が利用者のIP。0 のときは偽装されうるヘッダーを見ない。
+TRUSTED_PROXY_COUNT = max(0, int(os.environ.get("TRUSTED_PROXY_COUNT", "0") or 0))
+
+
 def client_id(request: web.Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    return forwarded.split(",")[0].strip() or (request.remote or "unknown")
+    if TRUSTED_PROXY_COUNT:
+        hops = [h.strip() for h in request.headers.get("X-Forwarded-For", "").split(",") if h.strip()]
+        if len(hops) >= TRUSTED_PROXY_COUNT:
+            return hops[-TRUSTED_PROXY_COUNT]
+    return request.remote or "unknown"
 
 
 def remaining_for(request: web.Request) -> int | None:
@@ -708,35 +716,38 @@ LINK_PREVIEW_TTL = 3600.0
 LINK_PREVIEW_FAIL_TTL = 300.0
 _link_preview_cache: OrderedDict = OrderedDict()   # url -> (期限, カード or None)
 link_preview_limiter = chat_sync.RateLimiter(limit=30, window=60)
+LINK_PREVIEW_CONCURRENCY = 4   # 同時に取りに行く数。埋まっているときは待たせない
+_link_preview_slots = asyncio.Semaphore(LINK_PREVIEW_CONCURRENCY)
 
 
 async def _fetch_link_preview(url: str):
     current = url
     timeout = aiohttp.ClientTimeout(total=5)
     headers = {"User-Agent": "BOT_of_SAKU link preview", "Accept": "text/html"}
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-        for _ in range(4):   # リダイレクトは3回まで、各回で検証し直す
-            # DNS解決はブロッキングなので別スレッドで
-            checked = await asyncio.to_thread(link_preview.validate_public_url, current)
-            if not checked:
-                return None
-            async with session.get(checked, allow_redirects=False) as resp:
+    for _ in range(4):   # リダイレクトは3回まで、各回で検証し直す
+        # DNS解決はブロッキングなので別スレッドで。許可したIPだけへつなぐ
+        checked = await asyncio.to_thread(link_preview.check_public_url, current)
+        if not checked:
+            return None
+        checked_url, addresses = checked
+        connector = aiohttp.TCPConnector(resolver=link_preview.PinnedResolver(addresses))
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers=headers) as session:
+            async with session.get(checked_url, allow_redirects=False) as resp:
                 if resp.status in (301, 302, 303, 307, 308):
                     location = resp.headers.get("Location", "")
                     if not location:
                         return None
                     from urllib.parse import urljoin
-                    current = urljoin(checked, location)
+                    current = urljoin(checked_url, location)
                     continue
                 if resp.status != 200:
                     return None
                 ctype = resp.headers.get("Content-Type", "")
                 if "html" not in ctype:
                     return None
-                body = await resp.content.read(512 * 1024)
-                charset = resp.charset or "utf-8"
+                body = await link_preview.read_limited(resp.content, 512 * 1024)
                 return link_preview.parse_preview(
-                    body.decode(charset, errors="replace"), checked)
+                    link_preview.decode_body(body, resp.charset), checked_url)
     return None
 
 
@@ -752,10 +763,13 @@ async def link_preview_api(request: web.Request) -> web.Response:
         return web.json_response({"preview": cached[1]})
     if not link_preview_limiter.allow(client_id(request), now):
         return web.json_response({"preview": None})
-    try:
-        card = await _fetch_link_preview(url)
-    except Exception:
-        card = None
+    if _link_preview_slots.locked():
+        return web.json_response({"preview": None})   # 混んでいるときは待たず、キャッシュもしない
+    async with _link_preview_slots:
+        try:
+            card = await _fetch_link_preview(url)
+        except Exception:
+            card = None
     ttl = LINK_PREVIEW_TTL if card else LINK_PREVIEW_FAIL_TTL
     _link_preview_cache[url] = (now + ttl, card)
     _link_preview_cache.move_to_end(url)
@@ -799,14 +813,24 @@ async def post_to_discord(name: str, text: str, avatar=None, reply_discord_id=No
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.post(DISCORD_WEBHOOK_URL, params={"wait": "true"}, json=payload) as resp:
                     if resp.status in (200, 204):
-                        sent_id = (await resp.json()).get("id") if resp.status == 200 else None
+                        # 2xx なら投稿済み。ここから先で bot 経由に落とすと二重投稿になる
+                        try:
+                            sent_id = (await resp.json()).get("id") if resp.status == 200 else None
+                        except Exception:
+                            sent_id = None
                         if sent_id:
                             note_own_post(sent_id)
-                        return sent_id
+                            return sent_id
+                        return True   # 投稿は済んでいるがIDは不明
                     print(f"[同期] Webhook 投稿に失敗しました: {resp.status}", flush=True)
-        except Exception as e:
+        except aiohttp.ClientConnectorError as e:
+            # 接続できていなければ送っていない
             print(f"[同期] Webhook 投稿に失敗しました: {e!r}", flush=True)
-        # Webhook がだめなら bot 経由に落とす
+        except Exception as e:
+            # 送った後の時間切れ等は投稿されたかわからない。落とすと二重になるので止める
+            print(f"[同期] Webhook の応答を待てませんでした（再送しません）: {e!r}", flush=True)
+            return True
+        # 非2xx（拒否＝投稿されていない）と未接続のときだけ bot 経由に落とす
     send = discord_bridge.get("post_user")
     if send:
         try:
@@ -879,7 +903,20 @@ def _background(coro) -> asyncio.Task:
     return task
 
 
+def _is_permanent_discord_error(e) -> bool:
+    """Discord が4xxで拒んだ（権限不足・不正な内容など）なら、再送しても同じ。429 は除く。"""
+    try:
+        import discord
+    except ImportError:
+        return False
+    status = getattr(e, "status", None)
+    return (isinstance(e, discord.HTTPException) and isinstance(status, int)
+            and 400 <= status < 500 and status != 429)
+
+
 async def _send_announce(text: str, reply_to_id=None) -> bool:
+    """True=出せた、または再送しても無駄なので捨てた（次へ進む）。False=一時的な失敗（再送）。
+    None=橋渡し未登録（登録時に再開）。"""
     send = discord_bridge.get("post_bot")
     if not send:
         # 橋渡し自体が無い間はタスクを回し続けず、キューに保持だけする。
@@ -892,6 +929,9 @@ async def _send_announce(text: str, reply_to_id=None) -> bool:
             timeout=ANNOUNCE_SEND_TIMEOUT)
         return True
     except Exception as e:
+        if _is_permanent_discord_error(e):
+            print(f"[同期] Discord が受け付けないため捨てました（再送しません）: {e!r}", flush=True)
+            return True
         print(f"[同期] Discord への書き込みに失敗しました: {e!r}", flush=True)
         return False
 

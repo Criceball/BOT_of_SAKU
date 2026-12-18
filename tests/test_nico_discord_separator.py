@@ -8,6 +8,8 @@
 
 import asyncio
 import os
+import shutil
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -140,6 +142,38 @@ class DiscordWiringTest(unittest.TestCase):
         self.assertIn("post_quiz_result=_bridge_post_quiz_result", bot)
         self.assertIn('post_result(text, final=bool(summary["final"]))', server_src)
         self.assertNotIn("post_quiz_answer_marker", bot + server_src)
+
+    def test_chat_text_split_terminates_on_any_newline(self):
+        # \r や U+2028 で割れる見出しで、appendChatText が同じ文字列を呼び続けないこと
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node がありません")
+        script = r"""
+const src = require('fs').readFileSync(process.argv[1], 'utf8');
+const start = src.indexOf('function appendChatText(');
+let depth = 0, end = -1;
+for (let i = src.indexOf('{', start); i < src.length; i++) {
+  if (src[i] === '{') depth++;
+  else if (src[i] === '}' && --depth === 0) { end = i + 1; break; }
+}
+const mk = (tag) => ({ tag, children: [], className: '', appendChild(c) { this.children.push(c); return c; },
+  addEventListener() {} });
+const document = { createElement: mk, createTextNode: (t) => ({ tag: '#text', text: t }) };
+const appendChatText = new Function('document', 'openChatLink',
+  src.slice(start, end) + '; return appendChatText;')(document, () => {});
+for (const text of ['x\r# y', 'x\u2028# y', 'a\r\n## b\rc']) appendChatText(mk('div'), text);
+console.log('terminated');
+"""
+        out = subprocess.run([node, "-e", script, str(ROOT / "web_talk/app.js")],
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("terminated", out.stdout)
+
+    def test_danmaku_emoji_replaced_for_plain_text_too(self):
+        app = read("web_talk/app.js")
+        # 絵文字の置き換えは見出しの判定より前に1回だけ行い、本文（見出しなし）にも使う
+        self.assertIn("const flat = String(raw).replace(/<a?:(\\w{2,32}):\\d{5,25}>/g, ':$1:');", app)
+        self.assertIn("(h ? h[2] : flat).slice(0, 75)", app)
 
     def test_app_danmaku_style(self):
         app = read("web_talk/app.js")
