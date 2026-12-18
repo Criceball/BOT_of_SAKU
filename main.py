@@ -17,12 +17,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bot as discord_bot  # noqa: E402
 from web_talk import server as web_server  # noqa: E402
 from services.code_store import add_routes as add_code_routes  # noqa: E402
+from services.common import SkipHealthzLog  # noqa: E402
 
 
-class _SkipHealthzLog(logging.Filter):
-    # Render のヘルスチェック（/healthz）の記録は省く（ログを見やすくする）
-    def filter(self, record: logging.LogRecord) -> bool:
-        return "/healthz" not in record.getMessage()
+# Render のヘルスチェック（/healthz）の記録は省く（ログを見やすくする）
+_SkipHealthzLog = SkipHealthzLog
 
 
 async def healthz(request: web.Request) -> web.Response:

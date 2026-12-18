@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
 import logging
 import mimetypes
 import os
@@ -20,7 +21,6 @@ import secrets
 from urllib.parse import urlencode
 import sys
 import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiohttp
@@ -34,6 +34,8 @@ REPO = ROOT.parent
 # 性格・安全対策・文字数の上限は、リポジトリの prompts.py を使う
 sys.path.insert(0, str(REPO))
 from services import bot_drive, chat_sync, code_store, knowledge, model_budget, stage as stage_service, topic as topic_service, usage_store, web_search  # noqa: E402
+from services.common import SkipHealthzLog, today_jst  # noqa: E402
+from services.model_chain import web_models  # noqa: E402
 from prompts import (  # noqa: E402
     MAX_CHAT_CHARS,
     build_system_prompt,
@@ -49,12 +51,13 @@ from prompts import (  # noqa: E402
 
 load_dotenv(REPO / ".env")
 
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-# 上のモデルが上限（9割）に達したときの予備。ボットと同じ順番で使う
-GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b")
-# Web画面は 120b → 20b → qwen の順に使う（上限に達したら次へ）
-GROQ_WEB_BACKUP_MODEL = os.getenv("GROQ_WEB_BACKUP_MODEL", "openai/gpt-oss-20b")
-WEB_CHAIN = [GROQ_MODEL, GROQ_WEB_BACKUP_MODEL, GROQ_FALLBACK_MODEL]
+# Groq のモデルとチェーン（120b → 20b → qwen。上限に達したら次へ）。
+# 組み立てと既定値は services/model_chain.py にある（botとの使い分けもそちら）
+_models = web_models()
+GROQ_MODEL = _models.model
+GROQ_WEB_BACKUP_MODEL = _models.backup_model
+GROQ_FALLBACK_MODEL = _models.fallback_model
+WEB_CHAIN = _models.chain
 FISH_MODEL = os.getenv("FISH_MODEL", "s3-pro-free")
 FISH_REFERENCE_ID = os.getenv("FISH_REFERENCE_ID", "")
 # Render などでは PORT が渡される。自分のPCで試すときは WEB_PORT（既定 8000）
@@ -79,7 +82,6 @@ WEB_DAILY_LIMIT = 30
 MAX_REPLY_TOKENS = 2048
 HISTORY_LIMIT = 6  # 直近の発言を何件まで覚えるか
 TTS_CHAR_LIMIT = 300  # 音声にする文字数の上限
-JST = timezone(timedelta(hours=9))
 
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 fish_client = FishAudio(api_key=os.getenv("FISH_API_KEY"))
@@ -93,7 +95,7 @@ history: list[dict] = []
 
 
 def today() -> str:
-    return datetime.now(JST).strftime("%Y-%m-%d")
+    return today_jst()
 
 
 def cut_at_sentence(text: str, limit: int) -> str:
@@ -138,6 +140,45 @@ def count_use(request: web.Request) -> bool:
     return True
 
 
+def _budget_error() -> web.Response | None:
+    """モデル予算（今日のトークン上限）が尽きていたら 429 の応答、そうでなければ None。"""
+    if not model_budget.any_available(WEB_CHAIN):
+        return json_error("もうあなたとは話したくない", 429)
+    return None
+
+
+def _talk_gate(request: web.Request, *, count_daily: bool = True) -> web.Response | None:
+    """AI に話しかける前の門番。通れば None、止めるならその応答を返す。
+
+    順番は従来どおり「予算 → 1日の回数」。count_daily=False は話題提供など
+    1日の回数を使わない経路で、予算だけ確かめる。
+    """
+    if (error := _budget_error()) is not None:
+        return error
+    if count_daily and not count_use(request):
+        return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
+    return None
+
+
+def _refund_use(request: web.Request) -> None:
+    """AI の呼び出しに失敗したとき、数えた1回分を戻す（開発者用キーは数えていない）。"""
+    if not request.get("unlimited"):
+        web_usage[(client_id(request), today())] -= 1
+
+
+def _ai_error(error: Exception) -> web.Response:
+    return json_error(f"AIとの通信に失敗しました: {error}", 502)
+
+
+def _discord_error() -> web.Response:
+    return json_error("Discordとの通信に失敗しました", 502)
+
+
+def _drive_error(error: Exception) -> web.Response:
+    # BotDriveError は利用者に説明できる文面を持っているので、そのまま出す
+    return json_error(str(error), 502)
+
+
 # ===== キャッシュと gzip（軽くするため）=====
 # 静的ファイル: vendor は長期キャッシュ、app.js/style.css/index は ETag で再検証して 304。
 # package・quiz・oogiri のファイルは private で1時間、ETag（Drive の版）で再検証する。
@@ -176,11 +217,19 @@ def _not_modified(raw_etag: str, cache_control: str) -> web.Response:
     })
 
 
+def _not_modified_if_match(request: web.Request, raw_etag: str,
+                           cache_control: str) -> web.Response | None:
+    """If-None-Match が合えば 304 の応答、合わなければ None（中身を取りに行く）。"""
+    if _if_none_match(request, raw_etag):
+        return _not_modified(raw_etag, cache_control)
+    return None
+
+
 def _cached_response(request: web.Request, data: bytes, content_type: str,
                      raw_etag: str, cache_control: str) -> web.Response:
     """ETag 付きの応答。If-None-Match が合えば中身なしの 304 を返す。"""
-    if _if_none_match(request, raw_etag):
-        return _not_modified(raw_etag, cache_control)
+    if (not_modified := _not_modified_if_match(request, raw_etag, cache_control)) is not None:
+        return not_modified
     return web.Response(body=data, content_type=content_type, headers={
         "ETag": _etag_header(raw_etag), "Cache-Control": cache_control,
         "Vary": "Accept-Encoding",
@@ -327,8 +376,8 @@ async def _static_response(request: web.Request, path: Path, content_type: str,
     except OSError:
         raise web.HTTPNotFound()
     raw_etag = f"{st.st_mtime_ns:x}-{st.st_size:x}"
-    if _if_none_match(request, raw_etag):
-        return _not_modified(raw_etag, cache_control)
+    if (not_modified := _not_modified_if_match(request, raw_etag, cache_control)) is not None:
+        return not_modified
     data = await asyncio.to_thread(path.read_bytes)
     return _cached_response(request, data, content_type, raw_etag, cache_control)
 
@@ -386,10 +435,8 @@ async def chat(request: web.Request) -> web.Response:
         return json_error("入力が空です", 400)
     if len(text) > MAX_CHAT_CHARS:
         return json_error(f"{MAX_CHAT_CHARS}文字までです", 400)
-    if not model_budget.any_available(WEB_CHAIN):
-        return json_error("もうあなたとは話したくない", 429)
-    if not count_use(request):
-        return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
+    if (error := _talk_gate(request)) is not None:
+        return error
 
     crazy = is_crazy(text) or discord_force_crazy()
     history.append({"role": "user", "content": wrap_user_message(text, "相手")})
@@ -405,9 +452,8 @@ async def chat(request: web.Request) -> web.Response:
         )
     except Exception as e:
         history.pop()
-        if not request.get("unlimited"):
-            web_usage[(client_id(request), today())] -= 1   # 失敗した分は数えない
-        return json_error(f"AIとの通信に失敗しました: {e}", 502)
+        _refund_use(request)   # 失敗した分は数えない
+        return _ai_error(e)
 
     if completion.usage:
         # モデルごとの数に足す（ボットと共有。再起動しても消えないように保存される）
@@ -779,9 +825,9 @@ async def beta_join(request: web.Request) -> web.Response:
         data = {}
     if not isinstance(data, dict):
         data = {}
-    name, _avatar, _key, _color = await poster_identity_async(request, data)
-    stage_state.note_presence(_key, name, time.time())
-    greeting = stage_greet(name)
+    poster = await poster_identity_async(request, data)
+    stage_state.note_presence(poster.user_key, poster.name, time.time())
+    greeting = stage_greet(poster.name)
     chat = chat_buffer.snapshot()[-1] if greeting else None
     return web.json_response({"ok": True, "greeting": greeting, "chat": chat})
 
@@ -883,21 +929,40 @@ def discord_force_crazy() -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class BetaReplyRequest:
+    """櫻井の返事1回分の依頼。name と text があれば、その発言への返事。
+
+    なければ自分から話題を出す。以前は _beta_reply の引数が8個あり、
+    呼び出し側で順番や付け忘れを間違えやすかったので、ひとまとめにした。
+    """
+
+    name: str | None
+    text: str | None
+    crazy: bool = False
+    avatar: str | None = None
+    color: str | None = None
+    reply_to: dict | None = None
+    force_topic: bool = False
+    topic_category: str | None = None
+
+
 async def beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None,
                      force_topic: bool = False, topic_category: str | None = None) -> dict:
     # 返事を作っている間は、フィードに入力中インジケーターを出す。失敗しても必ず消す
     _beta_typing_start()
     try:
-        return await _beta_reply(name, text, crazy, avatar=avatar, color=color, reply_to=reply_to,
-                                 force_topic=force_topic, topic_category=topic_category)
+        return await _beta_reply(BetaReplyRequest(
+            name, text, crazy, avatar=avatar, color=color, reply_to=reply_to,
+            force_topic=force_topic, topic_category=topic_category))
     finally:
         _beta_typing_stop()
 
 
-async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, avatar=None, color=None, reply_to=None,
-                      force_topic: bool = False, topic_category: str | None = None) -> dict:
+async def _beta_reply(reply_request: BetaReplyRequest) -> dict:
     # name と text があれば、その発言を入れてから返事を作る。なければ自分から話題を出す
-    crazy = crazy or discord_force_crazy()
+    name, text = reply_request.name, reply_request.text
+    crazy = reply_request.crazy or discord_force_crazy()
     now = time.time()
     if name and text:
         if is_crazy(text):
@@ -905,7 +970,9 @@ async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, a
         stage_state.calm(text, now)   # 「落ち着いて」「本物」などで、ゲージが下がる
     crazy = crazy or stage_state.is_crazy(now)   # 狂気状態の間は、ずっと狂って話す
     rough = stage_state.rough(now)
-    user_entry = beta_add(name, text, avatar=avatar, color=color, reply_to=reply_to) if name else None
+    user_entry = (beta_add(name, text, avatar=reply_request.avatar,
+                           color=reply_request.color, reply_to=reply_request.reply_to)
+                  if name else None)
     ai_name = bot_drive.setting("BETA_NAME", BETA_NAME)
     lines = "\n".join(f"{_safe(ai_name if e['speaker'] == 'AI' else e['speaker'])}：{_safe(e['text'])}" for e in beta["log"][-12:])
     # 話題提供: 自分から話すとき、「話題を振る」のとき、話題を頼まれたときは
@@ -915,8 +982,8 @@ async def _beta_reply(name: str | None, text: str | None, crazy: bool = False, a
     if user_entry and text:
         want_topic, asked_category = topic_service.detect_topic_request(text)
     card = None
-    if force_topic or want_topic or not user_entry:
-        card = await get_topic_card(topic_category or asked_category)
+    if reply_request.force_topic or want_topic or not user_entry:
+        card = await get_topic_card(reply_request.topic_category or asked_category)
     if card is not None:
         ask = ("次の話題カードを使って、みんなに話題を提供してください。\n"
                f"{card.prompt_block()}")
@@ -979,18 +1046,15 @@ async def beta_say(request: web.Request) -> web.Response:
         return json_error("入力が空です", 400)
     if len(text) > MAX_CHAT_CHARS:
         return json_error(f"{MAX_CHAT_CHARS}文字までです", 400)
-    if not model_budget.any_available(WEB_CHAIN):
-        return json_error("もうあなたとは話したくない", 429)
-    if not count_use(request):
-        return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
+    if (error := _talk_gate(request)) is not None:
+        return error
     name = (str(data.get("name", "")).strip()[:12]) or "参加者"
     stage_greet(name)   # 新しい発言者なら入室挨拶（サイトの全員に届く）
     try:
         entry = await beta_reply(name, text, is_crazy(text))
     except Exception as e:
-        if not request.get("unlimited"):
-            web_usage[(client_id(request), today())] -= 1
-        return json_error(f"AIとの通信に失敗しました: {e}", 502)
+        _refund_use(request)
+        return _ai_error(e)
     return web.json_response({
         "id": entry["id"], "reply": entry["text"], "sentences": entry["sentences"],
         "crazy": entry["crazy"], "remaining": remaining_for(request),
@@ -1073,13 +1137,27 @@ def identity_from_request(request: web.Request) -> dict | None:
             "color": chat_sync.safe_color(body.get("color"))}
 
 
-def poster_identity(request: web.Request, data: dict) -> tuple[str, str | None, str, str | None]:
-    """投稿者の (表示名, アイコンURL, 利用者キー, 役職色)。ログイン時はクライアントの名前を使わない。"""
+@dataclass(frozen=True)
+class Poster:
+    """投稿者。表示名・アイコンURL・利用者キー・役職色をひとまとめに持つ。
+
+    以前は4要素のタプルで受け渡していて、順番を間違えやすかった。
+    """
+
+    name: str
+    avatar: str | None
+    user_key: str
+    color: str | None
+
+
+def poster_identity(request: web.Request, data: dict) -> Poster:
+    """投稿者。ログイン時はクライアントの名前を使わない。"""
     identity = identity_from_request(request)
     if identity:
-        return identity["name"], identity["avatar"], f"discord:{identity['id']}", identity.get("color")
-    name = chat_sync.clean_name(data.get("name"))
-    return name, None, f"web:{client_id(request)}", None
+        return Poster(identity["name"], identity["avatar"],
+                      f"discord:{identity['id']}", identity.get("color"))
+    return Poster(chat_sync.clean_name(data.get("name")), None,
+                  f"web:{client_id(request)}", None)
 
 
 async def enrich_identity(identity: dict | None) -> dict | None:
@@ -1105,13 +1183,14 @@ async def enrich_identity(identity: dict | None) -> dict | None:
     return merged
 
 
-async def poster_identity_async(request: web.Request, data: dict):
+async def poster_identity_async(request: web.Request, data: dict) -> Poster:
     """poster_identity のサーバー名・役職色つき版。"""
     identity = await enrich_identity(identity_from_request(request))
     if identity:
-        return identity["name"], identity["avatar"], f"discord:{identity['id']}", identity.get("color")
-    name = chat_sync.clean_name(data.get("name"))
-    return name, None, f"web:{client_id(request)}", None
+        return Poster(identity["name"], identity["avatar"],
+                      f"discord:{identity['id']}", identity.get("color"))
+    return Poster(chat_sync.clean_name(data.get("name")), None,
+                  f"web:{client_id(request)}", None)
 
 
 def quiz_result_text(quiz: dict, reason: str) -> str:
@@ -1274,133 +1353,146 @@ async def _finish_poll_local(delay: float) -> None:
     await announce_to_discord(text)
 
 
-async def beta_post(request: web.Request) -> web.Response:
-    """Discord風画面の入力欄からの投稿。同期チャンネルへ出し、櫻井が反応する。
+def _superchat_response(poster: Poster, amount) -> web.Response:
+    """スパチャを受け付けて、その応答を返す。受け付けられないときは StageError。
 
-    サイト入力欄の「-」始まりはどこにも共有しない（Discord 側の「-」は
-    独り言として「-」を外してサイトに出る）。絵文字だけ・数字だけ・
-    !クイズ / !大喜利 / !投票 は舞台の遊びとして扱い、AI の回数は使わない。
+    エラーのステータスは経路で違う（入力欄からは 429、＋メニューからは
+    409）ので、ここでは捕まえず、呼び出し側で決める。
     """
-    data = await request.json()
-    text = chat_sync.clean_text(data.get("text"), chat_sync.TEXT_LIMIT)
-    if not text:
-        return json_error("入力が空です", 400)
-    name, avatar, user_key, color = await poster_identity_async(request, data)
-    stage_state.note_presence(user_key, name, time.time())
-    reply_target = find_reply_target(data)
-    reply_to = reply_quote(reply_target)
-    if chat_sync.is_private(text):
-        return web.json_response({"ok": True, "shared": False})
+    result, sc_text = stage_superchat(poster.user_key, poster.name, amount)
+    chat = chat_add(ai_display_name(), sc_text, app=True, src="web")
+    announce_later(sc_text)
+    return web.json_response({"ok": True, "kind": "superchat", "gauge": result["gauge"],
+                              "chat": chat, "stage": stage_snapshot(),
+                              "superchat": result})
 
-    # 絵文字ちょうど1文字 → リアクションだけ。アプリ側チャットにも
-    # 同期チャンネルにも出さない（絵文字が縦に並んで邪魔なため）。
-    # 通常発言の連投制限とは別枠にし、連打で429にしない（上限を超えた分は
-    # エラーにせず静かに間引く。本人の画面では即座に浮かぶ）。
-    if stage_service.is_emoji_only(text):
-        if not reaction_limiter.allow(user_key, time.time()):
-            return web.json_response({"ok": True, "kind": "reaction", "throttled": True,
-                                      "gauge": stage_state.gauge_value(time.time())})
-        try:
-            result = stage_react(user_key, name, text)
-        except stage_service.StageError as e:
-            return json_error(str(e), 429)
-        return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"],
-                                  "throttled": bool(result.get("throttled"))})
 
-    if not post_limiter.allow(user_key, time.time()):
-        wait = post_limiter.retry_after(user_key, time.time())
-        return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
+def _topic_gate(poster: Poster) -> web.Response | None:
+    """話題提供を始めてよいか。止めるならその応答、よければ None。
 
-    # 数字だけ → スパチャ
-    if re.fullmatch(r"0|[1-9]\d{0,4}", text):
-        try:
-            result, sc_text = stage_superchat(user_key, name, text)
-        except stage_service.StageError as e:
-            return json_error(str(e), 429)
-        chat = chat_add(ai_display_name(), sc_text, app=True, src="web")
-        announce_later(sc_text)
-        return web.json_response({"ok": True, "kind": "superchat", "gauge": result["gauge"],
-                                  "chat": chat, "stage": stage_snapshot(),
-                                  "superchat": result})
+    イベント中は割り込ませず、連打は利用者ごとに間引く。予算も確かめる。
+    順番は従来どおり（イベント → 連打 → 予算）。
+    """
+    if stage_state.active_event(time.time()):
+        return json_error("今はイベント中ですよ〜。終わってからにしてくださいね〜", 409)
+    if not topic_limiter.allow(poster.user_key, time.time()):
+        return json_error("少し待ってくださいね〜", 429)
+    return _budget_error()
 
-    # 舞台のコマンド
-    vote = chat_sync.parse_vote_command(text)
-    if text in ("!話題", "！話題"):
-        if stage_state.active_event(time.time()):
-            return json_error("今はイベント中ですよ〜。終わってからにしてくださいね〜", 409)
-        if not topic_limiter.allow(user_key, time.time()):
-            return json_error("少し待ってくださいね〜", 429)
-        if not model_budget.any_available(WEB_CHAIN):
-            return json_error("もうあなたとは話したくない", 429)
-        entry = chat_add(name, text, avatar=avatar, color=color, src="web")
-        post_to_discord_later(name, text, avatar, entry=entry)
-        try:
-            reply = await beta_reply(None, None, force_topic=True)
-        except Exception as e:
-            return json_error(f"AIとの通信に失敗しました: {e}", 502)
-        announce_later(reply["text"])
-        return web.json_response({"ok": True, "kind": "topic", "id": reply["id"],
-                                  "reply": reply["text"], "sentences": reply["sentences"],
-                                  "crazy": reply["crazy"], "chat": entry,
-                                  "reply_chat": reply.get("chat"),
-                                  "stage": stage_snapshot()})
-    if vote or text in ("!クイズ", "！クイズ", "!大喜利", "！大喜利"):
-        entry = chat_add(name, text, avatar=avatar, color=color, src="web")
-        post_to_discord_later(name, text, avatar, entry=entry)
-        try:
-            if vote:
-                await start_poll_from_web(*vote)
-            elif "クイズ" in text:
-                await start_quiz_from_web(user_key)
-            else:
-                await start_oogiri_from_web(user_key)
-        except stage_service.StageError as e:
-            return json_error(str(e), 409)
-        # 舞台の今の様子も返す（次のポーリングを待たずにクイズ等を出せる）
-        return web.json_response({"ok": True, "kind": "command", "chat": entry,
-                                  "stage": stage_snapshot()})
 
-    # 大喜利の受付中は、投稿を回答として集める（AI は返事しない）。
-    # お題への返信の形にし、Discord 側でもお題メッセージへの返信として出す。
-    # 返信先が指定されていなくても、お題に付けた回答として扱う。
-    if stage_state.oogiri_view(time.time()):
-        prompt_chat = (stage_state.oogiri or {}).get("prompt_chat")
-        if not reply_to and prompt_chat:
-            reply_to = prompt_chat
-        entry = chat_add(name, text, avatar=avatar, color=color, src="web", reply_to=reply_to)
-        accepted = stage_state.submit_oogiri(user_key, name, text, time.time())
-        stage_comment(name, text)
-        post_to_discord_later(name, text, avatar, entry=entry,
-                              reply_discord_id=(reply_to or {}).get("discord_id"))
-        if accepted:
-            maybe_finish_oogiri_early()   # 全員回答なら制限時間を待たずに終了
-        return web.json_response({"ok": True, "kind": "oogiri_answer", "chat": entry,
-                                  "accepted": accepted, "stage": stage_snapshot()})
+def _topic_reply_response(reply: dict, entry: dict | None = None) -> web.Response:
+    """話題提供の返事の応答。entry は入力欄から頼んだときの自分の発言。"""
+    body = {"ok": True, "kind": "topic", "id": reply["id"],
+            "reply": reply["text"], "sentences": reply["sentences"],
+            "crazy": reply["crazy"]}
+    if entry is not None:
+        body["chat"] = entry
+    body["reply_chat"] = reply.get("chat")
+    body["stage"] = stage_snapshot()
+    return web.json_response(body)
 
-    # 通常の発言：同期チャンネルへ出し、櫻井が反応して、返事も同期チャンネルへ書く
+
+async def _beta_post_reaction(poster: Poster, text: str) -> web.Response:
+    """絵文字ちょうど1文字 → リアクションだけ。
+
+    アプリ側チャットにも同期チャンネルにも出さない（絵文字が縦に並んで
+    邪魔なため）。通常発言の連投制限とは別枠にし、連打で429にしない
+    （上限を超えた分はエラーにせず静かに間引く。本人の画面では即座に浮かぶ）。
+    """
+    if not reaction_limiter.allow(poster.user_key, time.time()):
+        return web.json_response({"ok": True, "kind": "reaction", "throttled": True,
+                                  "gauge": stage_state.gauge_value(time.time())})
+    try:
+        result = stage_react(poster.user_key, poster.name, text)
+    except stage_service.StageError as e:
+        return json_error(str(e), 429)
+    return web.json_response({"ok": True, "kind": "reaction", "gauge": result["gauge"],
+                              "throttled": bool(result.get("throttled"))})
+
+
+def _beta_post_superchat(poster: Poster, text: str) -> web.Response:
+    """数字だけ → スパチャ。"""
+    try:
+        return _superchat_response(poster, text)
+    except stage_service.StageError as e:
+        return json_error(str(e), 429)
+
+
+async def _beta_post_topic(poster: Poster, text: str) -> web.Response:
+    """「!話題」→ 話題提供。自分の発言はチャットと同期チャンネルに出す。"""
+    if (error := _topic_gate(poster)) is not None:
+        return error
+    entry = chat_add(poster.name, text, avatar=poster.avatar, color=poster.color, src="web")
+    post_to_discord_later(poster.name, text, poster.avatar, entry=entry)
+    try:
+        reply = await beta_reply(None, None, force_topic=True)
+    except Exception as e:
+        return _ai_error(e)
+    announce_later(reply["text"])
+    return _topic_reply_response(reply, entry)
+
+
+async def _beta_post_stage_command(poster: Poster, text: str, vote) -> web.Response:
+    """「!クイズ」「!大喜利」「!投票 …」→ 舞台のイベントを始める。"""
+    entry = chat_add(poster.name, text, avatar=poster.avatar, color=poster.color, src="web")
+    post_to_discord_later(poster.name, text, poster.avatar, entry=entry)
+    try:
+        if vote:
+            await start_poll_from_web(*vote)
+        elif "クイズ" in text:
+            await start_quiz_from_web(poster.user_key)
+        else:
+            await start_oogiri_from_web(poster.user_key)
+    except stage_service.StageError as e:
+        return json_error(str(e), 409)
+    # 舞台の今の様子も返す（次のポーリングを待たずにクイズ等を出せる）
+    return web.json_response({"ok": True, "kind": "command", "chat": entry,
+                              "stage": stage_snapshot()})
+
+
+def _beta_post_oogiri_answer(poster: Poster, text: str, reply_to) -> web.Response:
+    """大喜利の受付中の投稿 → 回答として集める（AI は返事しない）。
+
+    お題への返信の形にし、Discord 側でもお題メッセージへの返信として出す。
+    返信先が指定されていなくても、お題に付けた回答として扱う。
+    """
+    prompt_chat = (stage_state.oogiri or {}).get("prompt_chat")
+    if not reply_to and prompt_chat:
+        reply_to = prompt_chat
+    entry = chat_add(poster.name, text, avatar=poster.avatar, color=poster.color,
+                     src="web", reply_to=reply_to)
+    accepted = stage_state.submit_oogiri(poster.user_key, poster.name, text, time.time())
+    stage_comment(poster.name, text)
+    post_to_discord_later(poster.name, text, poster.avatar, entry=entry,
+                          reply_discord_id=(reply_to or {}).get("discord_id"))
+    if accepted:
+        maybe_finish_oogiri_early()   # 全員回答なら制限時間を待たずに終了
+    return web.json_response({"ok": True, "kind": "oogiri_answer", "chat": entry,
+                              "accepted": accepted, "stage": stage_snapshot()})
+
+
+async def _beta_post_chat(request: web.Request, poster: Poster, text: str,
+                          reply_to) -> web.Response:
+    """通常の発言：同期チャンネルへ出し、櫻井が反応して、返事も同期チャンネルへ書く。"""
     if len(text) > MAX_CHAT_CHARS:
         return json_error(f"{MAX_CHAT_CHARS}文字までです", 400)
-    if not model_budget.any_available(WEB_CHAIN):
-        return json_error("もうあなたとは話したくない", 429)
-    if not count_use(request):
-        return json_error(f"今日の利用回数（{WEB_DAILY_LIMIT}回）に達しました。明日また使えます。", 429)
-    greeting = stage_greet(name)   # チャット一覧への追加は stage_greet が行う
+    if (error := _talk_gate(request)) is not None:
+        return error
+    greeting = stage_greet(poster.name)   # チャット一覧への追加は stage_greet が行う
     if greeting:
         announce_later(greeting)
     # 同期チャンネルへの投稿は返事の生成と並行に行う（直列に待つと、
     # Webhook が遅いときに画面の応答まで遅れて無反応に見える）
-    post_task = post_to_discord_later(name, text, avatar,
+    post_task = post_to_discord_later(poster.name, text, poster.avatar,
                                       reply_discord_id=(reply_to or {}).get("discord_id"))
-    stage_comment(name, text)   # 弾幕にも流す
+    stage_comment(poster.name, text)   # 弾幕にも流す
     try:
-        entry = await beta_reply(name, text, is_crazy(text), avatar=avatar, color=color,
+        entry = await beta_reply(poster.name, text, is_crazy(text),
+                                 avatar=poster.avatar, color=poster.color,
                                  reply_to=reply_to)
     except Exception as e:
-        if not request.get("unlimited"):
-            web_usage[(client_id(request), today())] -= 1
-        return json_error(f"AIとの通信に失敗しました: {e}", 502)
-    finally:
-        pass   # post_task は post_to_discord_later が管理する
+        _refund_use(request)
+        return _ai_error(e)
     # Discord へ出した自分の発言のIDを、チャット側にも付ける（返信先にできるように）
     user_chat = entry.get("user_chat")
     if user_chat and post_task.done() and not post_task.cancelled():
@@ -1417,83 +1509,150 @@ async def beta_post(request: web.Request) -> web.Response:
     })
 
 
+async def beta_post(request: web.Request) -> web.Response:
+    """Discord風画面の入力欄からの投稿。同期チャンネルへ出し、櫻井が反応する。
+
+    サイト入力欄の「-」始まりはどこにも共有しない（Discord 側の「-」は
+    独り言として「-」を外してサイトに出る）。絵文字だけ・数字だけ・
+    !クイズ / !大喜利 / !投票 は舞台の遊びとして扱い、AI の回数は使わない。
+
+    経路の判定だけをここに置き、各経路の中身は上の _beta_post_* に分けた。
+    判定の順番（絵文字は連投制限の前、など）は従来どおり。
+    """
+    data = await request.json()
+    text = chat_sync.clean_text(data.get("text"), chat_sync.TEXT_LIMIT)
+    if not text:
+        return json_error("入力が空です", 400)
+    poster = await poster_identity_async(request, data)
+    stage_state.note_presence(poster.user_key, poster.name, time.time())
+    reply_to = reply_quote(find_reply_target(data))
+    if chat_sync.is_private(text):
+        return web.json_response({"ok": True, "shared": False})
+
+    if stage_service.is_emoji_only(text):
+        return await _beta_post_reaction(poster, text)
+
+    if not post_limiter.allow(poster.user_key, time.time()):
+        wait = post_limiter.retry_after(poster.user_key, time.time())
+        return json_error(f"少し待ってくださいね〜（あと{wait}秒）", 429)
+
+    if re.fullmatch(r"0|[1-9]\d{0,4}", text):
+        return _beta_post_superchat(poster, text)
+
+    # 舞台のコマンド
+    vote = chat_sync.parse_vote_command(text)
+    if text in ("!話題", "！話題"):
+        return await _beta_post_topic(poster, text)
+    if vote or text in ("!クイズ", "！クイズ", "!大喜利", "！大喜利"):
+        return await _beta_post_stage_command(poster, text, vote)
+
+    if stage_state.oogiri_view(time.time()):
+        return _beta_post_oogiri_answer(poster, text, reply_to)
+
+    return await _beta_post_chat(request, poster, text, reply_to)
+
+
+# ===== ＋メニューと絵文字ボタンからの舞台操作 =====
+# アクションごとにハンドラを分け、stage_action は制限と振り分けだけを持つ。
+# StageError（409）と入力の型違い（400）の扱いは stage_action 側で共通。
+
+async def _stage_action_react(poster: Poster, data: dict) -> web.Response:
+    result = stage_react(poster.user_key, poster.name, str(data.get("emoji", "👍")))
+    return web.json_response({"ok": True, "gauge": result["gauge"],
+                              "throttled": bool(result.get("throttled"))})
+
+
+async def _stage_action_superchat(poster: Poster, data: dict) -> web.Response:
+    return _superchat_response(poster, str(data.get("amount", "")))
+
+
+async def _stage_action_topic(poster: Poster, data: dict) -> web.Response:
+    if (error := _topic_gate(poster)) is not None:
+        return error
+    category = str(data.get("category") or "") or None
+    if category not in topic_service.CATEGORY_WEIGHTS:
+        category = None
+    try:
+        reply = await beta_reply(None, None, force_topic=True, topic_category=category)
+    except Exception as e:
+        return _ai_error(e)
+    announce_later(reply["text"])
+    return _topic_reply_response(reply)
+
+
+async def _stage_action_quiz(poster: Poster, data: dict) -> web.Response:
+    await start_quiz_from_web(poster.user_key)
+    return web.json_response({"ok": True, "stage": stage_snapshot()})
+
+
+async def _stage_action_oogiri(poster: Poster, data: dict) -> web.Response:
+    await start_oogiri_from_web(poster.user_key)
+    return web.json_response({"ok": True, "stage": stage_snapshot()})
+
+
+async def _stage_action_poll(poster: Poster, data: dict) -> web.Response:
+    question = str(data.get("question", "")).strip()
+    options = data.get("options") or []
+    if not isinstance(options, list):
+        return json_error("選択肢が違います", 400)
+    view = await start_poll_from_web(question, [str(o) for o in options])
+    return web.json_response({"ok": True, "poll": view})
+
+
+async def _stage_action_poll_vote(poster: Poster, data: dict) -> web.Response:
+    view = stage_state.vote_poll(poster.user_key, int(data.get("index", -1)), time.time())
+    if view is None:
+        return json_error("投票は終わっていますね〜", 409)
+    stage_event("poll", "", {"on": True, **view})
+    return web.json_response({"ok": True, "poll": view})
+
+
+async def _stage_action_quiz_answer(poster: Poster, data: dict) -> web.Response:
+    index = int(data.get("index", -1))
+    accepted = stage_state.answer_quiz(poster.user_key, poster.name, index,
+                                       time.time(), avatar=poster.avatar)
+    if not accepted:
+        return json_error("答えは受け付けていませんね〜", 409)
+    # 正解かどうかは終了後にだけ出す（回答中に漏らさない）
+    maybe_finish_quiz_early()   # 全員選択なら制限時間を待たずに終了
+    return web.json_response({"ok": True, "selected": index,
+                              "stage": stage_snapshot()})
+
+
+_STAGE_ACTION_HANDLERS = {
+    "react": _stage_action_react,
+    "superchat": _stage_action_superchat,
+    "topic": _stage_action_topic,
+    "quiz": _stage_action_quiz,
+    "oogiri": _stage_action_oogiri,
+    "poll": _stage_action_poll,
+    "poll_vote": _stage_action_poll_vote,
+    "quiz_answer": _stage_action_quiz_answer,
+}
+
+
 async def stage_action(request: web.Request) -> web.Response:
     """＋メニューと絵文字ボタンからの舞台操作。"""
     data = await request.json()
     action = str(data.get("action", ""))
-    name, avatar, user_key, color = await poster_identity_async(request, data)
-    stage_state.note_presence(user_key, name, time.time())
+    poster = await poster_identity_async(request, data)
+    stage_state.note_presence(poster.user_key, poster.name, time.time())
     # リアクションは連打が前提なので別枠（超えた分は429にせず間引く）
     if action == "react":
-        if not reaction_limiter.allow(user_key, time.time()):
+        if not reaction_limiter.allow(poster.user_key, time.time()):
             return web.json_response({"ok": True, "throttled": True,
                                       "gauge": stage_state.gauge_value(time.time())})
-    elif not action_limiter.allow(user_key, time.time()):
+    elif not action_limiter.allow(poster.user_key, time.time()):
         return json_error("少し待ってくださいね〜", 429)
+    handler = _STAGE_ACTION_HANDLERS.get(action)
+    if handler is None:
+        return json_error("知らない操作です", 400)
     try:
-        if action == "react":
-            result = stage_react(user_key, name, str(data.get("emoji", "👍")))
-            return web.json_response({"ok": True, "gauge": result["gauge"],
-                                      "throttled": bool(result.get("throttled"))})
-        if action == "superchat":
-            result, sc_text = stage_superchat(user_key, name, str(data.get("amount", "")))
-            chat = chat_add(ai_display_name(), sc_text, app=True, src="web")
-            announce_later(sc_text)
-            return web.json_response({"ok": True, "gauge": result["gauge"], "chat": chat,
-                                      "stage": stage_snapshot(), "superchat": result})
-        if action == "topic":
-            # イベント中は話題を割り込ませない。連打は利用者ごとに間引く
-            if stage_state.active_event(time.time()):
-                return json_error("今はイベント中ですよ〜。終わってからにしてくださいね〜", 409)
-            if not topic_limiter.allow(user_key, time.time()):
-                return json_error("少し待ってくださいね〜", 429)
-            if not model_budget.any_available(WEB_CHAIN):
-                return json_error("もうあなたとは話したくない", 429)
-            category = str(data.get("category") or "") or None
-            if category not in topic_service.CATEGORY_WEIGHTS:
-                category = None
-            try:
-                reply = await beta_reply(None, None, force_topic=True, topic_category=category)
-            except Exception as e:
-                return json_error(f"AIとの通信に失敗しました: {e}", 502)
-            announce_later(reply["text"])
-            return web.json_response({"ok": True, "kind": "topic", "id": reply["id"],
-                                      "reply": reply["text"], "sentences": reply["sentences"],
-                                      "crazy": reply["crazy"], "reply_chat": reply.get("chat"),
-                                      "stage": stage_snapshot()})
-        if action == "quiz":
-            await start_quiz_from_web(user_key)
-            return web.json_response({"ok": True, "stage": stage_snapshot()})
-        if action == "oogiri":
-            await start_oogiri_from_web(user_key)
-            return web.json_response({"ok": True, "stage": stage_snapshot()})
-        if action == "poll":
-            question = str(data.get("question", "")).strip()
-            options = data.get("options") or []
-            if not isinstance(options, list):
-                return json_error("選択肢が違います", 400)
-            view = await start_poll_from_web(question, [str(o) for o in options])
-            return web.json_response({"ok": True, "poll": view})
-        if action == "poll_vote":
-            view = stage_state.vote_poll(user_key, int(data.get("index", -1)), time.time())
-            if view is None:
-                return json_error("投票は終わっていますね〜", 409)
-            stage_event("poll", "", {"on": True, **view})
-            return web.json_response({"ok": True, "poll": view})
-        if action == "quiz_answer":
-            index = int(data.get("index", -1))
-            accepted = stage_state.answer_quiz(user_key, name, index, time.time(), avatar=avatar)
-            if not accepted:
-                return json_error("答えは受け付けていませんね〜", 409)
-            # 正解かどうかは終了後にだけ出す（回答中に漏らさない）
-            maybe_finish_quiz_early()   # 全員選択なら制限時間を待たずに終了
-            return web.json_response({"ok": True, "selected": index,
-                                      "stage": stage_snapshot()})
+        return await handler(poster, data)
     except stage_service.StageError as e:
         return json_error(str(e), 409)
     except (TypeError, ValueError):
         return json_error("入力が違います", 400)
-    return json_error("知らない操作です", 400)
 
 
 # ===== Discord ログイン（OAuth2、任意。アクセスキーは今まで通り必須） =====
@@ -1536,7 +1695,7 @@ async def _discord_profile(session, headers):
     """Discord の本人情報を返す。部活サーバーの設定があれば、そのサーバーでの名前も使う。失敗時は (None, 応答)。"""
     async with session.get("https://discord.com/api/users/@me", headers=headers) as resp:
         if resp.status != 200:
-            return None, json_error("Discordとの通信に失敗しました", 502)
+            return None, _discord_error()
         me = await resp.json()
     guild_id = DISCORD_GUILD_ID
     if not guild_id:
@@ -1594,13 +1753,13 @@ async def auth_discord_activity(request: web.Request) -> web.Response:
                 "code": code,
             }) as resp:
                 if resp.status != 200:
-                    return json_error("Discordとの通信に失敗しました", 502)
+                    return _discord_error()
                 access_token = (await resp.json()).get("access_token", "")
             me, err = await _discord_profile(session, {"Authorization": f"Bearer {access_token}"})
             if err:
                 return err
     except aiohttp.ClientError:
-        return json_error("Discordとの通信に失敗しました", 502)
+        return _discord_error()
     payload = await enrich_identity(_discord_payload(me))
     return web.json_response({
         "access_token": access_token,   # SDK の authenticate に渡す（アクティビティ内だけで使う）
@@ -1628,13 +1787,13 @@ async def auth_discord_callback(request: web.Request) -> web.Response:
                 "redirect_uri": DISCORD_REDIRECT_URI,
             }) as resp:
                 if resp.status != 200:
-                    return json_error("Discordとの通信に失敗しました", 502)
+                    return _discord_error()
                 token = (await resp.json()).get("access_token", "")
             me, err = await _discord_profile(session, {"Authorization": f"Bearer {token}"})
             if err:
                 return err
     except aiohttp.ClientError:
-        return json_error("Discordとの通信に失敗しました", 502)
+        return _discord_error()
     payload = await enrich_identity(_discord_payload(me))
     response = web.HTTPFound("/?discord=1")
     response.set_cookie("discord_session",
@@ -1731,7 +1890,7 @@ async def package_reload(request: web.Request) -> web.Response:
     try:
         sizes = await bot_drive.reload()
     except bot_drive.BotDriveError as e:
-        return json_error(str(e), 502)
+        return _drive_error(e)
     except Exception as e:
         return json_error(f"Drive を読めませんでした: {e}", 502)
     finally:
@@ -1753,12 +1912,12 @@ async def quiz_video(request: web.Request) -> web.Response:
     raw_etag = bot_drive.file_etag("quiz.mp4")
     if raw_etag is None:
         return json_error("quiz.mp4 がありません", 404)
-    if _if_none_match(request, raw_etag):
-        return _not_modified(raw_etag, CACHE_PRIVATE)
+    if (not_modified := _not_modified_if_match(request, raw_etag, CACHE_PRIVATE)) is not None:
+        return not_modified
     try:
         data = await bot_drive.get_file_async("quiz.mp4")
     except bot_drive.BotDriveError as e:
-        return json_error(str(e), 502)
+        return _drive_error(e)
     if data is None:
         return json_error("quiz.mp4 がありません", 404)
     return _cached_response(request, data, "video/mp4", raw_etag, CACHE_PRIVATE)
@@ -1799,12 +1958,13 @@ async def package_file(request: web.Request) -> web.Response:
     if raw_etag is None:
         # 知らないファイルでも Drive は読み直さない（更新は再デプロイ・/load・reload で）
         return json_error("そのファイルはありません", 404)
-    if _if_none_match(request, raw_etag):
-        return _not_modified(raw_etag, CACHE_PRIVATE)   # Drive から取る前に 304 で済ませる
+    # Drive から取る前に 304 で済ませる
+    if (not_modified := _not_modified_if_match(request, raw_etag, CACHE_PRIVATE)) is not None:
+        return not_modified
     try:
         data = await bot_drive.get_media_async(name)
     except bot_drive.BotDriveError as e:
-        return json_error(str(e), 502)
+        return _drive_error(e)
     if data is None:
         return json_error("そのファイルはありません", 404)
     return _cached_response(request, data, _sniff_content_type(name, data), raw_etag, CACHE_PRIVATE)
@@ -1904,8 +2064,8 @@ async def package(request: web.Request) -> web.StreamResponse:
     # 読み直しは起動時・Discord の /load・POST /api/package/reload のときだけ
     raw_etag = bot_drive.file_etag("web_package.zip")
     if raw_etag is not None:
-        if _if_none_match(request, raw_etag):
-            return _not_modified(raw_etag, CACHE_PRIVATE)
+        if (not_modified := _not_modified_if_match(request, raw_etag, CACHE_PRIVATE)) is not None:
+            return not_modified
         try:
             drive_zip = await bot_drive.get_file_async("web_package.zip")
         except bot_drive.BotDriveError:
@@ -2000,16 +2160,11 @@ async def stop_diagnostics(app: web.Application) -> None:
     _diag("終了の処理を始めました（SIGTERM など）")
 
 
-class _SkipHealthzLog(logging.Filter):
+class _SkipHealthzLog(SkipHealthzLog):
     # Render のヘルスチェックと、正常なフィードのポーリング（数秒ごとに出る）は
-    # ログを埋めてしまうので省く。エラー・429 などは残す。
-    def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        if "/healthz" in message:
-            return False
-        if '"/api/beta/feed' in message or " /api/beta/feed" in message:
-            return " 200 " not in message and '" 200' not in message
-        return True
+    # ログを埋めてしまうので省く。エラー・429 などは残す（本体は services.common）
+    def __init__(self) -> None:
+        super().__init__(skip_feed_success=True)
 
 
 app = web.Application(middlewares=[gzip_middleware, require_access_key])

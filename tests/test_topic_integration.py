@@ -122,10 +122,13 @@ class TopicWiringTest(unittest.TestCase):
         self.assertIn('name="topic"', bot)
 
     def test_topic_action_blocked_during_event(self):
+        # 話題提供の門番（イベント中・連打）は _topic_gate に共通化され、
+        # 入力欄（!話題）と＋メニューの両方から使われる
         server_src = (ROOT / "web_talk" / "server.py").read_text()
-        topic_block = server_src.split('if action == "topic":')[1].split('if action == "quiz":')[0]
-        self.assertIn("active_event", topic_block)
-        self.assertIn("topic_limiter", topic_block)
+        gate_block = server_src.split("def _topic_gate")[1].split("def _topic_reply_response")[0]
+        self.assertIn("active_event", gate_block)
+        self.assertIn("topic_limiter", gate_block)
+        self.assertEqual(server_src.count("_topic_gate(poster)"), 2)
 
 
 if __name__ == "__main__":

@@ -77,10 +77,6 @@ def get_file(name: str) -> bytes | None:
     return _files.get(name)
 
 
-def get_bytes(name: str) -> bytes | None:
-    return _files.get(name)
-
-
 def get_text(name: str) -> str | None:
     """読み込んだテキストを返す（無いとき、空のとき None）。"""
     data = _files.get(name)
