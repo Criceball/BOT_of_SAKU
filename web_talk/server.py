@@ -430,8 +430,11 @@ async def vendor_file(request: web.Request) -> web.Response:
     name = request.match_info["name"]
     if name not in VENDOR_FILES:
         raise web.HTTPNotFound()
-    # 同梱ライブラリは変わらないので、長くキャッシュさせる
-    return await _static_response(request, ROOT / "vendor" / name, VENDOR_FILES[name], CACHE_VENDOR)
+    # 同梱ライブラリは変わらないので長くキャッシュさせる。ただし
+    # millionaire.css は自前で調整するファイルなので、ETag で毎回確かめる
+    # （同名のまま中身を変えると、immutable キャッシュで古い版が残るため）
+    cache = CACHE_NO_CACHE if name == "millionaire.css" else CACHE_VENDOR
+    return await _static_response(request, ROOT / "vendor" / name, VENDOR_FILES[name], cache)
 
 
 async def avatar(request: web.Request) -> web.StreamResponse:

@@ -45,7 +45,9 @@ class MillionaireLibraryTest(unittest.TestCase):
         self.assertIn("The MIT License (MIT)", LICENSE)
         self.assertIn("Mantas Vil", LICENSE)
         self.assertIn("millionaire-js", INDEX)
-        self.assertIn('href="vendor/millionaire.css"', INDEX)
+        # 中身を変えた vendor ファイルは版付きURLで古いキャッシュを避ける
+        self.assertIn('href="vendor/millionaire.css?v=2"', INDEX)
+        self.assertIn('name == "millionaire.css"', SERVER)
         self.assertIn('"millionaire.css": "text/css"', SERVER)
 
     def test_sounds_are_bundled_and_served(self):
