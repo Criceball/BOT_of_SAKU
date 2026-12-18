@@ -192,9 +192,12 @@ class InputBarCssTest(unittest.TestCase):
         # アクティビティ内は本家スクショとの重ね実測で55cuまで上げる
         self.assertIn("html.activity #room.beta #chatPanel { --input-bottom-pad: calc(var(--cu)*55", css)
         self.assertIn("#chatPanel.keyboard-open, html.activity #room.beta #chatPanel.keyboard-open", css)
-        self.assertIn("--input-bottom-pad: calc(var(--cu)*10", css)
+        # キーボード表示時は下余白を無くしてキーボードのすぐ上に付ける
+        self.assertIn("--input-bottom-pad: 0px; }", css)
         self.assertIn("padding: calc(var(--cu)*6) calc(var(--cu)*15) var(--input-bottom-pad)", css)
         self.assertIn("classList.toggle('keyboard-open', keyboardOpen)", app)
+        # アクティビティ内はiframe自体が縮むため、最大表示高さとの差でも検出する
+        self.assertIn("vv.height < viewportBaseHeight - 120", app)
         # ↓ボタン・＋メニュー・トースト・S-coinパネルも入力欄に付いて上がる
         self.assertIn("bottom: calc(var(--input-bottom-pad) + var(--cu)*62", css)
         self.assertEqual(css.count("bottom: calc(var(--input-bottom-pad) + 86px"), 2)
