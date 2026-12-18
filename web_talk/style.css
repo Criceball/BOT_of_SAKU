@@ -256,7 +256,8 @@
        入力ピルの下端は本家が画面下から103px、自アプリは24pxで、差は79px
        （412dp換算で約35cu）。通常時は28cu、ナビゲーションスペースと重なる
        アクティビティ内は下の指定で55cuまで上げて本家に合わせる。
-       キーボード表示時だけ10cuに詰める（app.jsが切り替える） */
+       キーボード表示時は下余白を無くしてキーボードのすぐ上に付ける
+       （app.jsが切り替える） */
     --input-bottom-pad: calc(var(--cu)*28 + env(safe-area-inset-bottom));
     -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
     font-family: "gg sans", "Figtree", Roboto, "Noto Sans CJK JP", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", sans-serif; }
@@ -324,7 +325,7 @@
   #chatInputBar { flex: none; padding: calc(var(--cu)*6) calc(var(--cu)*15) var(--input-bottom-pad) calc(var(--cu)*15); }
   html.activity #room.beta #chatPanel { --input-bottom-pad: calc(var(--cu)*55 + env(safe-area-inset-bottom)); }
   #chatPanel.keyboard-open, html.activity #room.beta #chatPanel.keyboard-open {
-    --input-bottom-pad: calc(var(--cu)*10 + env(safe-area-inset-bottom)); }
+    --input-bottom-pad: 0px; }
   .chatPill { display: flex; align-items: center; background: #252429; border-radius: calc(var(--cu)*15); padding: calc(var(--cu)*4) calc(var(--cu)*6); min-height: calc(var(--cu)*54); }
   .chatPlus { width: calc(var(--cu)*44); height: calc(var(--cu)*44); display: grid; place-items: center; flex: none; border-radius: 50%;
     background: none; border: 0; color: #adacb2; cursor: pointer; padding: 0; }

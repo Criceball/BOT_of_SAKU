@@ -137,6 +137,13 @@ class QuizDisplayTest(unittest.TestCase):
         self.assertIn("QUIZ_PICK_MAX = 10", APP)
         self.assertIn(".quizPicks", CSS)
 
+    def test_picks_hidden_while_answering(self):
+        # 選択中はアイコンを出さず、正解発表時だけ選んだ全員を並べる
+        self.assertIn("選択中はアイコンを出さない", APP)
+        self.assertIn("選択中は出さず、発表時は選んだ全員を速さ順に", APP)
+        self.assertNotIn("回答中：自分のアイコンだけ", APP)
+        self.assertNotIn("myQuizChoice === i ? [{ name: betaName }]", APP)
+
 
 class RealDeviceFixTest(unittest.TestCase):
     def test_red_bar_thinner(self):

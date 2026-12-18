@@ -1728,7 +1728,7 @@
     const left = quizRemainingSeconds();
     return left <= QUIZ_COUNTDOWN_SHOW_SECONDS ? String(left) : '';
   }
-  // 選択肢の右下に溜まる小さいアイコン。回答中は自分の分だけ、
+  // 選択肢の右下に溜まる小さいアイコン。選択中は表示せず、
   // 正解発表ではその選択肢を選んだ全員を選択した速さ順（左が最速）に並べる。
   // 多いときは10人まで重ねて出し、残りは「…」で示す（人数は出さない）
   const QUIZ_PICK_MAX = 10;
@@ -1803,11 +1803,8 @@
       if (answer != null) {
         // 発表時：選んだ全員を速さ順に（サーバーが並べて渡す）
         renderQuizPicks(el, Array.isArray(meta.choices) ? meta.choices[i] : []);
-      } else if (myQuizChoice === i) {
-        // 回答中：自分のアイコンだけ右下に溜まる
-        renderQuizPicks(el, [{ name: betaName,
-          avatar: discordIdentity ? discordIdentity.avatar : null }]);
       } else {
+        // 選択中はアイコンを出さない（自分の選択は黄色で分かる）
         renderQuizPicks(el, []);
       }
     });
@@ -2135,7 +2132,7 @@
   let discordIdentity = null;
   // キーボード表示時に表示高さへ追従する（Android Chrome / アクティビティ内WebView）。
   // visualViewport の高さを CSS 変数に入れ、入力欄がキーボードに隠れず舞台が見えたままにする。
-  let lastAppHeight = 0, fitQueued = false;
+  let lastAppHeight = 0, fitQueued = false, viewportBaseHeight = 0;
   function fitVisualViewport() {
     const vv = window.visualViewport;
     if (!vv || fitQueued) return;
@@ -2143,8 +2140,13 @@
     // キーボードの開閉で resize/scroll が連続するので、描画のタイミングにまとめて高さを入れる
     requestAnimationFrame(() => {
       fitQueued = false;
-      // キーボードが出ている間は入力欄の下余白を詰める（通常時は少し上げる）
-      const keyboardOpen = vv.height < window.innerHeight - 120;
+      // アクティビティ内ではキーボード表示でiframe自体が縮み、innerHeightも
+      // 同じだけ小さくなるため、差だけでは検出できない。これまでで一番大きい
+      // 表示高さを基準にし、そこから大きく縮んだらキーボード表示とみなす。
+      viewportBaseHeight = Math.max(viewportBaseHeight, vv.height);
+      const keyboardOpen = vv.height < window.innerHeight - 120
+        || vv.height < viewportBaseHeight - 120;
+      // キーボードが出ている間は入力欄の下余白を無くす（通常時は少し上げる）
       $('chatPanel').classList.toggle('keyboard-open', keyboardOpen);
       // 切り捨てると画面下端に1px弱の隙間ができ、白い線に見えるので切り上げる
       const h = Math.ceil(vv.height);
@@ -2158,7 +2160,10 @@
     window.visualViewport.addEventListener('scroll', fitVisualViewport);
     fitVisualViewport();
   }
-  window.addEventListener('orientationchange', () => setTimeout(fitVisualViewport, 300));
+  window.addEventListener('orientationchange', () => {
+    viewportBaseHeight = 0;   // 向きが変わったら表示高さの基準を取り直す
+    setTimeout(fitVisualViewport, 300);
+  });
   // 入力欄にフォーカスすると、ブラウザが文書を動かして映像がずれる。部屋の画面の中では文書を動かさない
   window.addEventListener('scroll', () => { if (!$('room').hidden) window.scrollTo(0, 0); }, { passive: true });
 
@@ -3066,10 +3071,10 @@
       cpCtx.fillStyle = '#fff';
       optLines[i].forEach((ln, j) =>
         cpCtx.fillText(ln, ox + ow * 0.14 + 34, oy + oH / 2 + (j - (optLines[i].length - 1) / 2) * 26));
-      // 右下の小さい丸（回答中は自分だけ、発表時は選んだ全員を速さ順に。最大10＋…）
+      // 右下の小さい丸（選択中は出さず、発表時は選んだ全員を速さ順に。最大10＋…）
       const people = answer != null
         ? (Array.isArray(meta.choices) ? meta.choices[i] || [] : [])
-        : (myQuizChoice === i ? [{ name: betaName }] : []);
+        : [];
       const shown = people.slice(0, QUIZ_PICK_MAX);
       const r = 13, step = 18;
       const totalW = shown.length ? r * 2 + (shown.length - 1) * step +

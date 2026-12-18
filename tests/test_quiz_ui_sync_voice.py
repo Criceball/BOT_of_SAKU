@@ -94,7 +94,8 @@ class QuizBarCssTest(unittest.TestCase):
                       "{ --input-bottom-pad: calc(var(--cu)*55", css)
         self.assertIn("#chatPanel.keyboard-open, "
                       "html.activity #room.beta #chatPanel.keyboard-open", css)
-        self.assertIn("--input-bottom-pad: calc(var(--cu)*10", css)
+        # キーボード表示時は下余白なし
+        self.assertIn("--input-bottom-pad: 0px; }", css)
 
 
 class ServerStateBase(unittest.IsolatedAsyncioTestCase):
