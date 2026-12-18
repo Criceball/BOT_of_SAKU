@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import discord
 
 from config.messages import get_list, get_msg
-from services import bot_drive, codegen, code_store, coding, knowledge, model_budget, usage_store, web_search
+from services import bot_drive, codegen, code_store, coding, knowledge, model_budget, topic as topic_service, usage_store, web_search
 from services.gemini import GeminiError
 from discord.ext import commands
 from dotenv import load_dotenv
@@ -251,16 +251,28 @@ async def auto_talk_once() -> None:
     if not recent or (datetime.now(timezone.utc) - recent[-1].created_at).total_seconds() > AUTO_QUIET_SECONDS:
         return
     lines = "\n".join(f"{m.author.display_name}：{m.content}" for m in recent if m.content)
+    # 話題カードがあれば実際の出来事を話題にする。無ければ従来どおり一言だけ。
+    card = await _stage_server().get_topic_card()
+    if card is not None:
+        ask = (f"<会話>\n{lines}\n</会話>\n"
+               "会話の流れに割り込まない程度に、次の話題カードを使って話題を提供してください。3文までにしてください。\n"
+               f"{card.prompt_block()}")
+    else:
+        ask = (f"<会話>\n{lines}\n</会話>\n"
+               "この会話に、自然に一言だけ加えてください（相づち、感想、ちょっとした話題など）。2文までにしてください。")
     messages = [
         {"role": "system", "content": build_system_prompt()},
-        {"role": "user", "content": f"<会話>\n{lines}\n</会話>\n"
-            "この会話に、自然に一言だけ加えてください（相づち、感想、ちょっとした話題など）。2文までにしてください。"},
+        {"role": "user", "content": ask},
     ]
     text, used, model = await generate_reply(messages)
     await record_tokens(used, None, model)
     text = (text or "").strip()
     if text:
-        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        if card is not None and card.source_line():
+            text = f"{text}\n{card.source_line()}"
+        # 自分から話すときは通知を鳴らさない
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none(),
+                           silent=True)
 
 
 @bot.event
@@ -1131,6 +1143,44 @@ async def usage_command(interaction: discord.Interaction):
     await interaction.response.send_message(msg, ephemeral=True)
 
 
+# 話題カードを使って話題を振る（/topic と、メンションでの話題リクエスト）
+async def topic_speech(category: str | None = None) -> str | None:
+    """話題カードを使って櫻井の話題文を作る。カードが無ければ None。"""
+    card = await _stage_server().get_topic_card(category)
+    if card is None:
+        return None
+    messages = [
+        {"role": "system", "content": build_system_prompt()},
+        {"role": "user", "content": "次の話題カードを使って、みんなに話題を提供してください。3文までにしてください。\n"
+                                    f"{card.prompt_block()}"},
+    ]
+    text, used, model = await generate_reply(messages)
+    await record_tokens(used, None, model)
+    text = (text or "").strip()
+    if not text:
+        return None
+    if card.source_line():
+        text = f"{text}\n{card.source_line()}"
+    return text
+
+
+@bot.tree.command(name="topic", description="櫻井が実際のニュースや出来事から話題を振りますよ〜")
+@discord.app_commands.describe(category="話題の種類（省略するとおまかせ）")
+@discord.app_commands.choices(category=[
+    discord.app_commands.Choice(name=label, value=key)
+    for key, label in topic_service.CATEGORY_LABELS.items()])
+async def topic_command(interaction: discord.Interaction,
+                        category: discord.app_commands.Choice[str] | None = None):
+    if not budget_available(NORMAL_CHAIN):
+        await interaction.response.send_message("もうあなたとは話したくない", ephemeral=True)
+        return
+    await interaction.response.defer()
+    text = await topic_speech(category.value if category else None)
+    if text is None:
+        text = "えー、今は話題の材料が集まっていないんですよね〜。少し待ってからもう一度どうぞ〜"
+    await interaction.followup.send(text, allowed_mentions=discord.AllowedMentions.none())
+
+
 # 使えるコマンドの一覧と使い方を表示する（/help）。本人にだけ見える。
 @bot.tree.command(name="help", description="コマンドの一覧と使い方を表示しますよ〜")
 async def help_command(interaction: discord.Interaction):
@@ -1147,6 +1197,7 @@ async def help_command(interaction: discord.Interaction):
         "- `/usage`：今日の使用量と、あなたの残りの回数を見せますよ〜",
         "- `/convert`：添付したファイルを、選んだ形式（jpg・png・pdf・mp3 など）に変換しますよ〜",
         "- `/search`：まず会話の記録から探して、無ければウェブで調べますよ〜",
+        "- `/topic`：実際のニュースや出来事から話題を振りますよ〜（種類も選べます）",
         "- `/code`：HTMLのページを作りますよ〜（直すときは fix_of に前のページのIDを入れてね）",
         "- `/reset`：このチャンネルの会話の履歴を消しますよ〜",
         "- `/deep`：詳しく答えてほしいときに使いますよ〜（賢いモデルで答えますよ〜）",
@@ -1596,6 +1647,14 @@ async def handle_natural_command(message: discord.Message, text: str) -> bool:
             reply_text, file = await build_code_page(message.author.id, text, None)
         kwargs = {"file": file} if file else {}
         await message.reply(reply_text, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+        return True
+    want_topic, asked_category = topic_service.detect_topic_request(text)
+    if want_topic:
+        async with message.channel.typing():
+            reply_text = await topic_speech(asked_category)
+        if reply_text is None:
+            reply_text = "えー、今は話題の材料が集まっていないんですよね〜。少し待ってからもう一度どうぞ〜"
+        await message.reply(reply_text, allowed_mentions=discord.AllowedMentions.none())
         return True
     if wants_cheer(text):
         await message.channel.send(cheer_text(message.channel.id), allowed_mentions=discord.AllowedMentions.none())
