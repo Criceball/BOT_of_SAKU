@@ -1054,7 +1054,7 @@ def stage_event(kind: str, text: str, meta: dict | None = None, speak: bool = Fa
                                       "text": part["text"]})
         sentences = sentences or None
     entry = {"id": stage_next_id, "kind": kind, "text": text, "meta": meta or {},
-             "crazy": kind == "gauge_full",
+             "crazy": stage_state.is_crazy(time.time()),   # 狂気状態の間は、どの読み上げも狂気の声
              "sentences": sentences}
     stage_next_id += 1
     stage_log.append(entry)
@@ -1753,10 +1753,11 @@ def _next_quiz_voice_texts(quiz: dict) -> list[str]:
 
 def _present_quiz_question(quiz: dict) -> None:
     """1問をサイト側へすぐ出す（チャット・読み上げ・舞台）。Discordは別。"""
-    bot_say(quiz_question_text(quiz), spoken_text=quiz_question_spoken_text(quiz))
+    bot_say(quiz_question_text(quiz), spoken_text=quiz_question_spoken_text(quiz),
+            meta={"quiz": "question"})
     stage_event("quiz", "", {"on": True, **stage_state.quiz_view(time.time())})
     # 解いている間に、正解発表と次の問題の音声を先に生成しておく
-    _background(prewarm_tts(_next_quiz_voice_texts(quiz)))
+    _background(prewarm_tts(_next_quiz_voice_texts(quiz), stage_state.is_crazy(time.time())))
 
 
 async def _post_quiz_question_to_discord(quiz: dict) -> None:
@@ -1853,7 +1854,8 @@ async def finish_quiz_now(reason: str = "time") -> bool:
         ranking_text = None
         if summary["final"]:
             ranking_text = quiz_final_ranking_text(summary) + await quiz_set_payout(summary)
-        bot_say(text, spoken_text=quiz_spoken_text(quiz, reason, summary))
+        bot_say(text, spoken_text=quiz_spoken_text(quiz, reason, summary),
+                meta={"quiz": "explain"})
         if ranking_text:
             # 総合順位は区切って別メッセージ（アプリ側もDiscord側も同じ順番）
             bot_say(ranking_text, spoken_text="")
@@ -2759,9 +2761,9 @@ async def get_tts_audio(text: str, crazy: bool = False, emotion=None) -> bytes:
     return data
 
 
-async def prewarm_tts(texts) -> None:
+async def prewarm_tts(texts, crazy: bool = False) -> None:
     """文の音声を先に生成してキャッシュへ入れる。失敗した分は捨てる。"""
-    await asyncio.gather(*(get_tts_audio(t) for t in texts if str(t or "").strip()),
+    await asyncio.gather(*(get_tts_audio(t, crazy) for t in texts if str(t or "").strip()),
                          return_exceptions=True)
 
 

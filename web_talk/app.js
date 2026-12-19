@@ -431,8 +431,10 @@
     loadQuizUrl().then(() => { if (quizBackgroundOn && quizUrl) playVideo(quizUrl); });
   }
   function endQuizBackground() {
+    // 読み上げが終わるまで背景は変えない（途中で通常の喋りの動画に変わるのを防ぐ）
+    if (speaking) { quizEndPending = true; return; }
     quizBackgroundOn = false;
-    if (!speaking) showIdle();
+    showIdle();
   }
   function showIdle() {
     if (quizBackgroundOn) { if (quizUrl) playVideo(quizUrl); else showQuizVideo(); return; }
@@ -1098,13 +1100,14 @@
     prefetchMoods(sentences);   // 音声を作る間に、必要な言葉の動画を取っておく
     const jobs = sentences.map(s => fetchSentence(s.text, signal, s.emotion));
     for (let i = 0; i < jobs.length; i++) {
+      if (skipCurrent) return;
       showSubtitle(sentences[i].text);
       const job = jobs[i];
       const gap = job.ready ? null : playFiller();   // 間に合わないときだけ「はい！」
       const url = await job.promise;
       stopFiller();
       if (gap) await gap;
-      if (myGen !== gen) return;   // 止められた
+      if (myGen !== gen || skipCurrent) return;   // 止められた・次の問題に切り替えた
       // 基本の動画（感情・狂気・話している時の動画）。言葉の動画は、読まれている時間に合わせて重ねる
       const base = pickVideo(sentences[i].emotion, '');
       const cuesFrac = keywordCues(sentences[i].text, sentences[i].emotion);
@@ -1151,7 +1154,7 @@
       });
       clearInterval(timer);
       resolvePlay = null;
-      if (myGen !== gen) return;
+      if (myGen !== gen || skipCurrent) return;
     }
     hideSubtitle();   // 喋り終わったら字幕を消す
   }
@@ -1195,7 +1198,7 @@
           heard.add(j.id);
           betaQueue.push({ sentences: j.sentences || [{ emotion: null, text: j.reply }], crazy: !!j.crazy });
         }
-      } else {
+      } else if (!quizBackgroundOn) {
         statusEl.textContent = "話しています…";
         await speakReply(j.sentences || [{ emotion: null, text: j.reply }], myGen, signal);
       }
@@ -1231,7 +1234,8 @@
     stopFiller();
     if (resolvePlay) resolvePlay();
     resolvePlay = null;
-    busy = false;
+    busy = false; currentQuiz = null;
+    applyPendingQuizEnd();
     speaking = false;
     abortCtl = null;
     showIdle();
@@ -1264,6 +1268,9 @@
   // ---- β版：ネットで調べて、みんなと話す（部活のデータは読まない）。発言はフィードで受け取る ----
   let betaOn = false, betaName = '参加者', lastSeen = -1, betaTimer = null;
   const betaQueue = [];   // 読み上げを待っている AI の返事（文ごとの配列）
+  let skipCurrent = false;     // いま読んでいる分を止めて、次へ進む（次の問題が来たとき）
+  let currentQuiz = null;      // いま読んでいるのがクイズの 'question' / 'explain' か
+  let quizEndPending = false;  // 背景を消す予定だが、まだ読み上げ中のもの
   const heard = new Set(); // 聞いた（読み上げに入れた）AI の返事の番号。二重に読まないため
   // 入力中表示：サーバーの typing と、自分の送信直後（返事待ち）のローカル表示
   let serverTypingName = null, localTyping = false, localTypingTimer = null, typingShownName = null;
@@ -1421,12 +1428,16 @@
     try {
       while (betaQueue.length && myGen === gen) {
         const item = betaQueue.shift();
+        if (!item.quiz && quizBackgroundOn) continue;   // クイズ中は雑談・挨拶を読まない
         replyCrazy = !!item.crazy;
+        currentQuiz = item.quiz || null;
+        skipCurrent = false;
         await speakReply(item.sentences || item, myGen, abortCtl.signal);
       }
     } finally {
       if (myGen === gen) {
-        busy = false; speaking = false; abortCtl = null;
+        busy = false; speaking = false; abortCtl = null; currentQuiz = null;
+        applyPendingQuizEnd();
         showIdle();
         statusEl.textContent = listening ? "聞いています…" : "";
         startRec();
@@ -1582,10 +1593,26 @@
     const ph = stage.oogiri ? '大喜利の回答を入力...' : '#櫻井と仲良くなろうへメ...';
     if (ph !== lastChatPlaceholder) { lastChatPlaceholder = ph; $('chatText').placeholder = ph; }
   }
-  function queueSpeak(sentences, crazy) {
+  function queueSpeak(sentences, crazy, quiz) {
     if (!sentences || !sentences.length) return;
-    betaQueue.push({ sentences, crazy: !!crazy });
+    if (quiz === 'question') {
+      // 次の問題は、残っていた解説や古い読み上げより優先する（解説の途中でも切り替える）
+      betaQueue.length = 0;
+      if (busy && currentQuiz !== 'question') skipCurrentSpeech();
+    }
+    betaQueue.push({ sentences, crazy: !!crazy, quiz: quiz || null });
     drainBeta();
+  }
+  function skipCurrentSpeech() {
+    skipCurrent = true;
+    stopFiller();
+    replyEl.pause();
+    if (resolvePlay) resolvePlay();
+  }
+  function applyPendingQuizEnd() {
+    if (!quizEndPending) return;
+    quizEndPending = false;
+    quizBackgroundOn = false;
   }
   function floatReaction(meta) {
     const el = document.createElement('div');
@@ -1834,6 +1861,7 @@
   }
   function showQuiz(meta) {
     quizOn = true;
+    quizEndPending = false;
     quizBackgroundOn = true;   // 解説・順位・総合順位まで背景はquiz.mp4のまま
     quizShownQ = meta.q || null;
     quizShownNo = meta.question_no || null;
@@ -2100,7 +2128,7 @@
       void stage.offsetWidth;
       stage.classList.add('shake');   // 満タンになると狂気状態に入る（動画は流さず、話し方だけ変える）
     }
-    queueSpeak(e.sentences, e.crazy);   // Discord に bot が書いた文は、サイトでも読み上げる
+    queueSpeak(e.sentences, e.crazy, meta.quiz);   // Discord に bot が書いた文は、サイトでも読み上げる
   }
 
 

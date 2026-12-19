@@ -236,7 +236,7 @@ class QuizVoicePrewarmTest(ServerStateBase):
         server.bot_drive.get_text = lambda name: csv_text
         order = []
 
-        async def slow_prewarm(texts):
+        async def slow_prewarm(texts, crazy=False):
             if not order:
                 # 1問目の生成中は問題が画面に出ていないこと
                 self.assertIsNone(server.stage_state.quiz_view(time.time()))

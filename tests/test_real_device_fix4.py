@@ -170,7 +170,7 @@ class ServerAnnounceAndQuizStartTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(3)   # Discordが遅い状況
             return True
 
-        async def instant_prewarm(texts):
+        async def instant_prewarm(texts, crazy=False):
             return None
         started = time.monotonic()
         with mock.patch.object(server, "prewarm_tts", instant_prewarm):
