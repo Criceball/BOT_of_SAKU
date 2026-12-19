@@ -201,6 +201,11 @@ async def generate_reply(messages: list[dict], models: list[str] = NORMAL_CHAIN)
 force_crazy: bool = False
 
 
+def discord_crazy(text: str = "") -> bool:
+    """狂気の話し方か。Web と同じ判定（/crazy・「狂って」・舞台の狂気状態）を使う。"""
+    return force_crazy or is_crazy(text) or web_server.stage_state.is_crazy(time.time())
+
+
 async def synthesize_speech(text: str, crazy: bool = False) -> bytes:
     # 音声生成も同期APIのため、別スレッドで実行する。狂気モードのときは、タグと速さを変える
     return await asyncio.to_thread(
@@ -1245,7 +1250,7 @@ async def handle_mention(message: discord.Message) -> None:
     async with message.channel.typing():
         try:
             reply_text, used_tokens, used_model = await generate_reply([
-                {"role": "system", "content": build_system_prompt(extra=await knowledge.lookup(text), crazy=force_crazy)},
+                {"role": "system", "content": build_system_prompt(extra=await knowledge.lookup(text), crazy=discord_crazy(text))},
                 *history,
             ], models=chain)
             await record_tokens(used_tokens, message.author.id, used_model)
@@ -1266,7 +1271,7 @@ async def handle_mention(message: discord.Message) -> None:
     if wants_voice_reply(text):
         # 「音声で話して」と言われたときは、返事も音声で付ける（失敗したら文字だけ）
         try:
-            audio_bytes = await synthesize_speech(cut_at_sentence(reply_text, TALK_CHAR_LIMIT), crazy=force_crazy)
+            audio_bytes = await synthesize_speech(cut_at_sentence(reply_text, TALK_CHAR_LIMIT), crazy=discord_crazy(text))
             files.append(discord.File(io.BytesIO(audio_bytes), filename="reply.mp3"))
         except Exception:
             pass
@@ -1313,7 +1318,7 @@ async def run_talk(interaction: discord.Interaction, text: str, models: list[str
     try:
         # ① Groq APIでAIの返答テキストを生成
         raw_reply, used_tokens, used_model = await generate_reply([
-            {"role": "system", "content": build_system_prompt(extra=await knowledge.lookup(text), crazy=force_crazy)},
+            {"role": "system", "content": build_system_prompt(extra=await knowledge.lookup(text), crazy=discord_crazy(text))},
             {"role": "user", "content": wrap_user_message(text, interaction.user.name)},
         ], models=models)
         await record_tokens(used_tokens, interaction.user.id, used_model)
@@ -1321,7 +1326,7 @@ async def run_talk(interaction: discord.Interaction, text: str, models: list[str
 
         # 音声にする分は短くして、音声の料金を抑える
         audio_bytes = await synthesize_speech(
-            cut_at_sentence(reply_text, TALK_CHAR_LIMIT), crazy=force_crazy or is_crazy(text)
+            cut_at_sentence(reply_text, TALK_CHAR_LIMIT), crazy=discord_crazy(text)
         )
         audio_file = discord.File(io.BytesIO(audio_bytes), filename="reply.mp3")
         await interaction.followup.send(
